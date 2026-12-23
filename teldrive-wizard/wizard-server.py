@@ -4,6 +4,8 @@
 Run as root on the phone. Serves wizard.html and small JSON APIs that talk
 to the local Teldrive server and to rclone. It never prints secrets.
 """
+import base64
+import hashlib
 import json
 import os
 import re
@@ -17,10 +19,10 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-HOST = "127.0.0.1"
+HOST = os.environ.get("TD_WIZARD_HOST", "127.0.0.1")
 PORT = 8091
 TELDRIVE = "http://127.0.0.1:8090"
-TD_HOME = "/data/data/com.termux/files/home"
+TD_HOME = os.environ.get("TD_HOME", "/data/data/com.termux/files/home")
 CONFIG_FILE = TD_HOME + "/.teldrive/config.toml"
 HERE = os.path.dirname(os.path.abspath(__file__))
 ACCOUNTS_FILE = os.path.join(HERE, "accounts.json")
@@ -29,8 +31,8 @@ TMP_CONF = os.path.join(STATE_DIR, "test-rclone.conf")
 RCLONE_CONF = os.environ.get("TD_RCLONE_CONF", TD_HOME + "/.config/rclone/rclone.conf")
 
 RCLONE_CANDIDATES = [
-    "/data/data/com.termux/files/usr/bin/rclone",
-    "/data/data/com.termux/files/home/.local/bin/rclone",
+    os.path.join(TD_HOME, ".local/bin/rclone"),
+    "/usr/bin/rclone",
     "rclone",
 ]
 
@@ -392,6 +394,8 @@ def handle_status():
     return {
         "teldriveUp": teldrive_up(),
         "api": TELDRIVE,
+        "firstRun": not config_exists(),
+        "teldriveBin": teldrive_bin(),
         "layout": lay,
         "layoutLabel": LAYOUTS.get(lay, {}).get("label", "Custom"),
         "accounts": [
@@ -475,7 +479,7 @@ def handle_login_code(body):
         return 400, {"ok": False, "error": err_message(payload, status)}
     if not save_tokens(payload):
         return 400, {"ok": False, "error": "Teldrive did not return a login token."}
-    return refresh_me()
+    return refresh_me(auto_create=True)
 
 
 def handle_login_password(body):
@@ -494,10 +498,10 @@ def handle_login_password(body):
         return 400, {"ok": False, "error": err_message(payload, status)}
     if not save_tokens(payload):
         return 400, {"ok": False, "error": "Teldrive did not return a login token."}
-    return refresh_me()
+    return refresh_me(auto_create=True)
 
 
-def refresh_me():
+def refresh_me(auto_create=False):
     status, payload = http_json("GET", "/v1/me", token=STATE.get("access_token"))
     if status != 200:
         if status == 401:
@@ -513,7 +517,18 @@ def refresh_me():
     username = payload.get("username")
     if STATE.get("pendingAccountId") and username:
         save_username(STATE["pendingAccountId"], username)
-    return 200, {"ok": True, "user": STATE["user"]}
+    if auto_create and STATE.get("pendingAccountId"):
+        acc = find_account(STATE["pendingAccountId"])
+        if acc:
+            code, payload = handle_create_remote({"accountId": acc["id"]})
+            if code == 200 and payload.get("ok"):
+                STATE["_auto_remote"] = payload.get("remote")
+            else:
+                STATE["_auto_remote"] = None
+                STATE["_auto_remote_error"] = payload.get("error")
+    return 200, {"ok": True, "user": STATE["user"],
+                 "autoRemote": STATE.get("_auto_remote"),
+                 "autoRemoteError": STATE.get("_auto_remote_error")}
 
 
 def save_username(acc_id, username):
@@ -550,6 +565,10 @@ def handle_test_remote(body):
     acc = find_account(body.get("accountId") or "")
     if not acc:
         return 400, {"ok": False, "error": "Unknown account."}
+    logged_in_id = (STATE.get("user") or {}).get("accountId")
+    if logged_in_id and logged_in_id != acc["id"]:
+        return 400, {"ok": False, "error": "You are logged in as %s. Log in to account %s first." % (
+            (STATE.get("user") or {}).get("username", logged_in_id), acc["id"])}
     if STATE.get("test_key"):
         clean_state_key()
 
@@ -713,6 +732,10 @@ def handle_create_remote(body):
     acc = find_account(body.get("accountId") or "")
     if not acc:
         return 400, {"ok": False, "error": "Unknown account."}
+    logged_in_id = (STATE.get("user") or {}).get("accountId")
+    if logged_in_id and logged_in_id != acc["id"]:
+        return 400, {"ok": False, "error": "You are logged in as %s. Log in to account %s first." % (
+            (STATE.get("user") or {}).get("username", logged_in_id), acc["id"])}
     remote = acc.get("rclone_remote") or ("teldrive-" + acc["id"])
     status, payload = http_json(
         "POST", "/v1/api-keys",
@@ -743,6 +766,217 @@ def handle_create_remote(body):
                      "error": "rclone test failed: " + (errtxt[-300:] or "exit %d" % p.returncode)}
     return 200, {"ok": True, "remote": remote, "verified": True, "lines": listing,
                  "keyId": key_id}
+
+
+# Encryption helpers using stdlib only (PBKDF2 + XOR)
+import base64
+import hashlib
+import json
+import os
+import urllib.request
+import urllib.error
+
+def _xor_bytes(data, key):
+    out = bytearray()
+    for i, b in enumerate(data):
+        out.append(b ^ key[i % len(key)])
+    return bytes(out)
+
+def _encrypt_blob(plain, password):
+    salt = os.urandom(16)
+    key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100000, dklen=32)
+    data = plain.encode("utf-8")
+    cipher = _xor_bytes(data, key)
+    return base64.b64encode(salt).decode("ascii"), base64.b64encode(cipher).decode("ascii")
+
+def _decrypt_blob(salt_b64, cipher_b64, password):
+    salt = base64.b64decode(salt_b64)
+    cipher = base64.b64decode(cipher_b64)
+    key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100000, dklen=32)
+    return _xor_bytes(cipher, key).decode("utf-8")
+
+def _supabase_request(method, url, api_key, data=None):
+    headers = {
+        "apikey": api_key,
+        "Authorization": "Bearer " + api_key,
+        "Content-Type": "application/json",
+    }
+    body = json.dumps(data).encode("utf-8") if data is not None else None
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8")
+            try:
+                return resp.status, json.loads(raw) if raw else None
+            except Exception:
+                return resp.status, raw
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        try:
+            return e.code, json.loads(raw) if raw else None
+        except Exception:
+            return e.code, raw
+    except Exception as e:
+        return 0, {"error": str(e)}
+
+def handle_supabase_backup(body):
+    url = (body.get("supabaseUrl") or "").rstrip("/")
+    key = body.get("supabaseKey") or ""
+    password = body.get("password") or ""
+    if not url or not key or not password:
+        return 400, {"ok": False, "error": "Supabase URL, API key, and password are required."}
+    if len(password) < 6:
+        return 400, {"ok": False, "error": "Password must be at least 6 characters."}
+    # Read config file
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            config_text = f.read()
+    except Exception as e:
+        return 400, {"ok": False, "error": "Cannot read Teldrive config: %s" % e}
+    # Encrypt
+    salt_b64, cipher_b64 = _encrypt_blob(config_text, password)
+    # Store in Supabase
+    endpoint = url + "/rest/v1/teldrive_keys"
+    payload = {
+        "encrypted_data": cipher_b64,
+        "salt": salt_b64,
+    }
+    code, resp = _supabase_request("POST", endpoint, key, payload)
+    if code in (200, 201):
+        return 200, {"ok": True, "message": "Keys backed up to Supabase."}
+    return 400, {"ok": False, "error": "Supabase error %s: %s" % (code, resp)}
+
+def handle_supabase_restore(body):
+    url = (body.get("supabaseUrl") or "").rstrip("/")
+    key = body.get("supabaseKey") or ""
+    password = body.get("password") or ""
+    if not url or not key or not password:
+        return 400, {"ok": False, "error": "Supabase URL, API key, and password are required."}
+    endpoint = url + "/rest/v1/teldrive_keys?select=encrypted_data,salt&order=created_at.desc&limit=1"
+    code, resp = _supabase_request("GET", endpoint, key)
+    if code != 200 or not isinstance(resp, list) or not resp:
+        return 400, {"ok": False, "error": "Supabase error %s: %s" % (code, resp)}
+    row = resp[0]
+    try:
+        plain = _decrypt_blob(row["salt"], row["encrypted_data"], password)
+    except Exception as e:
+        return 400, {"ok": False, "error": "Decryption failed (wrong password?): %s" % e}
+    # Write to config file
+    try:
+        tmp = CONFIG_FILE + ".tmp-restore"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(plain)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CONFIG_FILE)
+    except Exception as e:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        return 400, {"ok": False, "error": "Cannot write config: %s" % e}
+    return 200, {"ok": True, "message": "Keys restored. Restart Teldrive to apply."}
+
+import base64
+import os
+import secrets
+import subprocess
+import time
+
+def config_exists():
+    return os.path.isfile(CONFIG_FILE)
+
+def teldrive_bin():
+    candidates = [
+        os.path.join(TD_HOME, ".local", "bin", "teldrive"),
+        "/data/data/com.termux/files/home/.local/bin/teldrive",
+        "teldrive",
+    ]
+    for c in candidates:
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    # try which
+    try:
+        out = subprocess.check_output(["which", "teldrive"], stderr=subprocess.DEVNULL, text=True).strip()
+        if out and os.path.isfile(out):
+            return out
+    except Exception:
+        pass
+    return None
+
+def handle_first_run_setup(body):
+    app_id = body.get("appId")
+    app_hash = (body.get("appHash") or "").strip()
+    db_url = (body.get("dbUrl") or "").strip()
+    if not app_id or not app_hash or not db_url:
+        return 400, {"ok": False, "error": "Telegram app ID, app hash, and database URL are required."}
+    try:
+        app_id = int(app_id)
+    except Exception:
+        return 400, {"ok": False, "error": "App ID must be a number."}
+    if os.path.exists(CONFIG_FILE):
+        return 400, {"ok": False, "error": "Config already exists. Delete it first for a fresh start."}
+    os.makedirs(os.path.dirname(CONFIG_FILE), mode=0o700, exist_ok=True)
+    signing_key = secrets.token_hex(32)
+    data_key = base64.b64encode(os.urandom(32)).decode("ascii")
+    enc_key = base64.b64encode(os.urandom(32)).decode("ascii")
+    config_text = """[http]
+address = "0.0.0.0:8090"
+
+[database]
+schema = "teldrive"
+url = "%s"
+auto-migrate-legacy = true
+prepare-stmt = false
+
+[telegram]
+backend = "remote"
+app-id = %d
+app-hash = "%s"
+upload-threads = 2
+rate-limit = true
+
+[security]
+signing-key = "%s"
+data-key = "%s"
+issuer = "teldrive-v2"
+allowed-users = []
+
+[encryption]
+active-key-version = 1
+keys = { 1 = "%s" }
+""" % (db_url, app_id, app_hash, signing_key, data_key, enc_key)
+    tmp = CONFIG_FILE + ".tmp-first"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(config_text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CONFIG_FILE)
+    except Exception as e:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        return 400, {"ok": False, "error": "Cannot write config: %s" % e}
+    # Try to start teldrive
+    tb = teldrive_bin()
+    if tb:
+        try:
+            subprocess.Popen(
+                [tb, "run", "--config", CONFIG_FILE],
+                stdout=open(os.path.join(TD_HOME, "teldrive.log"), "a"),
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+            )
+        except Exception as e:
+            return 200, {"ok": True, "message": "Config created. Could not start Teldrive: %s. Start it manually." % e}
+    else:
+        return 200, {"ok": True, "message": "Config created. Teldrive binary not found. Install Teldrive, then start it manually."}
+    # Wait up to 30s for teldrive to come up
+    for _ in range(30):
+        time.sleep(1)
+        if teldrive_up():
+            return 200, {"ok": True, "message": "Config created and Teldrive started."}
+    return 200, {"ok": True, "message": "Config created. Teldrive is starting. Wait a moment, then refresh."}
 
 
 def handle_logout():
@@ -815,6 +1049,12 @@ class Handler(BaseHTTPRequestHandler):
                 code, payload = handle_cleanup()
             elif path == "/api/apply-layout":
                 code, payload = handle_apply_layout(body)
+            elif path == "/api/supabase/backup":
+                code, payload = handle_supabase_backup(body)
+            elif path == "/api/supabase/restore":
+                code, payload = handle_supabase_restore(body)
+            elif path == "/api/first-run":
+                code, payload = handle_first_run_setup(body)
             elif path == "/api/logout":
                 code, payload = handle_logout()
             else:

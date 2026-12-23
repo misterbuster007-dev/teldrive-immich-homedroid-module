@@ -48,6 +48,23 @@
 <body>
 <main>
   <h1>Teldrive setup wizard</h1>
+
+  <section id="firstRunSection" class="hidden">
+    <h2>First run setup</h2>
+    <p class="warn">No config file found. Set up Teldrive for the first time.</p>
+    <label>Telegram API ID (from my.telegram.org)</label>
+    <input id="frAppId" placeholder="12345678" />
+    <label>Telegram API hash</label>
+    <input id="frAppHash" placeholder="abc123..." />
+    <label>Database URL (PostgreSQL connection string)</label>
+    <input id="frDbUrl" placeholder="postgresql://user:pass@host:port/db" />
+    <div class="row">
+      <button id="frRun" class="primary">Create config and start Teldrive</button>
+    </div>
+    <div id="frMsg" class="msg"></div>
+    <p class="warn">Teldrive binary: <span id="frBin">checking...</span></p>
+  </section>
+
   <p class="sub">Local page. It runs on the phone only (127.0.0.1:8091). Secrets are not shown here.</p>
 
   <section>
@@ -136,6 +153,22 @@
       <button id="runReal" class="primary" disabled>Make remote and test</button>
     </div>
     <div id="realMsg" class="msg"></div>
+
+  <h2>5. Back up keys to Supabase (optional)</h2>
+  <p class="warn">Saves your Teldrive config (keys, DB URL, app credentials) encrypted with a password to Supabase. Restore needs the Supabase URL, API key, and the same password.</p>
+  <p class="warn">Before backup, create the table in Supabase SQL editor:</p>
+  <pre>CREATE TABLE teldrive_keys (id bigserial primary key, encrypted_data text, salt text, created_at timestamptz default now());</pre>
+  <label>Supabase project URL</label>
+  <input id="sbUrl" placeholder="https://xxx.supabase.co" />
+  <label>Supabase API key (anon or service role)</label>
+  <input id="sbKey" placeholder="eyJ..." />
+  <label>Password (min 6 chars)</label>
+  <input id="sbPw" type="password" />
+  <div class="row">
+    <button id="sbBackup" class="primary">Back up keys</button>
+    <button id="sbRestore" class="secondary">Restore keys</button>
+  </div>
+  <div id="sbMsg" class="msg"></div>
     <div id="realBox" class="hidden">
       <dl class="kv">
         <dt>Remote</dt><dd id="rName"></dd>
@@ -267,6 +300,11 @@ $("saveLayout").onclick = async () => {
 };
 
 function render() {
+  const firstRun = !!status.firstRun;
+  $("firstRunSection").classList.toggle("hidden", !firstRun);
+  if (firstRun) {
+    $("frBin").textContent = status.teldriveBin || "not found";
+  }
   const up = !!status.teldriveUp;
   $("tdState").textContent = up ? "Teldrive is running" : "Teldrive is not reachable";
   $("tdState").className = "pill " + (up ? "ok" : "bad");
@@ -313,7 +351,12 @@ function render() {
 
   const canTest = !!u && up;
   $("runTest").disabled = !canTest;
-  $("runReal").disabled = !canTest;
+  const loggedInId = u ? u.accountId : null;
+  const realSelVal = $("realAccount").value;
+  $("runReal").disabled = !(canTest && loggedInId && loggedInId === realSelVal);
+  if (u && realSelVal && loggedInId !== realSelVal) {
+    showMsg($("realMsg"), "You are logged in as " + (u.username || loggedInId) + ". Select that account above, or log in to " + realSelVal + " first.", "bad");
+  }
   $("cleanup").disabled = !(status.testKey || status.testRemote);
 
   const tr = status.testRemote;
@@ -389,7 +432,10 @@ $("verifyCode").onclick = async () => {
   $("code").value = "";
   await refresh();
   if (r.needPassword) return showMsg($("loginMsg"), "Password needed. Enter the two-step password.", "ok");
-  showMsg($("loginMsg"), "Logged in as " + (r.user && r.user.username ? r.user.username : "Telegram user") + ".", "ok");
+  let text = "Logged in as " + (r.user && r.user.username ? r.user.username : "Telegram user") + ".";
+  if (r.autoRemote) text += " Remote " + r.autoRemote + " created and tested.";
+  else if (r.autoRemoteError) text += " Remote not created: " + r.autoRemoteError;
+  showMsg($("loginMsg"), text, r.autoRemoteError ? "bad" : "ok");
 };
 
 $("verifyPw").onclick = async () => {
@@ -400,7 +446,10 @@ $("verifyPw").onclick = async () => {
   $("password").value = "";
   if (!r.ok) return showMsg($("loginMsg"), r.error || "Password failed.", "bad");
   await refresh();
-  showMsg($("loginMsg"), "Logged in as " + (r.user && r.user.username ? r.user.username : "Telegram user") + ".", "ok");
+  let text = "Logged in as " + (r.user && r.user.username ? r.user.username : "Telegram user") + ".";
+  if (r.autoRemote) text += " Remote " + r.autoRemote + " created and tested.";
+  else if (r.autoRemoteError) text += " Remote not created: " + r.autoRemoteError;
+  showMsg($("loginMsg"), text, r.autoRemoteError ? "bad" : "ok");
 };
 
 $("runTest").onclick = async () => {
@@ -430,6 +479,39 @@ $("runReal").onclick = async () => {
   if (!r.ok) showMsg($("realMsg"), r.error || "Remote failed.", "bad");
   else showMsg($("realMsg"), "Remote " + r.remote + " works.", "ok");
   $("runReal").disabled = false;
+};
+
+// Supabase backup/restore
+$("sbBackup").onclick = async () => {
+  const r = await api("/api/supabase/backup", {
+    supabaseUrl: $("sbUrl").value.trim(),
+    supabaseKey: $("sbKey").value.trim(),
+    password: $("sbPw").value
+  });
+  showMsg($("sbMsg"), r.ok ? r.message : (r.error || "Backup failed."), r.ok ? "ok" : "bad");
+};
+$("sbRestore").onclick = async () => {
+  const r = await api("/api/supabase/restore", {
+    supabaseUrl: $("sbUrl").value.trim(),
+    supabaseKey: $("sbKey").value.trim(),
+    password: $("sbPw").value
+  });
+  showMsg($("sbMsg"), r.ok ? r.message : (r.error || "Restore failed."), r.ok ? "ok" : "bad");
+  if (r.ok) await refresh();
+};
+
+$("frRun").onclick = async () => {
+  $("frRun").disabled = true;
+  showMsg($("frMsg"), "Creating config and starting Teldrive...");
+  const r = await api("/api/first-run", {
+    appId: $("frAppId").value.trim(),
+    appHash: $("frAppHash").value.trim(),
+    dbUrl: $("frDbUrl").value.trim()
+  });
+  if (!r.ok) showMsg($("frMsg"), r.error || "Setup failed.", "bad");
+  else showMsg($("frMsg"), r.message || "Done.", "ok");
+  $("frRun").disabled = false;
+  await refresh(true);
 };
 
 refresh(true);
