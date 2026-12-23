@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Teldrive setup wizard</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --ok: #1a7f37; --bad: #b42318; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 0; padding: 16px; line-height: 1.45; }
+  main { max-width: 640px; margin: 0 auto; }
+  h1 { font-size: 1.35rem; margin: 0 0 4px; }
+  h2 { font-size: 1rem; margin: 0 0 8px; }
+  p.sub { margin: 0 0 16px; opacity: .75; font-size: .92rem; }
+  section { border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin: 0 0 14px; }
+  .pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: .8rem; border: 1px solid var(--line); }
+  .ok { color: var(--ok); border-color: var(--ok); }
+  .bad { color: var(--bad); border-color: var(--bad); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; align-items: center; }
+  input, button, select { font: inherit; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: inherit; }
+  select { background-color: #ffffff; color: #111111; }
+  select option { background-color: #ffffff; color: #111111; }
+  input { flex: 1 1 220px; min-width: 0; }
+  input.short { flex: 0 1 180px; }
+  select.role { flex: 0 0 auto; }
+  button { cursor: pointer; }
+  button.primary { background: #3b82f6; border-color: #3b82f6; color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  code, pre { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .86rem; }
+  pre { white-space: pre-wrap; word-break: break-word; margin: 6px 0 0; padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
+  .msg { margin: 8px 0 0; font-size: .9rem; }
+  .msg.bad { color: var(--bad); }
+  .msg.ok { color: var(--ok); }
+  .hidden { display: none !important; }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; font-size: .92rem; }
+  .kv dt { opacity: .7; }
+  .kv dd { margin: 0; word-break: break-word; }
+  .warn { font-size: .85rem; opacity: .75; margin: 8px 0 0; }
+  .accRow { border: 1px dashed var(--line); border-radius: 8px; padding: 8px; margin: 8px 0; }
+  .accRow .tag { font-weight: 600; min-width: 78px; }
+  label.radio { display: flex; gap: 8px; align-items: flex-start; padding: 6px 0; cursor: pointer; }
+  label.radio input { flex: 0 0 auto; margin-top: 4px; }
+  label.radio small { display: block; opacity: .75; }
+  .roleSplit { color: #3b82f6; }
+  .roleBackup { color: #1a7f37; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Teldrive setup wizard</h1>
+  <p class="sub">Local page. It runs on the phone only (127.0.0.1:8091). Secrets are not shown here.</p>
+
+  <section>
+    <h2>1. Choose your setup</h2>
+    <div class="row">
+      <span id="tdState" class="pill">checking Teldrive...</span>
+      <span id="layoutState" class="pill"></span>
+    </div>
+    <div id="accountRows"></div>
+    <div class="row">
+      <button id="addAcc">Add account</button>
+      <button id="saveLayout" class="primary">Save layout</button>
+      <button id="refresh">Refresh</button>
+    </div>
+    <p class="warn"><b>split</b>: stores files. Each new file goes to the split account with the least data. All split accounts are mounted for Immich. <b>backup</b>: gets a full copy of every file. It is not mounted. You need at least one split account (1 to 10 accounts in total). Type the Telegram username (without @) and save. The wizard adds it to Teldrive's allowed users and restarts Teldrive (about 1 minute).</p>
+    <div id="layoutMsg" class="msg"></div>
+    <div class="row">
+      <button id="planApply">Preview storage change</button>
+      <button id="runApply" class="primary">Apply storage change</button>
+    </div>
+    <p class="warn">After you add, remove or change an account, use <b>Preview</b>, then <b>Apply</b>. Apply moves or copies files and fixes the Immich links. It can take a long time.</p>
+    <div id="applyMsg" class="msg"></div>
+    <pre id="applyOut" class="hidden"></pre>
+  </section>
+
+  <section id="loginCard">
+    <h2>2. Log in with Telegram</h2>
+    <div class="row">
+      <label for="accountSel" class="hidden">Account</label>
+      <select id="accountSel"></select>
+      <span id="accState" class="pill"></span>
+    </div>
+    <div id="phoneStep">
+      <div class="row">
+        <input id="phone" type="tel" placeholder="+1234567890" autocomplete="tel" inputmode="tel">
+        <button id="sendCode" class="primary">Send Telegram code</button>
+      </div>
+      <p class="warn">Use the phone number of the selected Telegram account in full form, with the country code. Telegram sends the login code to your Telegram app.</p>
+    </div>
+    <div id="codeStep" class="hidden">
+      <div class="row">
+        <input id="code" type="text" placeholder="Login code from Telegram" autocomplete="one-time-code" inputmode="numeric">
+        <button id="verifyCode" class="primary">Verify code</button>
+      </div>
+    </div>
+    <div id="pwStep" class="hidden">
+      <div class="row">
+        <input id="password" type="password" placeholder="Telegram two-step password" autocomplete="current-password">
+        <button id="verifyPw" class="primary">Verify password</button>
+      </div>
+      <p class="warn">Two-step verification is on for this account. Enter the password you made in Telegram.</p>
+    </div>
+    <div id="loginMsg" class="msg"></div>
+    <div id="userBox" class="hidden">
+      <dl class="kv">
+        <dt>Telegram username</dt><dd id="uName"></dd>
+        <dt>User ID</dt><dd id="uId"></dd>
+        <dt>Role</dt><dd id="uRole"></dd>
+      </dl>
+      <p class="warn">Logged in. The session token stays in the helper memory only. To add another account, select it above and log in again.</p>
+    </div>
+  </section>
+
+  <section id="testCard">
+    <h2>3. Test API key and test remote</h2>
+    <p class="warn">This makes a temporary API key for the selected account and a temporary rclone remote (for example <code>teldrive-a-test</code>). It does not change your live rclone config. Clean up removes both.</p>
+    <div class="row">
+      <button id="runTest" class="primary" disabled>Create test key and run rclone test</button>
+      <button id="cleanup" disabled>Clean up test key and temp remote</button>
+    </div>
+    <div id="testMsg" class="msg"></div>
+    <div id="testBox" class="hidden">
+      <dl class="kv">
+        <dt>Test key</dt><dd id="tKey"></dd>
+        <dt>Test remote</dt><dd id="tRemote"></dd>
+      </dl>
+      <pre id="tList"></pre>
+    </div>
+  </section>
+
+  <section id="realCard">
+    <h2>4. Make real rclone remote</h2>
+    <p class="warn">Creates a permanent Teldrive API key for the selected account and writes a real remote (for example <code>teldrive-a</code>) into your live rclone config. Then runs rclone to check it.</p>
+    <div class="row">
+      <label>Account <select id="realAccount"></select></label>
+      <button id="runReal" class="primary" disabled>Make remote and test</button>
+    </div>
+    <div id="realMsg" class="msg"></div>
+    <div id="realBox" class="hidden">
+      <dl class="kv">
+        <dt>Remote</dt><dd id="rName"></dd>
+        <dt>Status</dt><dd id="rStatus"></dd>
+      </dl>
+      <pre id="rList"></pre>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let status = null;
+let localAccounts = [];   // {id, label, role, telegram_username, mount, rclone_remote}
+let rowsDirty = false;
+function blankRow(role) {
+  return { id: "", label: "", role, telegram_username: "", mount: "", rclone_remote: "" };
+}
+
+async function api(path, body) {
+  const opt = { method: body === undefined ? "GET" : "POST", headers: {} };
+  if (body !== undefined) {
+    opt.headers["Content-Type"] = "application/json";
+    opt.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opt);
+  let data = {};
+  try { data = await r.json(); } catch (e) {}
+  if (!r.ok && !data.error) data.error = "HTTP " + r.status;
+  return data;
+}
+
+function showMsg(el, text, cls) {
+  el.textContent = text || "";
+  el.className = "msg" + (cls ? " " + cls : "");
+}
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+function initialRowsFromStatus() {
+  const accts = (status && status.accounts) || [];
+  localAccounts = accts.map((a) => ({
+    id: a.id, label: a.label, role: a.role,
+    telegram_username: a.telegram_username || "",
+    mount: a.mount || "", rclone_remote: a.rclone_remote || "",
+  }));
+  if (!localAccounts.length) {
+    localAccounts = [blankRow("split")];
+  }
+}
+
+function renderRows() {
+  const box = $("accountRows");
+  box.innerHTML = "";
+  localAccounts.forEach((a, i) => {
+    const row = document.createElement("div");
+    row.className = "accRow";
+    const letter = String.fromCharCode(65 + i);
+    let html = '<div class="row">' +
+      '<span class="tag">Account ' + letter + '</span>' +
+      '<select class="role" data-i="' + i + '">' +
+        '<option value="split"' + (a.role === "split" ? " selected" : "") + '>split (stores files)</option>' +
+        '<option value="backup"' + (a.role === "backup" ? " selected" : "") + '>backup (full copy)</option>' +
+      '</select>' +
+      '<input class="short" type="text" data-i="' + i + '" value="' + esc(a.telegram_username) + '" placeholder="@username (optional)">';
+    if (localAccounts.length > 1) {
+      html += '<button data-del="' + i + '">Remove</button>';
+    }
+    html += '</div>';
+    row.innerHTML = html;
+    box.appendChild(row);
+  });
+  box.querySelectorAll("input.short").forEach((el) => {
+    el.oninput = () => { rowsDirty = true; localAccounts[+el.dataset.i].telegram_username = el.value.trim().replace(/^@+/, ""); };
+  });
+  box.querySelectorAll("select.role").forEach((el) => {
+    el.onchange = () => { rowsDirty = true; localAccounts[+el.dataset.i].role = el.value; };
+  });
+  box.querySelectorAll("button[data-del]").forEach((el) => {
+    el.onclick = () => { rowsDirty = true; localAccounts.splice(+el.dataset.del, 1); renderRows(); };
+  });
+}
+
+$("addAcc").onclick = () => {
+  if (localAccounts.length >= 10) return;
+  rowsDirty = true;
+  localAccounts.push(blankRow(localAccounts.some((a) => a.role === "split") ? "backup" : "split"));
+  renderRows();
+};
+
+$("saveLayout").onclick = async () => {
+  for (const a of localAccounts) {
+    if (a.telegram_username && !/^[A-Za-z0-9_]{2,32}$/.test(a.telegram_username)) {
+      return showMsg($("layoutMsg"), "Bad username: " + a.telegram_username + ". Use letters, numbers and _ only.", "bad");
+    }
+  }
+  $("saveLayout").disabled = true;
+  showMsg($("layoutMsg"), "Saving layout...");
+  const body = {
+    layout: "custom",
+    accounts: localAccounts.map((a) => ({ id: a.id || undefined, role: a.role, telegram_username: a.telegram_username || "" })),
+  };
+  if (body.accounts.some((a) => a.telegram_username)) {
+    showMsg($("layoutMsg"), "Saving layout and checking allowed users. Teldrive may restart (about 1 minute)...");
+  }
+  const r = await api("/api/layout", body);
+  $("saveLayout").disabled = false;
+  if (!r.ok) return showMsg($("layoutMsg"), r.error || "Save failed.", "bad");
+  rowsDirty = false;
+  await refresh(true);
+  let text = "Layout saved: " + r.layoutLabel + ".";
+  if (r.added && r.added.length) text += " Added to Teldrive allowed users: " + r.added.join(", ") + ".";
+  if (r.added && r.added.length) text += r.restarted ? " Teldrive restarted." : " Warning: Teldrive did not restart.";
+  if (r.warning) text += " " + r.warning;
+  const ch = r.changes || {};
+  const retired = ch.retired || [];
+  const newBk = ch.newBackups || [];
+  const newSp = ch.newSplits || [];
+  if (retired.length || newBk.length || newSp.length) {
+    let parts = [];
+    if (retired.length) parts.push(retired.length + " old split account(s) to move");
+    if (newBk.length) parts.push(newBk.length + " new backup account(s) to fill");
+    if (newSp.length) parts.push(newSp.length + " new split account(s)");
+    text += " Storage change: " + parts.join(", ") + ". Use Preview storage change, then Apply storage change.";
+  }
+  showMsg($("layoutMsg"), text, r.warning ? "bad" : "ok");
+};
+
+function render() {
+  const up = !!status.teldriveUp;
+  $("tdState").textContent = up ? "Teldrive is running" : "Teldrive is not reachable";
+  $("tdState").className = "pill " + (up ? "ok" : "bad");
+  $("layoutState").textContent = "Layout: " + (status.layoutLabel || "Custom");
+  $("layoutState").className = "pill";
+
+  const accts = status.accounts || [];
+  const sel = $("accountSel");
+  const cur = sel.value;
+  sel.innerHTML = "";
+  for (const a of accts) {
+    const o = document.createElement("option");
+    o.value = a.id;
+    o.textContent = a.label + " (" + a.role + ")" + (a.telegram_username ? " - " + a.telegram_username : " - no username") + (a.loggedIn ? " - logged in" : "");
+    sel.appendChild(o);
+  }
+  if (cur && accts.some((a) => a.id === cur)) sel.value = cur;
+  const realSel = $("realAccount");
+  const realCur = realSel.value;
+  realSel.innerHTML = "";
+  for (const a of accts) {
+    const o = document.createElement("option");
+    o.value = a.id;
+    o.textContent = a.label + " (" + a.role + ")" + (a.rclone_remote ? " - " + a.rclone_remote : "");
+    realSel.appendChild(o);
+  }
+  if (realCur && accts.some((a) => a.id === realCur)) realSel.value = realCur;
+  const curAcc = accts.find((a) => a.id === sel.value);
+
+  $("accState").textContent = curAcc && curAcc.telegram_username ? "Saved user: " + curAcc.telegram_username : "No saved user yet";
+  $("accState").className = "pill";
+
+  const flow = status.flow || {};
+  $("codeStep").classList.toggle("hidden", !(flow.active && flow.step === "code"));
+  $("pwStep").classList.toggle("hidden", !(flow.active && flow.step === "password"));
+
+  const u = status.user;
+  $("userBox").classList.toggle("hidden", !u);
+  if (u) {
+    $("uName").textContent = u.username || "(none)";
+    $("uId").textContent = u.userId;
+    $("uRole").textContent = u.role || "(none)";
+  }
+
+  const canTest = !!u && up;
+  $("runTest").disabled = !canTest;
+  $("runReal").disabled = !canTest;
+  $("cleanup").disabled = !(status.testKey || status.testRemote);
+
+  const tr = status.testRemote;
+  $("testBox").classList.toggle("hidden", !(status.testKey || tr));
+  if (status.testKey) $("tKey").textContent = status.testKey.name + " (" + status.testKey.id + ")";
+  if (tr) {
+    $("tRemote").textContent = tr.remote;
+    $("tList").textContent = tr.ok ? ("rclone lsd OK" + (tr.lines.length ? "\n" + tr.lines.join("\n") : "\n(no folders yet)")) : "rclone test failed";
+  }
+}
+
+async function refresh(refreshRows) {
+  status = await api("/api/status");
+  if (status.error) showMsg($("layoutMsg"), status.error, "bad");
+  if (refreshRows || !rowsDirty) {
+    initialRowsFromStatus();
+    renderRows();
+  }
+  render();
+}
+
+$("refresh").onclick = () => refresh(true);
+
+async function runApply(plan) {
+  $("planApply").disabled = true;
+  $("runApply").disabled = true;
+  showMsg($("applyMsg"), plan ? "Checking storage change..." : "Applying storage change. Keep this page open...");
+  const r = await api("/api/apply-layout", { plan });
+  $("planApply").disabled = false;
+  $("runApply").disabled = false;
+  const out = $("applyOut");
+  out.classList.toggle("hidden", !r.output);
+  out.textContent = r.output || "";
+  if (!r.ok) showMsg($("applyMsg"), r.error || "Failed.", "bad");
+  else showMsg($("applyMsg"), plan ? "Preview done. No files changed." : "Storage change applied.", "ok");
+}
+$("planApply").onclick = () => runApply(true);
+$("runApply").onclick = () => {
+  if (!confirm("Move or copy files and fix Immich links now? This can take a long time.")) return;
+  runApply(false);
+};
+
+$("accountSel").onchange = render;
+
+function enterSubmits(input, button) {
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); if (!button.disabled) button.click(); }
+  });
+}
+enterSubmits($("phone"), $("sendCode"));
+enterSubmits($("code"), $("verifyCode"));
+enterSubmits($("password"), $("verifyPw"));
+
+$("sendCode").onclick = async () => {
+  const phone = $("phone").value.trim();
+  const accountId = $("accountSel").value;
+  if (!phone.startsWith("+")) return showMsg($("loginMsg"), "Enter the number with + and country code.", "bad");
+  $("sendCode").disabled = true;
+  showMsg($("loginMsg"), "Asking Telegram for a code...");
+  const r = await api("/api/login/start", { accountId, phoneNumber: phone });
+  $("sendCode").disabled = false;
+  if (!r.ok) return showMsg($("loginMsg"), r.error || "Start failed.", "bad");
+  await refresh();
+  showMsg($("loginMsg"), "Code sent. Check your Telegram app and enter the code.", "ok");
+};
+
+$("verifyCode").onclick = async () => {
+  const code = $("code").value.trim();
+  if (!code) return showMsg($("loginMsg"), "Enter the code.", "bad");
+  showMsg($("loginMsg"), "Checking code...");
+  const r = await api("/api/login/code", { code });
+  if (!r.ok) return showMsg($("loginMsg"), r.error || "Code failed.", "bad");
+  $("code").value = "";
+  await refresh();
+  if (r.needPassword) return showMsg($("loginMsg"), "Password needed. Enter the two-step password.", "ok");
+  showMsg($("loginMsg"), "Logged in as " + (r.user && r.user.username ? r.user.username : "Telegram user") + ".", "ok");
+};
+
+$("verifyPw").onclick = async () => {
+  const password = $("password").value;
+  if (!password) return showMsg($("loginMsg"), "Enter the password.", "bad");
+  showMsg($("loginMsg"), "Checking password...");
+  const r = await api("/api/login/password", { password });
+  $("password").value = "";
+  if (!r.ok) return showMsg($("loginMsg"), r.error || "Password failed.", "bad");
+  await refresh();
+  showMsg($("loginMsg"), "Logged in as " + (r.user && r.user.username ? r.user.username : "Telegram user") + ".", "ok");
+};
+
+$("runTest").onclick = async () => {
+  const accountId = $("accountSel").value;
+  $("runTest").disabled = true;
+  showMsg($("testMsg"), "Making test key and running rclone...");
+  const r = await api("/api/test-remote", { accountId });
+  await refresh();
+  if (!r.ok) showMsg($("testMsg"), r.error || "Test failed.", "bad");
+  else showMsg($("testMsg"), "Test remote works. The live config was not changed.", "ok");
+};
+
+$("cleanup").onclick = async () => {
+  showMsg($("testMsg"), "Cleaning up...");
+  const r = await api("/api/cleanup", {});
+  $("testBox").classList.add("hidden");
+  await refresh();
+  showMsg($("testMsg"), r.ok ? ("Cleanup done: " + (r.notes || []).join(", ")) : (r.error || "Cleanup failed."), r.ok ? "ok" : "bad");
+};
+
+$("runReal").onclick = async () => {
+  const accountId = $("realAccount").value;
+  $("runReal").disabled = true;
+  showMsg($("realMsg"), "Making remote and running rclone...");
+  const r = await api("/api/create-remote", { accountId });
+  await refresh();
+  if (!r.ok) showMsg($("realMsg"), r.error || "Remote failed.", "bad");
+  else showMsg($("realMsg"), "Remote " + r.remote + " works.", "ok");
+  $("runReal").disabled = false;
+};
+
+refresh(true);
+setInterval(() => refresh(), 5000);
+</script>
+</body>
+</html>

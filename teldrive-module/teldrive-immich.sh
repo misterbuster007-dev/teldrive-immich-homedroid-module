@@ -1,0 +1,112 @@
+#!/system/bin/sh
+# Multi-account supervisor for Teldrive + Immich (root, service.d).
+# Reads accounts.json for split accounts and mounts each one with rclone.
+LOG=/data/local/tmp/teldrive-immich.log
+echo "$(date) supervisor starting" >> "$LOG"
+
+export PREFIX=/data/data/com.termux/files/usr
+export HOME=/data/data/com.termux/files/home
+export XDG_CACHE_HOME=$HOME/.cache
+export PATH=$PREFIX/bin:$HOME/.local/bin:$PATH
+STORAGE=/data/user/0/dev.homedroid/files/appdata/immich/storage
+ACCOUNTS=${TD_ACCOUNTS:-/data/adb/modules/teldrive-immich/accounts.json}
+RCLONE="$PREFIX/bin/rclone"
+PY="$PREFIX/bin/python3"
+RCONF="$HOME/.config/rclone/rclone.conf"
+
+rotate() {
+  F="$1"; MAX="$2"
+  [ -f "$F" ] || return 0
+  SZ=$(wc -c < "$F" 2>/dev/null || echo 0)
+  [ "$SZ" -gt "$MAX" ] && mv -f "$F" "$F.old" 2>/dev/null
+  return 0
+}
+
+until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 2; done
+
+i=0
+while [ $i -lt 720 ]; do
+  if [ -s "$HOME/.teldrive/config.toml" ] && [ -x "$PREFIX/bin/proot" ] && [ -d "$STORAGE" ] && [ -s "$ACCOUNTS" ]; then
+    break
+  fi
+  sleep 5; i=$((i+1))
+done
+echo "$(date) storage available" >> "$LOG"
+
+SLEEP=60
+LAST_HEALTH=0
+
+while true; do
+  rotate "$HOME/teldrive.log" 5242880
+  rotate "$LOG" 2097152
+  rotate "$HOME/immich-teldrive-backup.log" 2097152
+  for f in "$HOME"/rclone-mount*.log; do rotate "$f" 5242880; done
+  OK=1
+
+  if ! ps -A | grep -v grep | grep -q 'teldrive.*run'; then
+    echo "$(date) starting teldrive" >> "$LOG"
+    $PREFIX/bin/proot -b "$PREFIX/etc/resolv.conf:/etc/resolv.conf" \
+      $HOME/.local/bin/teldrive run --config $HOME/.teldrive/config.toml \
+      < /dev/null >> $HOME/teldrive.log 2>&1 &
+    sleep 10
+    ps -A | grep -v grep | grep -q 'teldrive.*run' || OK=0
+  fi
+
+  mkdir -p "$STORAGE" 2>/dev/null
+
+  SPLITS=$("$PY" - "$ACCOUNTS" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+for a in d.get("accounts", []):
+    if a.get("role") == "split" and a.get("mount") and a.get("rclone_remote"):
+        print("%s %s %s" % (a.get("id", ""), a["mount"], a["rclone_remote"]))
+PY
+)
+
+  printf '%s\n' "$SPLITS" | while read -r id mount remote; do
+    [ -n "$remote" ] || continue
+    MP="$STORAGE/$mount"
+    mkdir -p "$MP" 2>/dev/null
+    chown 10276:10276 "$MP" 2>/dev/null
+    if ! grep -qs " $MP fuse.rclone " /proc/mounts; then
+      echo "$(date) mounting rclone for $id ($remote)" >> "$LOG"
+      "$RCLONE" --config "$RCONF" mount "$remote:" "$MP" \
+        --vfs-cache-mode full --vfs-cache-max-size 5G --vfs-cache-max-age 24h \
+        --allow-other --uid 10276 --gid 10276 --umask 000 \
+        --daemon --log-file "$HOME/rclone-mount-$id.log"
+      sleep 3
+    fi
+  done
+
+  CHK=/data/local/tmp/teldrive-immich.mounts
+  : > "$CHK"
+  printf '%s\n' "$SPLITS" | while read -r id mount remote; do
+    [ -n "$remote" ] || continue
+    MP="$STORAGE/$mount"
+    if grep -qs " $MP fuse.rclone " /proc/mounts; then echo ok >> "$CHK"; else echo bad >> "$CHK"; fi
+  done
+  NM=$(grep -c ok "$CHK" 2>/dev/null); [ -n "$NM" ] || NM=0
+  if grep -q bad "$CHK" 2>/dev/null; then OK=0; fi
+  rm -f "$CHK"
+
+  if [ "$NM" -gt 0 ]; then
+    "$PREFIX/bin/bash" "$HOME/immich-teldrive-mover.sh"
+    "$PREFIX/bin/bash" "$HOME/immich-teldrive-orphan-sweep.sh"
+  fi
+
+  NOW=$(date +%s)
+  if [ $((NOW - LAST_HEALTH)) -ge 3600 ]; then
+    T=0; ps -A | grep -v grep | grep -q 'teldrive.*run' && T=1
+    echo "$(date) health teldrive=$T mounts=$NM" >> "$LOG"
+    LAST_HEALTH=$NOW
+  fi
+
+  if [ "$OK" = "1" ]; then SLEEP=60; else
+    SLEEP=$((SLEEP * 2)); [ "$SLEEP" -gt 600 ] && SLEEP=600
+    echo "$(date) failure; backing off ${SLEEP}s" >> "$LOG"
+  fi
+  sleep "$SLEEP"
+done

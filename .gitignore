@@ -1,0 +1,15 @@
+# Secrets and local notes - never commit
+teldrive-config.toml
+telegram_api.txt
+telegram_id.txt
+*.bak
+*.bak-allowed
+_phone/
+.state/
+/teldrive-wizard/accounts.json
+/teldrive-wizard/accounts.prev.json
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
