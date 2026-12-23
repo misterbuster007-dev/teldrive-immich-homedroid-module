@@ -93,6 +93,21 @@ def remote_bytes(remote):
         return 0
 
 
+def remote_path_exists(remote, path):
+    """True if `remote:path` exists (file or directory)."""
+    parent = os.path.dirname(path.rstrip("/"))
+    name = os.path.basename(path.rstrip("/"))
+    if parent:
+        p = rclone(["lsd", remote + ":" + parent], timeout=60)
+        if p.returncode == 0:
+            for line in p.stdout.splitlines():
+                parts = line.split()
+                if parts and parts[-1] == name:
+                    return True
+    p = rclone(["ls", remote + ":" + path], timeout=60)
+    return p.returncode == 0
+
+
 def rejigger_links():
     """Yield (link_path, mount, rel) for each symlink in upload/."""
     if not os.path.isdir(UPLOAD):
@@ -230,15 +245,19 @@ def main():
             log("%s -> %s (%s) via %s" % (rel, target["id"], how, mount))
             continue
 
-        if not already_on_target:
-            if delete_src:
-                p = rclone(["moveto", src_path, dst_path])
+        if not already_on_target and src:
+            if not remote_path_exists(src, REMOTE_PATH + "/" + rel):
+                log("nothing to copy for %s (source missing); re-pointing only" % rel)
+                already_on_target = True
             else:
-                p = rclone(["copyto", src_path, dst_path])
-            if p.returncode != 0:
-                log("FAILED %s: %s -> %s (%s)" % (rel, src, t_remote, (p.stderr or "").strip()[-200:]))
-                failed += 1
-                continue
+                if delete_src:
+                    p = rclone(["moveto", src_path, dst_path])
+                else:
+                    p = rclone(["copyto", src_path, dst_path])
+                if p.returncode != 0:
+                    log("FAILED %s: %s -> %s (%s)" % (rel, src, t_remote, (p.stderr or "").strip()[-200:]))
+                    failed += 1
+                    continue
 
         try:
             size = os.path.getsize(link_path)
@@ -262,6 +281,9 @@ def main():
         for s in splits:
             s_remote = s["rclone_remote"]
             if not remote_ok(s_remote):
+                continue
+            if not remote_path_exists(s_remote, REMOTE_PATH):
+                log("backup copy %s -> %s: source empty, skipped" % (s["id"], b["id"]))
                 continue
             if PLAN:
                 log("backup copy %s -> %s" % (s["id"], b["id"]))

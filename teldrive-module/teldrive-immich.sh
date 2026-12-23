@@ -14,6 +14,14 @@ RCLONE="$PREFIX/bin/rclone"
 PY="$PREFIX/bin/python3"
 RCONF="$HOME/.config/rclone/rclone.conf"
 
+teldrive_running() {
+  for p in /proc/[0-9]*; do
+    [ -r "$p/cmdline" ] || continue
+    tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q 'teldrive.*run' && return 0
+  done
+  return 1
+}
+
 rotate() {
   F="$1"; MAX="$2"
   [ -f "$F" ] || return 0
@@ -43,13 +51,13 @@ while true; do
   for f in "$HOME"/rclone-mount*.log; do rotate "$f" 5242880; done
   OK=1
 
-  if ! ps -A | grep -v grep | grep -q 'teldrive.*run'; then
+  if ! teldrive_running; then
     echo "$(date) starting teldrive" >> "$LOG"
     $PREFIX/bin/proot -b "$PREFIX/etc/resolv.conf:/etc/resolv.conf" \
       $HOME/.local/bin/teldrive run --config $HOME/.teldrive/config.toml \
       < /dev/null >> $HOME/teldrive.log 2>&1 &
     sleep 10
-    ps -A | grep -v grep | grep -q 'teldrive.*run' || OK=0
+    teldrive_running || OK=0
   fi
 
   mkdir -p "$STORAGE" 2>/dev/null
@@ -99,7 +107,7 @@ PY
 
   NOW=$(date +%s)
   if [ $((NOW - LAST_HEALTH)) -ge 3600 ]; then
-    T=0; ps -A | grep -v grep | grep -q 'teldrive.*run' && T=1
+    T=0; teldrive_running && T=1
     echo "$(date) health teldrive=$T mounts=$NM" >> "$LOG"
     LAST_HEALTH=$NOW
   fi
