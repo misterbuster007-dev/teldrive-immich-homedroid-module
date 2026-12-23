@@ -957,12 +957,36 @@ keys = { 1 = "%s" }
         except Exception:
             pass
         return 400, {"ok": False, "error": "Cannot write config: %s" % e}
-    # Try to start teldrive
+    # Try to start teldrive (use proot for DNS, like the supervisor does)
     tb = teldrive_bin()
     if tb:
+        proot_bin = None
+        proot_candidates = [
+            os.path.join(os.path.dirname(tb), "proot"),
+            "/data/data/com.termux/files/usr/bin/proot",
+            "/data/user/0/dev.homedroid/files/bin/proot",
+            "/usr/bin/proot",
+            "/system/bin/proot",
+        ]
+        for c in proot_candidates:
+            if os.path.isfile(c) and os.access(c, os.X_OK):
+                proot_bin = c
+                break
+        if proot_bin is None:
+            try:
+                out = subprocess.check_output(["which", "proot"], stderr=subprocess.DEVNULL, text=True).strip()
+                if out and os.path.isfile(out):
+                    proot_bin = out
+            except Exception:
+                pass
+        resolv = "/data/data/com.termux/files/usr/etc/resolv.conf"
         try:
+            if proot_bin and os.path.isfile(resolv):
+                cmd = [proot_bin, "-b", resolv + ":/etc/resolv.conf", tb, "run", "--config", CONFIG_FILE]
+            else:
+                cmd = [tb, "run", "--config", CONFIG_FILE]
             subprocess.Popen(
-                [tb, "run", "--config", CONFIG_FILE],
+                cmd,
                 stdout=open(os.path.join(TD_HOME, "teldrive.log"), "a"),
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,

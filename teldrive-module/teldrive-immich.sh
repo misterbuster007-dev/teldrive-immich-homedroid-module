@@ -34,7 +34,7 @@ until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 2; done
 
 i=0
 while [ $i -lt 720 ]; do
-  if [ -s "$HOME/.teldrive/config.toml" ] && [ -x "$PREFIX/bin/proot" ] && [ -d "$STORAGE" ] && [ -s "$ACCOUNTS" ]; then
+  if [ -s "$HOME/.teldrive/config.toml" ] && [ -d "$STORAGE" ]; then
     break
   fi
   sleep 5; i=$((i+1))
@@ -53,9 +53,23 @@ while true; do
 
   if ! teldrive_running; then
     echo "$(date) starting teldrive" >> "$LOG"
-    $PREFIX/bin/proot -b "$PREFIX/etc/resolv.conf:/etc/resolv.conf" \
+    # find proot
+    PROOT=""
+    for c in "$PREFIX/bin/proot" /data/user/0/dev.homedroid/files/bin/proot /usr/bin/proot /system/bin/proot; do
+      if [ -x "$c" ]; then PROOT="$c"; break; fi
+    done
+    if [ ! -s "$PREFIX/etc/resolv.conf" ]; then
+      mkdir -p "$PREFIX/etc" 2>/dev/null
+      echo "nameserver 8.8.8.8" > "$PREFIX/etc/resolv.conf" 2>/dev/null
+    fi
+    if [ -n "$PROOT" ] && [ -s "$PREFIX/etc/resolv.conf" ]; then
+      "$PROOT" -b "$PREFIX/etc/resolv.conf:/etc/resolv.conf" \
+        $HOME/.local/bin/teldrive run --config $HOME/.teldrive/config.toml \
+        < /dev/null >> $HOME/teldrive.log 2>&1 &
+    else
       $HOME/.local/bin/teldrive run --config $HOME/.teldrive/config.toml \
-      < /dev/null >> $HOME/teldrive.log 2>&1 &
+        < /dev/null >> $HOME/teldrive.log 2>&1 &
+    fi
     sleep 10
     teldrive_running || OK=0
   fi
