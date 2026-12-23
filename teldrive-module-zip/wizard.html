@@ -52,6 +52,12 @@
   <section id="firstRunSection" class="hidden">
     <h2>First run setup</h2>
     <p class="warn">No config file found. Set up Teldrive for the first time.</p>
+    <details>
+      <summary>Setup instructions (read before filling)</summary>
+      <p><b>Telegram app:</b> Go to https://my.telegram.org, log in, open "API development tools", create an app. Copy the API ID (number) and API hash.</p>
+      <p><b>Supabase database:</b> Create a free project at https://supabase.com. Go to Settings, Database, Connection string, Transaction pooler. Copy the URI. It uses port 6543. You do not need to add anything to it; the wizard adds required parameters automatically.</p>
+      <p><b>Note:</b> The database password is in the connection string. Keep it safe.</p>
+    </details>
     <label>Telegram API ID (from my.telegram.org)</label>
     <input id="frAppId" placeholder="12345678" autocomplete="off" />
     <label>Telegram API hash</label>

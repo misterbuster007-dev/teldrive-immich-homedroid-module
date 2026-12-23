@@ -909,6 +909,10 @@ def handle_first_run_setup(body):
     db_url = (body.get("dbUrl") or "").strip()
     if not app_id or not app_hash or not db_url:
         return 400, {"ok": False, "error": "Telegram app ID, app hash, and database URL are required."}
+    # Ensure Supabase pooler query params are present
+    if "default_query_exec_mode" not in db_url:
+        sep = "&" if "?" in db_url else "?"
+        db_url = db_url + sep + "sslmode=require&default_query_exec_mode=simple_protocol"
     try:
         app_id = int(app_id)
     except Exception:
