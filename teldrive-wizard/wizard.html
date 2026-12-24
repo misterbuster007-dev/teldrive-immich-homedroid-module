@@ -199,14 +199,17 @@ CREATE POLICY "teldrive_keys_insert" ON public.teldrive_keys FOR INSERT TO anon 
     <p class="warn"><b>Back up keys</b> saves your Teldrive config file to Supabase, encrypted with your password. It contains the keys, database URL, and Telegram app credentials. It does <b>not</b> save photos, Telegram chunks, or the file index. <b>Restore keys</b> reads the newest saved config and overwrites the config file on the phone.</p>
     <p class="warn strong"><b>Warning:</b> If you start a new setup with a new Supabase project, do not reuse an old project unless you restore the old config keys. The old file rows stay in the old project. New keys can make them unreadable. The orphan sweeper can delete old files that are visible but not linked in Immich.</p>
 
-    <label class="field">Supabase project URL
-      <input id="sbUrl" placeholder="https://xxx.supabase.co" />
+    <label class="field">Supabase project URL (like https://xxxx.supabase.co, not the dashboard link)
+      <input id="sbUrl" placeholder="https://xxxx.supabase.co" />
     </label>
     <label class="field">Supabase API key (publishable sb_publishable_... or secret sb_secret_...; legacy anon/service_role also accepted)
       <input id="sbKey" placeholder="sb_publishable_..." />
     </label>
-    <label class="field">Password (min 6 chars)
-      <input id="sbPw" type="password" />
+    <label class="field">Backup password (min 6 chars, save it in your password manager; needed to restore)
+      <input id="sbPw" name="teldrive-backup-password" type="password" autocomplete="new-password" minlength="6" />
+    </label>
+    <label class="field">Confirm backup password (for Back up keys)
+      <input id="sbPw2" name="teldrive-backup-password-confirm" type="password" autocomplete="new-password" minlength="6" />
     </label>
 
     <div class="box">
@@ -556,6 +559,10 @@ $("runReal").onclick = async () => {
 
 // Supabase backup/restore
 $("sbBackup").onclick = async () => {
+  const pw = $("sbPw").value;
+  const pw2 = $("sbPw2").value;
+  if (pw.length < 6) return showMsg($("sbMsg"), "Backup password must be at least 6 characters.", "bad");
+  if (pw !== pw2) return showMsg($("sbMsg"), "The two backup passwords do not match.", "bad");
   $("sbBackup").disabled = true;
   showMsg($("sbMsg"), "Backing up keys...");
   const r = await api("/api/supabase/backup", {
@@ -567,6 +574,7 @@ $("sbBackup").onclick = async () => {
   showMsg($("sbMsg"), r.ok ? r.message : (r.error || "Backup failed."), r.ok ? "ok" : "bad");
 };
 $("sbRestore").onclick = async () => {
+  if ($("sbPw").value.length < 6) return showMsg($("sbMsg"), "Enter the backup password you used when you saved the keys (min 6 chars).", "bad");
   if (!confirm("Restore keys now? This overwrites the config file on the phone.")) return;
   $("sbRestore").disabled = true;
   showMsg($("sbMsg"), "Restoring keys...");
