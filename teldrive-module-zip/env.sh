@@ -10,7 +10,7 @@ export TD_TELDRIVE="${TD_HOME}/bin/teldrive"
 export TD_RCLONE="${TD_HOME}/bin/rclone"
 export TD_PROOT="${TD_HOME}/bin/proot"
 export TD_FUSERMOUNT="${TD_HOME}/bin/fusermount3"
-export TD_ACCOUNTS="/data/adb/modules/teldrive-immich/accounts.json"
+export TD_ACCOUNTS="${TD_HOME}/accounts.json"
 export TD_STORAGE="/data/user/0/dev.homedroid/files/appdata/immich/storage"
 export TD_LOG="/data/adb/modules/teldrive-immich/supervisor.log"
 

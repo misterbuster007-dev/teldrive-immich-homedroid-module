@@ -16,7 +16,7 @@ TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
 STORAGE = os.environ.get("TD_STORAGE", os.environ.get(
     "IMMICH_STORAGE", "/data/user/0/dev.homedroid/files/appdata/immich/storage"))
 UPLOAD = os.path.join(STORAGE, "upload")
-ACCOUNTS = os.environ.get("TD_ACCOUNTS", "/data/adb/modules/teldrive-immich/accounts.json")
+ACCOUNTS = os.environ.get("TD_ACCOUNTS", os.path.join(TD_HOME, "accounts.json"))
 RCLONE = os.environ.get("TD_RCLONE") or os.path.join(TD_HOME, "bin/rclone")
 if not os.path.isfile(RCLONE):
     for _c in ("/usr/bin/rclone",):

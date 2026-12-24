@@ -7,7 +7,7 @@ if [ -f /data/adb/modules/teldrive-immich/env.sh ]; then
   . /data/adb/modules/teldrive-immich/env.sh
 fi
 STORAGE="${TD_STORAGE:-${IMMICH_STORAGE:-/data/user/0/dev.homedroid/files/appdata/immich/storage}}"
-ACCOUNTS="${TD_ACCOUNTS:-/data/adb/modules/teldrive-immich/accounts.json}"
+ACCOUNTS="${TD_ACCOUNTS:-$TD_HOME/accounts.json}"
 STAMP="${TD_SWEEP_STAMP:-$TD_HOME/.immich-orphan-sweep.stamp}"
 PY="${TD_PY:-$TD_HOME/usr/bin/python3}"
 RCLONE="${TD_RCLONE:-$TD_HOME/bin/rclone}"

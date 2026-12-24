@@ -32,7 +32,7 @@ import time
 TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
 STORAGE = os.environ.get("IMMICH_STORAGE", "/data/user/0/dev.homedroid/files/appdata/immich/storage")
 HOMEDIR = TD_HOME
-ACCOUNTS = os.environ.get("TD_ACCOUNTS", "/data/adb/modules/teldrive-immich/accounts.json")
+ACCOUNTS = os.environ.get("TD_ACCOUNTS", os.path.join(os.environ.get("TD_HOME", "/data/adb/teldrive-immich"), "accounts.json"))
 PREV = os.environ.get("TD_PREV", ACCOUNTS.replace("accounts.json", "accounts.prev.json"))
 RCLONE = os.environ.get("TD_RCLONE", None)
 if not RCLONE:

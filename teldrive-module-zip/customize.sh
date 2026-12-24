@@ -86,9 +86,9 @@ main() {
   chmod 755 "${TD_HOME}/immich-teldrive-mover.sh" "${TD_HOME}/immich-teldrive-orphan-sweep.sh"
   chmod 644 "${TD_HOME}/immich-teldrive-mover.py" "${TD_HOME}/layout-apply.py" "${TD_HOME}/accounts.json.template"
 
-  if [ ! -f "${MODPATH}/accounts.json" ]; then
-    cp -f "${MODPATH}/accounts.json.template" "${MODPATH}/accounts.json"
-    chmod 600 "${MODPATH}/accounts.json"
+  if [ ! -f "${TD_HOME}/accounts.json" ]; then
+    cp -f "${MODPATH}/accounts.json.template" "${TD_HOME}/accounts.json"
+    chmod 600 "${TD_HOME}/accounts.json"
   fi
 
   # Proot comes from Homedroid. Copy it into the module bin if it is there.
