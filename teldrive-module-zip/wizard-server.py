@@ -28,10 +28,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ACCOUNTS_FILE = os.path.join(HERE, "accounts.json")
 STATE_DIR = os.path.join(HERE, ".state")
 TMP_CONF = os.path.join(STATE_DIR, "test-rclone.conf")
-RCLONE_CONF = os.environ.get("TD_RCLONE_CONF", TD_HOME + "/.config/rclone/rclone.conf")
+_termux_rconf = "/data/data/com.termux/files/home/.config/rclone/rclone.conf"
+_mod_rconf = TD_HOME + "/.config/rclone/rclone.conf"
+RCLONE_CONF = os.environ.get("TD_RCLONE_CONF") or (os.path.isfile(_mod_rconf) and _mod_rconf) or (os.path.isfile(_termux_rconf) and _termux_rconf) or _mod_rconf
 
 RCLONE_CANDIDATES = [
     os.path.join(TD_HOME, ".local/bin/rclone"),
+    "/data/data/com.termux/files/usr/bin/rclone",
     "/usr/bin/rclone",
     "rclone",
 ]
@@ -715,9 +718,13 @@ def handle_start_apply(body):
         return 400, {"ok": False, "error": "layout-apply.py is not installed."}
     plan = bool(body.get("plan"))
     env = dict(os.environ)
+    env["TD_HOME"] = TD_HOME
     env["TD_ACCOUNTS"] = ACCOUNTS_FILE
     env["TD_PREV"] = os.path.join(HERE, "accounts.prev.json")
     env["TD_LAYOUT_LOG"] = os.path.join(HERE, "layout-apply.log")
+    env["TD_RCLONE"] = rclone_bin()
+    env["TD_RCONF"] = RCLONE_CONF
+    env["IMMICH_STORAGE"] = "/data/user/0/dev.homedroid/files/appdata/immich/storage"
     log_path = os.path.join(HERE, "apply-output.log")
     try:
         logf = open(log_path, "w", encoding="utf-8")
