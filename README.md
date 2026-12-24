@@ -59,6 +59,10 @@ If you reuse an old Supabase project and do not restore the old config:
 
 For a clean setup, use a new Supabase project. If you want the old files, restore the old config keys or keep the old config.
 
+### Rclone config location
+
+The module keeps rclone remotes in `/data/adb/teldrive-immich/etc/rclone.conf`. After you log in to an account in the wizard, the wizard writes that account's remote there. If the file is missing and an old Termux config exists at `/data/data/com.termux/files/home/.config/rclone/rclone.conf`, the supervisor and the wizard copy it into the module path at start.
+
 ## Split and backup accounts
 
 Each Telegram account has a role.
