@@ -1305,6 +1305,57 @@ def _write_rclone_remote(remote, secret):
     return None
 
 
+def _migrate_rclone_remotes():
+    """Rename legacy remote sections so they match accounts.json."""
+    try:
+        accounts = (load_accounts() or {}).get("accounts", [])
+    except Exception:
+        return
+    try:
+        with open(RCLONE_CONF, "r", encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return
+    except Exception:
+        return
+    changed = False
+    for acc in accounts:
+        if not isinstance(acc, dict):
+            continue
+        desired = (acc.get("rclone_remote") or ("teldrive-" + str(acc.get("id", "")))).strip()
+        if not desired:
+            continue
+        legacy = []
+        if acc.get("id") == "a" and desired != "teldrive":
+            legacy.append("teldrive")
+        for old in legacy:
+            if old == desired:
+                continue
+            if ("[%s]" % desired) in text:
+                continue
+            if ("[%s]" % old) not in text:
+                continue
+            text = text.replace("[%s]\n" % old, "[%s]\n" % desired, 1)
+            changed = True
+    if not changed:
+        return
+    tmp = RCLONE_CONF + ".tmp-migrate"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, RCLONE_CONF)
+        try:
+            os.chmod(RCLONE_CONF, 0o600)
+        except Exception:
+            pass
+    except Exception:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+
+
 # ---------- wizard login ----------
 
 def _read_auth():
@@ -1593,6 +1644,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
     rotate_log(os.path.join(HERE, "wizard.log"))
+    _migrate_rclone_remotes()
     if len(sys.argv) > 1 and sys.argv[1] == "--check":
         print("accounts:", json.dumps(load_accounts()))
         print("teldriveUp:", teldrive_up())

@@ -7,7 +7,7 @@
       "role": "split",
       "mount": "teldrive",
       "telegram_username": "",
-      "rclone_remote": "teldrive"
+      "rclone_remote": "teldrive-a"
     }
   ],
   "backup": {
