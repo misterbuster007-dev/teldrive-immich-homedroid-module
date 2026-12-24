@@ -10,7 +10,7 @@ main() {
   cd "${MODPATH}" || abort "! Failed to change directory to module path"
 
   # Unzip initial files
-  if ! unzip "${ZIPFILE}" module.prop env.sh post-fs-data.sh service.sh uninstall.sh cpython-arm64.tar.xz cacert.pem teldrive-immich.sh immich-teldrive-mover.sh immich-teldrive-mover.py immich-teldrive-orphan-sweep.sh layout-apply.py wizard-server.py wizard.html accounts.json.template fusermount3 rclone-arm64 teldrive-arm64 >/dev/null 2>&1; then
+  if ! unzip "${ZIPFILE}" module.prop env.sh post-fs-data.sh service.sh uninstall.sh cpython-arm64.tar.xz cacert.pem teldrive-immich.sh immich-teldrive-mover.sh immich-teldrive-mover.py immich-teldrive-orphan-sweep.sh layout-apply.py wizard-server.py wizard.html accounts.json.template fusermount3 rclone-arm64 teldrive-arm64 system/etc/resolv.conf >/dev/null 2>&1; then
     abort "! Failed to extract initial module files from ZIP"
   fi
 
@@ -72,7 +72,7 @@ main() {
 
   # Install scripts
   chmod 755 "${MODPATH}/teldrive-immich.sh" "${MODPATH}/immich-teldrive-mover.sh" "${MODPATH}/immich-teldrive-orphan-sweep.sh"
-  chmod 644 "${MODPATH}/layout-apply.py" "${MODPATH}/wizard-server.py" "${MODPATH}/wizard.html"
+  chmod 644 "${MODPATH}/layout-apply.py" "${MODPATH}/wizard-server.py" "${MODPATH}/wizard.html" "${MODPATH}/system/etc/resolv.conf"
   chmod 600 "${MODPATH}/accounts.json.template"
 
   # The supervisor calls mover and sweep from $TD_HOME.
