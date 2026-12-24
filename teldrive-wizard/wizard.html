@@ -102,8 +102,8 @@
     <details>
       <summary>Setup instructions (read before filling)</summary>
       <p><b>1. Your own Telegram app:</b> Go to https://my.telegram.org, log in, open "API development tools", and create an app. Copy the API ID (number) and API hash.</p>
-      <p><b>2. Supabase database:</b> Create a new free project at https://supabase.com. Open Settings, Database, Connection string, Transaction pooler. Copy the URI. It uses port 6543. The wizard adds the needed parameters.</p>
-      <p><b>3. Password:</b> The database password is inside the connection string. Keep it safe.</p>
+      <p><b>2. Supabase database:</b> Create a new free project at https://supabase.com. Click <b>Connect</b> at the top of the project page. Choose <b>Transaction pooler</b> (port 6543). Replace the password placeholder <code>[YOUR-DATABASE-PASSWORD]</code> in the URI with your database password. Copy the full URI and paste it below. The wizard adds the needed parameters.</p>
+      <p><b>3. Password with special characters:</b> If your password has characters like <code>@ ? # / &amp; %</code> or a space, paste it as it is. The wizard encodes the password for you.</p>
       <p class="warn strong"><b>Do not reuse an old Supabase project with new keys.</b> Use a new project, or restore your old config keys. If you reuse an old project with new keys, old files may become unreadable or conflict. The orphan sweeper can also delete old visible files that Immich does not link to.</p>
     </details>
     <label class="field">Telegram API ID (from my.telegram.org)
@@ -113,7 +113,7 @@
       <input id="frAppHash" placeholder="abc123..." autocomplete="off" />
     </label>
     <label class="field">Database URL (PostgreSQL connection string)
-      <input id="frDbUrl" placeholder="postgresql://user:pass@host:port/db" autocomplete="off" />
+      <input id="frDbUrl" placeholder="postgresql://postgres.[project-ref]:[YOUR-DATABASE-PASSWORD]@aws-1-[region].pooler.supabase.com:6543/postgres" autocomplete="off" />
     </label>
     <div class="row">
       <button id="frRun" class="primary">Create config and start Teldrive</button>

@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -328,13 +329,17 @@ def start_teldrive():
     try:
         os.makedirs(os.path.dirname(os.path.join(TD_HOME, "teldrive.log")), exist_ok=True)
         logf = open(os.path.join(TD_HOME, "teldrive.log"), "a")
+        os.makedirs(os.path.join(TD_HOME, ".tmp"), exist_ok=True)
+        env = dict(os.environ)
+        env["TMPDIR"] = os.path.join(TD_HOME, ".tmp")
+        env["PROOT_TMP_DIR"] = os.path.join(TD_HOME, ".tmp")
         if os.path.isfile("/etc/resolv.conf") and os.path.getsize("/etc/resolv.conf") > 0:
             cmd = [tb, "run", "--config", CONFIG_FILE]
         elif pb and os.path.isfile(TD_RESOLV):
             cmd = [pb, "-b", TD_RESOLV + ":/etc/resolv.conf", tb, "run", "--config", CONFIG_FILE]
         else:
             cmd = [tb, "run", "--config", CONFIG_FILE]
-        p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
         try:
             os.makedirs(TD_STATE, exist_ok=True)
             with open(TELDRIVE_PID_FILE, "w", encoding="utf-8") as f:
@@ -915,12 +920,38 @@ def handle_supabase_restore(body):
     return 200, {"ok": True, "message": "Keys restored. Restart Teldrive to apply."}
 
 
+def normalize_db_url(db_url):
+    """Fix a pasted Postgres URL: reject the password placeholder and
+    percent-encode reserved characters in a raw password."""
+    if "YOUR-DATABASE-PASSWORD" in db_url or "[YOUR-PASSWORD]" in db_url:
+        raise ValueError("Replace the password placeholder in the connection string with your database password.")
+    m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)(.*)$", db_url)
+    if not m:
+        return db_url
+    scheme, rest = m.group(1), m.group(2)
+    at = rest.rfind("@")
+    if at == -1:
+        return db_url
+    userinfo, hostpart = rest[:at], rest[at + 1:]
+    if ":" not in userinfo:
+        return db_url
+    user, pw = userinfo.split(":", 1)
+    reserved = "@?#/& %\"'<>\\[]{}|^`"
+    if any(c in pw for c in reserved):
+        pw = urllib.parse.quote(pw, safe="%")
+    return scheme + user + ":" + pw + "@" + hostpart
+
+
 def handle_first_run_setup(body):
     app_id = body.get("appId")
     app_hash = (body.get("appHash") or "").strip()
     db_url = (body.get("dbUrl") or "").strip()
     if not app_id or not app_hash or not db_url:
         return 400, {"ok": False, "error": "Telegram app ID, app hash, and database URL are required."}
+    try:
+        db_url = normalize_db_url(db_url)
+    except ValueError as e:
+        return 400, {"ok": False, "error": str(e)}
     if "default_query_exec_mode" not in db_url:
         sep = "&" if "?" in db_url else "?"
         db_url = db_url + sep + "sslmode=require&default_query_exec_mode=simple_protocol"

@@ -21,9 +21,11 @@ PROOT=${TD_PROOT:-$TD_HOME/bin/proot}
 export HOME="$TD_HOME"
 export PATH="$TD_HOME/bin:$TD_HOME/usr/bin:$PATH"
 export XDG_CACHE_HOME="$HOME/.cache"
+export TMPDIR="$HOME/.tmp"
+export PROOT_TMP_DIR="$HOME/.tmp"
 export TD_HOME TD_STATE TD_CONFIG TD_RCONF TD_RESOLV TD_STORAGE TD_ACCOUNTS TD_LOG TD_TELDRIVE TD_RCLONE TD_PY
 
-mkdir -p "$TD_STATE" "$HOME/.teldrive" "$HOME/etc" 2>/dev/null
+mkdir -p "$TD_STATE" "$HOME/.teldrive" "$HOME/etc" "$HOME/.tmp" 2>/dev/null
 
 # --- Single-supervisor lock -------------------------------------------------
 LOCK="$TD_STATE/supervisor.pid"

@@ -37,10 +37,14 @@ Teldrive keeps its file index in Postgres. Supabase gives you a hosted Postgres 
 
 1. Create a new free project at https://supabase.com.
 2. Wait until the project is ready.
-3. Open Settings, Database, Connection string.
-4. Choose "Transaction pooler". It uses port 6543.
-5. Copy the connection URI. It contains your database password.
+3. Click **Connect** at the top of the project page.
+4. Choose "Transaction pooler". It uses port 6543 and works on IPv4.
+5. Replace `[YOUR-DATABASE-PASSWORD]` in the URI with your database password. Copy the full URI.
 6. Paste the URI in the wizard. The wizard adds the needed parameters.
+
+If your password contains special characters such as `@`, `?`, `#`, `/`, `&`, `%`, or a space, paste it as it is. The wizard encodes the password for you. Do not encode it by hand.
+
+Supabase only shows the URI with a placeholder, not your password. You set the password when you create the project. If you forgot it, reset it in Supabase under Settings, Database.
 
 The Supabase project is the file index. Telegram holds the file chunks. The wizard key backup only saves `config.toml`. It does not save your photos or the file index. If you move to a new phone, you need the same Supabase database and the old `config.toml` keys (or restore the keys in the wizard).
 

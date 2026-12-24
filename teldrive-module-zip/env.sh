@@ -35,10 +35,10 @@ export XDG_CONFIG_HOME="${HOME}/.config"
 export XDG_DATA_HOME="${HOME}/.local/share"
 export XDG_STATE_HOME="${HOME}/.local/state"
 
-if [ -n "${MAGISK_VER+_}" ]; then
-  export TELDRIVE_TMPDIR="${HOME}/.tmp"
-else
-  export TMPDIR="${HOME}/.tmp"
-fi
+mkdir -p "${HOME}/.tmp" 2>/dev/null
+export TMPDIR="${HOME}/.tmp"
+export TELDRIVE_TMPDIR="${HOME}/.tmp"
+# proot uses /tmp by default, which does not exist on Android.
+export PROOT_TMP_DIR="${HOME}/.tmp"
 
 hash -r 2>/dev/null
