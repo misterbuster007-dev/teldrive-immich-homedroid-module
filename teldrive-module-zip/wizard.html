@@ -163,11 +163,16 @@
   <h2>5. Back up keys to Supabase (optional)</h2>
   <p class="warn">Saves your Teldrive config (keys, DB URL, app credentials) encrypted with a password to Supabase. Restore needs the Supabase URL, API key, and the same password.</p>
   <p class="warn">Before backup, create the table in Supabase SQL editor:</p>
-  <pre>CREATE TABLE teldrive_keys (id bigserial primary key, encrypted_data text, salt text, created_at timestamptz default now());</pre>
+  <pre>CREATE TABLE IF NOT EXISTS teldrive_keys (id bigserial primary key, encrypted_data text, salt text, created_at timestamptz default now());
+GRANT SELECT, INSERT ON public.teldrive_keys TO anon, authenticated;
+GRANT USAGE, SELECT ON SEQUENCE public.teldrive_keys_id_seq TO anon, authenticated;
+ALTER TABLE public.teldrive_keys ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "teldrive_keys_read" ON public.teldrive_keys FOR SELECT TO anon USING (true);
+CREATE POLICY "teldrive_keys_insert" ON public.teldrive_keys FOR INSERT TO anon WITH CHECK (true);</pre>
   <label>Supabase project URL</label>
   <input id="sbUrl" placeholder="https://xxx.supabase.co" />
-  <label>Supabase API key (anon or service role)</label>
-  <input id="sbKey" placeholder="eyJ..." />
+  <label>Supabase API key (publishable sb_publishable_... or secret sb_secret_...; legacy anon/service_role also accepted)</label>
+  <input id="sbKey" placeholder="sb_publishable_..." />
   <label>Password (min 6 chars)</label>
   <input id="sbPw" type="password" />
   <div class="row">
@@ -390,14 +395,30 @@ async function runApply(plan) {
   $("planApply").disabled = true;
   $("runApply").disabled = true;
   showMsg($("applyMsg"), plan ? "Checking storage change..." : "Applying storage change. Keep this page open...");
-  const r = await api("/api/apply-layout", { plan });
-  $("planApply").disabled = false;
-  $("runApply").disabled = false;
-  const out = $("applyOut");
-  out.classList.toggle("hidden", !r.output);
-  out.textContent = r.output || "";
-  if (!r.ok) showMsg($("applyMsg"), r.error || "Failed.", "bad");
-  else showMsg($("applyMsg"), plan ? "Preview done. No files changed." : "Storage change applied.", "ok");
+  try {
+    const r = await api("/api/apply-layout", { plan });
+    if (!r.ok && !r.started) {
+      showMsg($("applyMsg"), r.error || "Failed.", "bad");
+      return;
+    }
+    while (true) {
+      await new Promise((res) => setTimeout(res, 2000));
+      const s = await api("/api/apply-status");
+      const out = $("applyOut");
+      out.classList.toggle("hidden", !s.output);
+      out.textContent = s.output || "";
+      if (!s.running) {
+        if (s.ok) showMsg($("applyMsg"), plan ? "Preview done. No files changed." : "Storage change applied.", "ok");
+        else showMsg($("applyMsg"), "Failed. See output above.", "bad");
+        return;
+      }
+    }
+  } catch (e) {
+    showMsg($("applyMsg"), "Error: " + e, "bad");
+  } finally {
+    $("planApply").disabled = false;
+    $("runApply").disabled = false;
+  }
 }
 $("planApply").onclick = () => runApply(true);
 $("runApply").onclick = () => {

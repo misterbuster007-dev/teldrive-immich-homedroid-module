@@ -180,6 +180,9 @@ def find_account(acc_id):
     return None
 
 
+APPLY_JOB = {"proc": None, "log": None, "plan": False}
+
+
 def teldrive_pids():
     pids = []
     try:
@@ -199,12 +202,59 @@ def teldrive_pids():
     return pids
 
 
+def start_teldrive():
+    """Start Teldrive directly (proot + resolv.conf), not relying on the supervisor."""
+    if teldrive_pids():
+        return True
+    tb = teldrive_bin()
+    if not tb:
+        return False
+    proot_bin = None
+    proot_candidates = [
+        os.path.join(os.path.dirname(tb), "proot"),
+        "/data/data/com.termux/files/usr/bin/proot",
+        "/data/user/0/dev.homedroid/files/bin/proot",
+        "/usr/bin/proot",
+        "/system/bin/proot",
+    ]
+    for c in proot_candidates:
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            proot_bin = c
+            break
+    if proot_bin is None:
+        try:
+            out = subprocess.check_output(["which", "proot"], stderr=subprocess.DEVNULL, text=True).strip()
+            if out and os.path.isfile(out):
+                proot_bin = out
+        except Exception:
+            pass
+    resolv = "/data/data/com.termux/files/usr/etc/resolv.conf"
+    try:
+        os.makedirs(os.path.dirname(resolv), exist_ok=True)
+        if not os.path.isfile(resolv) or os.path.getsize(resolv) == 0:
+            with open(resolv, "w", encoding="utf-8") as f:
+                f.write("nameserver 8.8.8.8\n")
+    except Exception:
+        pass
+    try:
+        logf = open(os.path.join(TD_HOME, "teldrive.log"), "a")
+        if proot_bin and os.path.isfile(resolv):
+            cmd = [proot_bin, "-b", resolv + ":/etc/resolv.conf", tb, "run", "--config", CONFIG_FILE]
+        else:
+            cmd = [tb, "run", "--config", CONFIG_FILE]
+        subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    except Exception:
+        return False
+    for _ in range(30):
+        time.sleep(1)
+        if teldrive_up():
+            return True
+    return teldrive_up()
+
+
 def restart_teldrive():
-    """Stop Teldrive and wait for the supervisor to start it again."""
-    pids = teldrive_pids()
-    if not pids:
-        return True, None
-    for p in pids:
+    """Stop Teldrive and start it again directly (do not wait for the supervisor)."""
+    for p in teldrive_pids():
         try:
             os.kill(p, signal.SIGTERM)
         except Exception:
@@ -218,14 +268,12 @@ def restart_teldrive():
             os.kill(p, signal.SIGKILL)
         except Exception:
             pass
+    if not start_teldrive():
+        return False, "Teldrive did not come back. Check the service log."
     for _ in range(90):
         time.sleep(2)
-        try:
-            st, _ = http_json("GET", "/v1/health", timeout=2)
-            if st == 200:
-                return True, None
-        except Exception:
-            pass
+        if teldrive_up():
+            return True, None
     return False, "Teldrive did not come back in 180 seconds. Check the service log."
 
 
@@ -650,8 +698,12 @@ LAYOUT_APPLY_CANDIDATES = [
 ]
 
 
-def handle_apply_layout(body):
-    """Run layout-apply.py with or without --plan. Returns its text output."""
+def handle_start_apply(body):
+    """Start layout-apply.py in the background. Returns at once."""
+    global APPLY_JOB
+    proc = APPLY_JOB.get("proc")
+    if proc is not None and proc.poll() is None:
+        return 200, {"ok": True, "running": True, "message": "A storage change is already running."}
     script = None
     for c in LAYOUT_APPLY_CANDIDATES:
         if os.path.isfile(c):
@@ -664,22 +716,42 @@ def handle_apply_layout(body):
     env["TD_ACCOUNTS"] = ACCOUNTS_FILE
     env["TD_PREV"] = os.path.join(HERE, "accounts.prev.json")
     env["TD_LAYOUT_LOG"] = os.path.join(HERE, "layout-apply.log")
+    log_path = os.path.join(HERE, "apply-output.log")
+    try:
+        logf = open(log_path, "w", encoding="utf-8")
+    except Exception as e:
+        return 400, {"ok": False, "error": "Cannot open log: %s" % e}
     cmd = [sys.executable, script] + (["--plan"] if plan else [])
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True,
-                           timeout=900 if plan else 3600, env=env)
+        p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env)
     except Exception as e:
-        return 400, {"ok": False, "error": "layout-apply did not run: %s" % e}
-    out = (p.stdout or "")
-    if (p.stderr or "").strip():
-        out += "\n" + p.stderr
-    out = out.strip()
+        try:
+            logf.close()
+        except Exception:
+            pass
+        return 400, {"ok": False, "error": "layout-apply did not start: %s" % e}
+    logf.close()
+    APPLY_JOB = {"proc": p, "log": log_path, "plan": plan}
+    return 200, {"ok": True, "started": True, "plan": plan}
+
+
+def handle_apply_status():
+    job = APPLY_JOB
+    proc = job.get("proc")
+    if proc is None:
+        return 200, {"running": False, "output": "", "ok": None}
+    rc = proc.poll()
+    running = rc is None
+    out = ""
+    try:
+        with open(job["log"], "r", encoding="utf-8", errors="replace") as f:
+            out = f.read()
+    except Exception:
+        out = ""
     if len(out) > 12000:
         out = out[:12000] + "\n..."
-    if p.returncode != 0:
-        return 200, {"ok": False, "plan": plan, "output": out,
-                     "error": "layout-apply failed (exit %d). See the output." % p.returncode}
-    return 200, {"ok": True, "plan": plan, "output": out}
+    ok = None if running else (rc == 0)
+    return 200, {"running": running, "output": out, "ok": ok, "returncode": rc}
 
 
 def _write_rclone_remote(remote, secret):
@@ -798,9 +870,10 @@ def _decrypt_blob(salt_b64, cipher_b64, password):
 def _supabase_request(method, url, api_key, data=None):
     headers = {
         "apikey": api_key,
-        "Authorization": "Bearer " + api_key,
         "Content-Type": "application/json",
     }
+    if api_key.count(".") == 2 and api_key.startswith("eyJ"):
+        headers["Authorization"] = "Bearer " + api_key
     body = json.dumps(data).encode("utf-8") if data is not None else None
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
@@ -1050,6 +1123,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, f.read(), "text/html; charset=utf-8")
             if path == "/api/status":
                 return self._send(200, handle_status())
+            if path == "/api/apply-status":
+                code, payload = handle_apply_status()
+                return self._send(code, payload)
             if path == "/api/me":
                 code, payload = handle_me()
                 return self._send(code, payload)
@@ -1076,7 +1152,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/cleanup":
                 code, payload = handle_cleanup()
             elif path == "/api/apply-layout":
-                code, payload = handle_apply_layout(body)
+                code, payload = handle_start_apply(body)
             elif path == "/api/supabase/backup":
                 code, payload = handle_supabase_backup(body)
             elif path == "/api/supabase/restore":

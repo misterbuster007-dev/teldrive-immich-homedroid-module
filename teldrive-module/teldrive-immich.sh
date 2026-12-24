@@ -127,7 +127,7 @@ PY
   fi
 
   if [ "$OK" = "1" ]; then SLEEP=60; else
-    SLEEP=$((SLEEP * 2)); [ "$SLEEP" -gt 600 ] && SLEEP=600
+    SLEEP=$((SLEEP * 2)); [ "$SLEEP" -gt 120 ] && SLEEP=120
     echo "$(date) failure; backing off ${SLEEP}s" >> "$LOG"
   fi
   sleep "$SLEEP"
