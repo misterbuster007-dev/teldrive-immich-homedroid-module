@@ -199,8 +199,8 @@ CREATE POLICY "teldrive_keys_insert" ON public.teldrive_keys FOR INSERT TO anon 
     <p class="warn"><b>Back up keys</b> saves your Teldrive config file to Supabase, encrypted with your password. It contains the keys, database URL, and Telegram app credentials. It does <b>not</b> save photos, Telegram chunks, or the file index. <b>Restore keys</b> reads the newest saved config and overwrites the config file on the phone.</p>
     <p class="warn strong"><b>Warning:</b> If you start a new setup with a new Supabase project, do not reuse an old project unless you restore the old config keys. The old file rows stay in the old project. New keys can make them unreadable. The orphan sweeper can delete old files that are visible but not linked in Immich.</p>
 
-    <label class="field">Supabase project URL
-      <input id="sbUrl" placeholder="https://xxx.supabase.co" />
+    <label class="field">Supabase project URL (like https://xxxx.supabase.co, not the dashboard link)
+      <input id="sbUrl" placeholder="https://xxxx.supabase.co" />
     </label>
     <label class="field">Supabase API key (publishable sb_publishable_... or secret sb_secret_...; legacy anon/service_role also accepted)
       <input id="sbKey" placeholder="sb_publishable_..." />

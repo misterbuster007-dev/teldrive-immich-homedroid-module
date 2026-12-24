@@ -860,12 +860,32 @@ def _supabase_request(method, url, api_key, data=None):
         return 0, {"error": str(e)}
 
 
+def normalize_supabase_url(url):
+    """Accept the project URL in the forms users paste. Turn the dashboard
+    browser link into https://<ref>.supabase.co and drop /rest/v1."""
+    url = (url or "").strip().rstrip("/")
+    if not url:
+        return ""
+    if not re.match(r"^https?://", url, re.I):
+        url = "https://" + url
+    m = re.match(r"^https?://(?:www\.)?supabase\.com/dashboard/project/([a-z0-9]+)", url, re.I)
+    if m:
+        url = "https://%s.supabase.co" % m.group(1)
+    m = re.match(r"^(https?://[^/]+)(?:/.*)?$", url, re.I)
+    host = m.group(1) if m else url
+    if re.match(r"^https?://[a-z0-9]+(\.[a-z0-9]+)+\.supabase\.co$", host, re.I):
+        url = host
+    return url
+
+
 def handle_supabase_backup(body):
-    url = (body.get("supabaseUrl") or "").rstrip("/")
-    key = body.get("supabaseKey") or ""
+    url = normalize_supabase_url(body.get("supabaseUrl"))
+    key = (body.get("supabaseKey") or "").strip()
     password = body.get("password") or ""
     if not url or not key or not password:
         return 400, {"ok": False, "error": "Supabase URL, API key, and password are required."}
+    if not re.match(r"^https?://[a-z0-9.-]+\.supabase\.co$", url, re.I):
+        return 400, {"ok": False, "error": "Use your Supabase project URL, like https://xxxx.supabase.co. Find it on the project page under Connect or Settings, API. Do not paste the browser dashboard link."}
     if len(password) < 6:
         return 400, {"ok": False, "error": "Password must be at least 6 characters."}
     try:
@@ -882,15 +902,20 @@ def handle_supabase_backup(body):
     code, resp = _supabase_request("POST", endpoint, key, payload)
     if code in (200, 201):
         return 200, {"ok": True, "message": "Keys backed up to Supabase."}
-    return 400, {"ok": False, "error": "Supabase error %s: %s" % (code, resp)}
+    hint = ""
+    if code in (404, 405):
+        hint = " Check that you ran the SQL for the teldrive_keys table and that the URL is https://xxxx.supabase.co."
+    return 400, {"ok": False, "error": "Supabase error %s: %s.%s" % (code, resp, hint)}
 
 
 def handle_supabase_restore(body):
-    url = (body.get("supabaseUrl") or "").rstrip("/")
-    key = body.get("supabaseKey") or ""
+    url = normalize_supabase_url(body.get("supabaseUrl"))
+    key = (body.get("supabaseKey") or "").strip()
     password = body.get("password") or ""
     if not url or not key or not password:
         return 400, {"ok": False, "error": "Supabase URL, API key, and password are required."}
+    if not re.match(r"^https?://[a-z0-9.-]+\.supabase\.co$", url, re.I):
+        return 400, {"ok": False, "error": "Use your Supabase project URL, like https://xxxx.supabase.co. Find it on the project page under Connect or Settings, API. Do not paste the browser dashboard link."}
     endpoint = url + "/rest/v1/teldrive_keys?select=encrypted_data,salt&order=created_at.desc&limit=1"
     code, resp = _supabase_request("GET", endpoint, key)
     if code != 200 or not isinstance(resp, list) or not resp:
