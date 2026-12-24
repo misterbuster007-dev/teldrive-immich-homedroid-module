@@ -60,15 +60,23 @@ while true; do
 
   if ! teldrive_running; then
     echo "$(date) starting teldrive" >> "$LOG"
-    # ensure resolv.conf exists for DNS
-    if [ ! -s "$PREFIX/etc/resolv.conf" ]; then
-      mkdir -p "$PREFIX/etc" 2>/dev/null
-      echo "nameserver 8.8.8.8" > "$PREFIX/etc/resolv.conf" 2>/dev/null
-    fi
-    if [ -n "$PROOT" ] && [ -s "$PREFIX/etc/resolv.conf" ]; then
-      "$PROOT" -b "$PREFIX/etc/resolv.conf:/etc/resolv.conf" \
-        $HOME/.local/bin/teldrive run --config $HOME/.teldrive/config.toml \
+    if [ -s /etc/resolv.conf ]; then
+      # Magisk overlay provides /etc/resolv.conf: run Teldrive directly.
+      $HOME/.local/bin/teldrive run --config $HOME/.teldrive/config.toml \
         < /dev/null >> $HOME/teldrive.log 2>&1 &
+    elif [ -n "$PROOT" ]; then
+      if [ ! -s "$PREFIX/etc/resolv.conf" ]; then
+        mkdir -p "$PREFIX/etc" 2>/dev/null
+        echo "nameserver 8.8.8.8" > "$PREFIX/etc/resolv.conf" 2>/dev/null
+      fi
+      if [ -s "$PREFIX/etc/resolv.conf" ]; then
+        "$PROOT" -b "$PREFIX/etc/resolv.conf:/etc/resolv.conf" \
+          $HOME/.local/bin/teldrive run --config $HOME/.teldrive/config.toml \
+          < /dev/null >> $HOME/teldrive.log 2>&1 &
+      else
+        $HOME/.local/bin/teldrive run --config $HOME/.teldrive/config.toml \
+          < /dev/null >> $HOME/teldrive.log 2>&1 &
+      fi
     else
       $HOME/.local/bin/teldrive run --config $HOME/.teldrive/config.toml \
         < /dev/null >> $HOME/teldrive.log 2>&1 &

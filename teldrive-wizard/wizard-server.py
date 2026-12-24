@@ -238,7 +238,9 @@ def start_teldrive():
         pass
     try:
         logf = open(os.path.join(TD_HOME, "teldrive.log"), "a")
-        if proot_bin and os.path.isfile(resolv):
+        if os.path.isfile("/etc/resolv.conf") and os.path.getsize("/etc/resolv.conf") > 0:
+            cmd = [tb, "run", "--config", CONFIG_FILE]
+        elif proot_bin and os.path.isfile(resolv):
             cmd = [proot_bin, "-b", resolv + ":/etc/resolv.conf", tb, "run", "--config", CONFIG_FILE]
         else:
             cmd = [tb, "run", "--config", CONFIG_FILE]
