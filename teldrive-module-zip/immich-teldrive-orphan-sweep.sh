@@ -10,11 +10,8 @@ STORAGE="${TD_STORAGE:-${IMMICH_STORAGE:-/data/user/0/dev.homedroid/files/appdat
 ACCOUNTS="${TD_ACCOUNTS:-/data/adb/modules/teldrive-immich/accounts.json}"
 STAMP="${TD_SWEEP_STAMP:-$TD_HOME/.immich-orphan-sweep.stamp}"
 PY="${TD_PY:-$TD_HOME/usr/bin/python3}"
-[ -x "$PY" ] || PY="/data/data/com.termux/files/usr/bin/python3"
 RCLONE="${TD_RCLONE:-$TD_HOME/bin/rclone}"
-[ -x "$RCLONE" ] || RCLONE="/data/data/com.termux/files/usr/bin/rclone"
 RCONF="${TD_RCONF:-$TD_HOME/etc/rclone.conf}"
-[ -f "$RCONF" ] || RCONF="/data/data/com.termux/files/home/.config/rclone/rclone.conf"
 LOG="$TD_HOME/immich-teldrive-mover.log"
 MAX_AGE="${TD_SWEEP_MAX_AGE:-604800}"
 

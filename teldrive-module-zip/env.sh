@@ -1,6 +1,5 @@
 # shellcheck shell=sh
-# Module paths. All runtime data lives under $TD_HOME so the module does not
-# need Termux. Termux paths are only used for migration and as a fallback.
+# Module paths. All runtime data lives under $TD_HOME. The module is self-contained.
 
 export TD_HOME="/data/adb/teldrive-immich"
 export TD_STATE="${TD_HOME}/.state"
@@ -15,8 +14,6 @@ export TD_ACCOUNTS="/data/adb/modules/teldrive-immich/accounts.json"
 export TD_STORAGE="/data/user/0/dev.homedroid/files/appdata/immich/storage"
 export TD_LOG="/data/adb/modules/teldrive-immich/supervisor.log"
 
-export TD_TERMUX_HOME="/data/data/com.termux/files/home"
-export TD_TERMUX_PREFIX="/data/data/com.termux/files/usr"
 
 export HOME="${TD_HOME}"
 

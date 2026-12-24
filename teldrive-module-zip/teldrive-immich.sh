@@ -17,7 +17,6 @@ FUSERMOUNT=${TD_FUSERMOUNT:-$TD_HOME/bin/fusermount3}
 PY=${TD_PY:-$TD_HOME/usr/bin/python3}
 PROOT=${TD_PROOT:-$TD_HOME/bin/proot}
 [ -x "$PROOT" ] || PROOT=/data/user/0/dev.homedroid/files/bin/proot
-[ -x "$PROOT" ] || PROOT=/data/data/com.termux/files/usr/bin/proot
 export HOME="$TD_HOME"
 export PATH="$TD_HOME/bin:$TD_HOME/usr/bin:$PATH"
 export XDG_CACHE_HOME="$HOME/.cache"
@@ -99,22 +98,6 @@ unmount_storage_mounts() {
   return 0
 }
 
-import_rclone_conf() {
-  # Copy an old Termux rclone.conf into the module path if it is missing.
-  if [ -s "$TD_RCONF" ]; then return 0; fi
-  for old in /data/data/com.termux/files/home/.config/rclone/rclone.conf; do
-    if [ -s "$old" ]; then
-      mkdir -p "$(dirname "$TD_RCONF")" 2>/dev/null
-      if cp -f "$old" "$TD_RCONF" 2>/dev/null; then
-        chmod 600 "$TD_RCONF" 2>/dev/null
-        echo "$(date) imported rclone config from $old" >> "$LOG"
-        return 0
-      fi
-    fi
-  done
-  return 0
-}
-
 start_teldrive() {
   ensure_resolv
   if [ ! -x "$TELDRIVE" ]; then
@@ -156,7 +139,6 @@ SLEEP=60
 LAST_HEALTH=0
 
 while true; do
-  import_rclone_conf
   rotate "$HOME/teldrive.log" 5242880
   rotate "$LOG" 2097152
   rotate "$HOME/immich-teldrive-backup.log" 2097152

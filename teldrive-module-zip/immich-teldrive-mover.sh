@@ -5,5 +5,4 @@ if [ -f /data/adb/modules/teldrive-immich/env.sh ]; then
   . /data/adb/modules/teldrive-immich/env.sh
 fi
 PY="${TD_PY:-$TD_HOME/usr/bin/python3}"
-[ -x "$PY" ] || PY="/data/data/com.termux/files/usr/bin/python3"
 exec "$PY" "$TD_HOME/immich-teldrive-mover.py"

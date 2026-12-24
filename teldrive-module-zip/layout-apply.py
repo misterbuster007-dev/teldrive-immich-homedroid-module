@@ -30,30 +30,19 @@ import sys
 import time
 
 TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
-TERMUX_HOME = "/data/data/com.termux/files/home"
-TERMUX_PREFIX = "/data/data/com.termux/files/usr"
 STORAGE = os.environ.get("IMMICH_STORAGE", "/data/user/0/dev.homedroid/files/appdata/immich/storage")
 HOMEDIR = TD_HOME
 ACCOUNTS = os.environ.get("TD_ACCOUNTS", "/data/adb/modules/teldrive-immich/accounts.json")
 PREV = os.environ.get("TD_PREV", ACCOUNTS.replace("accounts.json", "accounts.prev.json"))
 RCLONE = os.environ.get("TD_RCLONE", None)
 if not RCLONE:
-    for _c in (os.path.join(TD_HOME, "bin/rclone"), TERMUX_PREFIX + "/bin/rclone"):
+    for _c in (os.path.join(TD_HOME, "bin/rclone"),):
         if os.path.isfile(_c):
             RCLONE = _c
             break
     if not RCLONE:
         RCLONE = "rclone"
-_mod_rconf = os.path.join(TD_HOME, "etc/rclone.conf")
-_termux_rconf = os.path.join(TERMUX_HOME, ".config/rclone/rclone.conf")
-if os.environ.get("TD_RCONF"):
-    RCONF = os.environ.get("TD_RCONF")
-elif os.path.isfile(_mod_rconf):
-    RCONF = _mod_rconf
-elif os.path.isfile(_termux_rconf):
-    RCONF = _termux_rconf
-else:
-    RCONF = _mod_rconf
+RCONF = os.environ.get("TD_RCONF") or os.path.join(TD_HOME, "etc/rclone.conf")
 LOG = os.environ.get("TD_LAYOUT_LOG", os.path.join(TD_HOME, "immich-teldrive-layout.log"))
 UPLOAD = os.path.join(STORAGE, "upload")
 REMOTE_PATH = "immich/upload"

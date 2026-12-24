@@ -19,15 +19,11 @@ UPLOAD = os.path.join(STORAGE, "upload")
 ACCOUNTS = os.environ.get("TD_ACCOUNTS", "/data/adb/modules/teldrive-immich/accounts.json")
 RCLONE = os.environ.get("TD_RCLONE") or os.path.join(TD_HOME, "bin/rclone")
 if not os.path.isfile(RCLONE):
-    for _c in ("/data/data/com.termux/files/usr/bin/rclone", "/usr/bin/rclone"):
+    for _c in ("/usr/bin/rclone",):
         if os.path.isfile(_c):
             RCLONE = _c
             break
 RCONF = os.environ.get("TD_RCONF") or os.path.join(TD_HOME, "etc/rclone.conf")
-if not os.path.isfile(RCONF):
-    _alt = "/data/data/com.termux/files/home/.config/rclone/rclone.conf"
-    if os.path.isfile(_alt):
-        RCONF = _alt
 LOG = os.path.join(TD_HOME, "immich-teldrive-mover.log")
 LOCK = os.path.join(TD_HOME, ".immich-teldrive-mover.lock")
 BKLOCK = os.path.join(TD_HOME, ".immich-teldrive-backup.lock")

@@ -41,14 +41,14 @@ main() {
   rm -rf "${temp}"
 
   # fusermount3 goes into the module bin so rclone can mount without
-  # the rclone.mount module or Termux.
+  # another module.
   if [ -f "${MODPATH}/fusermount3" ]; then
     cp -f "${MODPATH}/fusermount3" "${TD_HOME}/bin/fusermount3"
     chmod 755 "${TD_HOME}/bin/fusermount3"
   fi
 
   # Ship the patched rclone and teldrive binaries so the module does not
-  # depend on Termux or on a download.
+  # depend on another app or on a download.
   if [ -f "${MODPATH}/rclone-arm64" ]; then
     cp -f "${MODPATH}/rclone-arm64" "${TD_RCLONE}"
     chmod 755 "${TD_RCLONE}"

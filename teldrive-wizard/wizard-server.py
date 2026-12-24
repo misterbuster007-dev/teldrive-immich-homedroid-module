@@ -36,54 +36,25 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ACCOUNTS_FILE = os.environ.get("TD_ACCOUNTS", os.path.join(HERE, "accounts.json"))
 STATE_DIR = TD_STATE
 TMP_CONF = os.path.join(STATE_DIR, "test-rclone.conf")
-_mod_rconf = os.environ.get("TD_RCONF", TD_HOME + "/etc/rclone.conf")
-_termux_rconf = "/data/data/com.termux/files/home/.config/rclone/rclone.conf"
-RCLONE_CONF = os.environ.get("TD_RCONF") or _mod_rconf
-
-
-def migrate_rclone_conf():
-    """Copy an old Termux rclone.conf into the module path if it is missing."""
-    if os.path.isfile(RCLONE_CONF) and os.path.getsize(RCLONE_CONF) > 0:
-        return False
-    if not os.path.isfile(_termux_rconf) or os.path.getsize(_termux_rconf) == 0:
-        return False
-    try:
-        os.makedirs(os.path.dirname(RCLONE_CONF), mode=0o700, exist_ok=True)
-        with open(_termux_rconf, "r", encoding="utf-8") as f:
-            data = f.read()
-        tmp = RCLONE_CONF + ".tmp-migrate"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(data)
-        os.replace(tmp, RCLONE_CONF)
-        try:
-            os.chmod(RCLONE_CONF, 0o600)
-        except Exception:
-            pass
-        return True
-    except Exception:
-        return False
+RCLONE_CONF = os.environ.get("TD_RCONF") or (TD_HOME + "/etc/rclone.conf")
 IMMICH_STORAGE = os.environ.get("TD_STORAGE", "/data/user/0/dev.homedroid/files/appdata/immich/storage")
 TD_RESOLV = os.environ.get("TD_RESOLV", TD_HOME + "/etc/resolv.conf")
 TD_LOG = os.environ.get("TD_LOG", TD_HOME + "/supervisor.log")
 
 RCLONE_CANDIDATES = [
     os.path.join(TD_HOME, "bin", "rclone"),
-    "/data/data/com.termux/files/usr/bin/rclone",
     "/usr/bin/rclone",
     "rclone",
 ]
 
 TELDRIVE_CANDIDATES = [
     os.path.join(TD_HOME, "bin", "teldrive"),
-    "/data/data/com.termux/files/home/.local/bin/teldrive",
     "teldrive",
 ]
 
 PROOT_CANDIDATES = [
     os.path.join(TD_HOME, "bin", "proot"),
     "/data/user/0/dev.homedroid/files/bin/proot",
-    "/data/data/com.termux/files/usr/bin/proot",
     "/usr/bin/proot",
     "/system/bin/proot",
 ]
@@ -1597,8 +1568,6 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
     rotate_log(os.path.join(HERE, "wizard.log"))
-    if migrate_rclone_conf():
-        sys.stderr.write("wizard: imported old Termux rclone.conf into %s\n" % RCLONE_CONF)
     if len(sys.argv) > 1 and sys.argv[1] == "--check":
         print("accounts:", json.dumps(load_accounts()))
         print("teldriveUp:", teldrive_up())
