@@ -5,12 +5,18 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Teldrive setup wizard</title>
 <style>
-  :root { color-scheme: light dark; --line: #8884; --ok: #1a7f37; --bad: #b42318; }
+  :root { color-scheme: light dark; --line: #8884; --ok: #1a7f37; --bad: #b42318; --accent: #3b82f6; }
   * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
   body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 0; padding: 16px; line-height: 1.45; }
-  main { max-width: 640px; margin: 0 auto; }
+  main { width: 100%; max-width: 680px; margin: 0 auto; padding: 0 0 32px; }
+  @media (min-width: 720px) {
+    body { padding: 28px 32px 56px; }
+    main { max-width: 720px; }
+  }
   h1 { font-size: 1.35rem; margin: 0 0 4px; }
   h2 { font-size: 1rem; margin: 0 0 8px; }
+  h3 { font-size: .95rem; margin: 14px 0 6px; }
   p.sub { margin: 0 0 16px; opacity: .75; font-size: .92rem; }
   section { border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin: 0 0 14px; }
   .pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: .8rem; border: 1px solid var(--line); }
@@ -24,7 +30,8 @@
   input.short { flex: 0 1 180px; }
   select.role { flex: 0 0 auto; }
   button { cursor: pointer; }
-  button.primary { background: #3b82f6; border-color: #3b82f6; color: #fff; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.secondary { border-color: var(--accent); color: var(--accent); }
   button:disabled { opacity: .5; cursor: default; }
   code, pre { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .86rem; }
   pre { white-space: pre-wrap; word-break: break-word; margin: 6px 0 0; padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
@@ -36,42 +43,84 @@
   .kv dt { opacity: .7; }
   .kv dd { margin: 0; word-break: break-word; }
   .warn { font-size: .85rem; opacity: .75; margin: 8px 0 0; }
+  .warn.strong { color: var(--bad); opacity: 1; }
   .accRow { border: 1px dashed var(--line); border-radius: 8px; padding: 8px; margin: 8px 0; }
   .accRow .tag { font-weight: 600; min-width: 78px; }
-  label.radio { display: flex; gap: 8px; align-items: flex-start; padding: 6px 0; cursor: pointer; }
-  label.radio input { flex: 0 0 auto; margin-top: 4px; }
-  label.radio small { display: block; opacity: .75; }
-  .roleSplit { color: #3b82f6; }
-  .roleBackup { color: #1a7f37; }
+  .box { border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin-top: 10px; }
+  details summary { cursor: pointer; font-weight: 600; }
+  details[open] summary { margin-bottom: 6px; }
+  label.field { display: block; font-size: .88rem; margin-top: 8px; }
+  label.field input { display: block; width: 100%; margin-top: 3px; }
 </style>
 </head>
 <body>
 <main>
+  <section id="authSetup" class="hidden">
+    <h2>Create wizard login</h2>
+    <p class="warn">First use. Make a username and password for this wizard. This is not your Telegram account. It protects the wizard on the phone, Tailscale, and your local network.</p>
+    <label class="field">Username (3 to 32 letters, numbers, dots, dashes or underscores)
+      <input id="authSetupUser" autocomplete="username" autocapitalize="off" spellcheck="false" />
+    </label>
+    <label class="field">Password (min 8 characters)
+      <input id="authSetupPw" type="password" autocomplete="new-password" />
+    </label>
+    <label class="field">Confirm password
+      <input id="authSetupPw2" type="password" autocomplete="new-password" />
+    </label>
+    <div class="row">
+      <button id="authSetupBtn" class="primary">Create login</button>
+    </div>
+    <div id="authSetupMsg" class="msg"></div>
+  </section>
+
+  <section id="authLogin" class="hidden">
+    <h2>Wizard login</h2>
+    <p class="warn">Enter the wizard username and password you made on first use.</p>
+    <label class="field">Username
+      <input id="authLoginUser" autocomplete="username" autocapitalize="off" spellcheck="false" />
+    </label>
+    <label class="field">Password
+      <input id="authLoginPw" type="password" autocomplete="current-password" />
+    </label>
+    <div class="row">
+      <button id="authLoginBtn" class="primary">Log in</button>
+    </div>
+    <div id="authLoginMsg" class="msg"></div>
+  </section>
+
+  <div id="app" class="hidden">
   <h1>Teldrive setup wizard</h1>
+  <p class="sub">Web page on the phone and Tailscale. Login required. Secrets are not shown here.</p>
+  <div class="row">
+    <span id="who" class="pill"></span>
+    <button id="logoutBtn">Log out</button>
+  </div>
 
   <section id="firstRunSection" class="hidden">
     <h2>First run setup</h2>
-    <p class="warn">No config file found. Set up Teldrive for the first time.</p>
+    <p class="warn">No config file found. Set up Teldrive for the first time, or restore your keys below.</p>
     <details>
       <summary>Setup instructions (read before filling)</summary>
-      <p><b>Telegram app:</b> Go to https://my.telegram.org, log in, open "API development tools", create an app. Copy the API ID (number) and API hash.</p>
-      <p><b>Supabase database:</b> Create a free project at https://supabase.com. Go to Settings, Database, Connection string, Transaction pooler. Copy the URI. It uses port 6543. You do not need to add anything to it; the wizard adds required parameters automatically.</p>
-      <p><b>Note:</b> The database password is in the connection string. Keep it safe.</p>
+      <p><b>1. Your own Telegram app:</b> Go to https://my.telegram.org, log in, open "API development tools", and create an app. Copy the API ID (number) and API hash.</p>
+      <p><b>2. Supabase database:</b> Create a new free project at https://supabase.com. Open Settings, Database, Connection string, Transaction pooler. Copy the URI. It uses port 6543. The wizard adds the needed parameters.</p>
+      <p><b>3. Password:</b> The database password is inside the connection string. Keep it safe.</p>
+      <p class="warn strong"><b>Do not reuse an old Supabase project with new keys.</b> Use a new project, or restore your old config keys. If you reuse an old project with new keys, old files may become unreadable or conflict. The orphan sweeper can also delete old visible files that Immich does not link to.</p>
     </details>
-    <label>Telegram API ID (from my.telegram.org)</label>
-    <input id="frAppId" placeholder="12345678" autocomplete="off" />
-    <label>Telegram API hash</label>
-    <input id="frAppHash" placeholder="abc123..." autocomplete="off" />
-    <label>Database URL (PostgreSQL connection string)</label>
-    <input id="frDbUrl" placeholder="postgresql://user:pass@host:port/db" autocomplete="off" />
+    <label class="field">Telegram API ID (from my.telegram.org)
+      <input id="frAppId" placeholder="12345678" autocomplete="off" />
+    </label>
+    <label class="field">Telegram API hash
+      <input id="frAppHash" placeholder="abc123..." autocomplete="off" />
+    </label>
+    <label class="field">Database URL (PostgreSQL connection string)
+      <input id="frDbUrl" placeholder="postgresql://user:pass@host:port/db" autocomplete="off" />
+    </label>
     <div class="row">
       <button id="frRun" class="primary">Create config and start Teldrive</button>
     </div>
     <div id="frMsg" class="msg"></div>
     <p class="warn">Teldrive binary: <span id="frBin">checking...</span></p>
   </section>
-
-  <p class="sub">Local page. It runs on the phone only (127.0.0.1:8091). Secrets are not shown here.</p>
 
   <section>
     <h2>1. Choose your setup</h2>
@@ -130,64 +179,77 @@
         <dt>User ID</dt><dd id="uId"></dd>
         <dt>Role</dt><dd id="uRole"></dd>
       </dl>
-      <p class="warn">Logged in. The session token stays in the helper memory only. To add another account, select it above and log in again.</p>
+      <p class="warn">Logged in. The session token stays in the helper memory only. Login also creates the real rclone remote for this account. To add another account, select it above and log in again.</p>
     </div>
   </section>
 
-  <section id="testCard">
-    <h2>3. Test API key and test remote</h2>
-    <p class="warn">This makes a temporary API key for the selected account and a temporary rclone remote (for example <code>teldrive-a-test</code>). It does not change your live rclone config. Clean up removes both.</p>
-    <div class="row">
-      <button id="runTest" class="primary" disabled>Create test key and run rclone test</button>
-      <button id="cleanup" disabled>Clean up test key and temp remote</button>
-    </div>
-    <div id="testMsg" class="msg"></div>
-    <div id="testBox" class="hidden">
-      <dl class="kv">
-        <dt>Test key</dt><dd id="tKey"></dd>
-        <dt>Test remote</dt><dd id="tRemote"></dd>
-      </dl>
-      <pre id="tList"></pre>
-    </div>
-  </section>
-
-  <section id="realCard">
-    <h2>4. Make real rclone remote</h2>
-    <p class="warn">Creates a permanent Teldrive API key for the selected account and writes a real remote (for example <code>teldrive-a</code>) into your live rclone config. Then runs rclone to check it.</p>
-    <div class="row">
-      <label>Account <select id="realAccount"></select></label>
-      <button id="runReal" class="primary" disabled>Make remote and test</button>
-    </div>
-    <div id="realMsg" class="msg"></div>
-
-  <h2>5. Back up keys to Supabase (optional)</h2>
-  <p class="warn">Saves your Teldrive config (keys, DB URL, app credentials) encrypted with a password to Supabase. Restore needs the Supabase URL, API key, and the same password.</p>
-  <p class="warn">Before backup, create the table in Supabase SQL editor:</p>
-  <pre>CREATE TABLE IF NOT EXISTS teldrive_keys (id bigserial primary key, encrypted_data text, salt text, created_at timestamptz default now());
+  <section id="backupCard">
+    <h2>3. Back up and restore keys (optional)</h2>
+    <details>
+      <summary>Create the key backup table in Supabase (read once)</summary>
+      <p class="warn">This table is separate from Teldrive's file index. It holds only your encrypted config file. Run this SQL in the Supabase SQL editor:</p>
+      <pre>CREATE TABLE IF NOT EXISTS teldrive_keys (id bigserial primary key, encrypted_data text, salt text, created_at timestamptz default now());
 GRANT SELECT, INSERT ON public.teldrive_keys TO anon, authenticated;
 GRANT USAGE, SELECT ON SEQUENCE public.teldrive_keys_id_seq TO anon, authenticated;
 ALTER TABLE public.teldrive_keys ENABLE ROW LEVEL SECURITY;
 CREATE POLICY "teldrive_keys_read" ON public.teldrive_keys FOR SELECT TO anon USING (true);
 CREATE POLICY "teldrive_keys_insert" ON public.teldrive_keys FOR INSERT TO anon WITH CHECK (true);</pre>
-  <label>Supabase project URL</label>
-  <input id="sbUrl" placeholder="https://xxx.supabase.co" />
-  <label>Supabase API key (publishable sb_publishable_... or secret sb_secret_...; legacy anon/service_role also accepted)</label>
-  <input id="sbKey" placeholder="sb_publishable_..." />
-  <label>Password (min 6 chars)</label>
-  <input id="sbPw" type="password" />
-  <div class="row">
-    <button id="sbBackup" class="primary">Back up keys</button>
-    <button id="sbRestore" class="secondary">Restore keys</button>
-  </div>
-  <div id="sbMsg" class="msg"></div>
-    <div id="realBox" class="hidden">
-      <dl class="kv">
-        <dt>Remote</dt><dd id="rName"></dd>
-        <dt>Status</dt><dd id="rStatus"></dd>
-      </dl>
-      <pre id="rList"></pre>
+    </details>
+
+    <p class="warn"><b>Back up keys</b> saves your Teldrive config file to Supabase, encrypted with your password. It contains the keys, database URL, and Telegram app credentials. It does <b>not</b> save photos, Telegram chunks, or the file index. <b>Restore keys</b> reads the newest saved config and overwrites the config file on the phone.</p>
+    <p class="warn strong"><b>Warning:</b> If you start a new setup with a new Supabase project, do not reuse an old project unless you restore the old config keys. The old file rows stay in the old project. New keys can make them unreadable. The orphan sweeper can delete old files that are visible but not linked in Immich.</p>
+
+    <label class="field">Supabase project URL
+      <input id="sbUrl" placeholder="https://xxx.supabase.co" />
+    </label>
+    <label class="field">Supabase API key (publishable sb_publishable_... or secret sb_secret_...; legacy anon/service_role also accepted)
+      <input id="sbKey" placeholder="sb_publishable_..." />
+    </label>
+    <label class="field">Password (min 6 chars)
+      <input id="sbPw" type="password" />
+    </label>
+
+    <div class="box">
+      <h3>Back up keys to Supabase</h3>
+      <p class="warn">Use this when Teldrive is set up and you want a saved copy of the config.</p>
+      <button id="sbBackup" class="primary">Back up keys</button>
     </div>
+
+    <div class="box">
+      <h3>Restore keys from Supabase</h3>
+      <p class="warn">Use this on a clean install. It overwrites the config file on the phone. Restart the phone or the module after restore.</p>
+      <button id="sbRestore" class="secondary">Restore keys</button>
+    </div>
+
+    <div id="sbMsg" class="msg"></div>
   </section>
+
+  <section id="diagCard">
+    <h2>4. Advanced and diagnostics (optional)</h2>
+    <details id="diagDetails">
+      <summary>Debug, repair rclone remote, and diagnostics</summary>
+      <h3>Repair or test rclone remote (for mount)</h3>
+      <p class="warn">Login normally creates the real remote. Use this only if a split account is not mounted or you need to test a remote. Split accounts are mounted for Immich. Backup accounts are not mounted.</p>
+      <div class="row">
+        <label>Account <select id="realAccount"></select></label>
+        <button id="runReal" class="primary" disabled>Create or repair remote and test</button>
+      </div>
+      <div id="realMsg" class="msg"></div>
+      <div id="realBox" class="hidden">
+        <dl class="kv">
+          <dt>Remote</dt><dd id="rName"></dd>
+          <dt>Status</dt><dd id="rStatus"></dd>
+        </dl>
+        <pre id="rList"></pre>
+      </div>
+      <h3>Module diagnostics</h3>
+      <div class="row">
+        <button id="diagRun">Refresh diagnostics</button>
+      </div>
+      <pre id="diagOut" class="hidden"></pre>
+    </details>
+  </section>
+  </div>
 </main>
 
 <script>
@@ -333,6 +395,7 @@ function render() {
     sel.appendChild(o);
   }
   if (cur && accts.some((a) => a.id === cur)) sel.value = cur;
+
   const realSel = $("realAccount");
   const realCur = realSel.value;
   realSel.innerHTML = "";
@@ -360,28 +423,21 @@ function render() {
     $("uRole").textContent = u.role || "(none)";
   }
 
-  const canTest = !!u && up;
-  $("runTest").disabled = !canTest;
   const loggedInId = u ? u.accountId : null;
-  const realSelVal = $("realAccount").value;
-  $("runReal").disabled = !(canTest && loggedInId && loggedInId === realSelVal);
+  const realSelVal = realSel.value;
+  $("runReal").disabled = !(!!u && up && loggedInId && loggedInId === realSelVal);
   if (u && realSelVal && loggedInId !== realSelVal) {
     showMsg($("realMsg"), "You are logged in as " + (u.username || loggedInId) + ". Select that account above, or log in to " + realSelVal + " first.", "bad");
-  }
-  $("cleanup").disabled = !(status.testKey || status.testRemote);
-
-  const tr = status.testRemote;
-  $("testBox").classList.toggle("hidden", !(status.testKey || tr));
-  if (status.testKey) $("tKey").textContent = status.testKey.name + " (" + status.testKey.id + ")";
-  if (tr) {
-    $("tRemote").textContent = tr.remote;
-    $("tList").textContent = tr.ok ? ("rclone lsd OK" + (tr.lines.length ? "\n" + tr.lines.join("\n") : "\n(no folders yet)")) : "rclone test failed";
   }
 }
 
 async function refresh(refreshRows) {
   status = await api("/api/status");
-  if (status.error) showMsg($("layoutMsg"), status.error, "bad");
+  if (status.error) {
+    showMsg($("layoutMsg"), status.error, "bad");
+    if (status.setupRequired || /login|setup/i.test(status.error)) initAuth();
+    return;
+  }
   if (refreshRows || !rowsDirty) {
     initialRowsFromStatus();
     renderRows();
@@ -427,6 +483,7 @@ $("runApply").onclick = () => {
 };
 
 $("accountSel").onchange = render;
+$("realAccount").onchange = render;
 
 function enterSubmits(input, button) {
   input.addEventListener("keydown", (e) => {
@@ -461,7 +518,7 @@ $("verifyCode").onclick = async () => {
   if (r.needPassword) return showMsg($("loginMsg"), "Password needed. Enter the two-step password.", "ok");
   let text = "Logged in as " + (r.user && r.user.username ? r.user.username : "Telegram user") + ".";
   if (r.autoRemote) text += " Remote " + r.autoRemote + " created and tested.";
-  else if (r.autoRemoteError) text += " Remote not created: " + r.autoRemoteError;
+  else if (r.autoRemoteError) text += " Remote not created: " + r.autoRemoteError + ". Open Advanced and diagnostics at the bottom to repair it.";
   showMsg($("loginMsg"), text, r.autoRemoteError ? "bad" : "ok");
 };
 
@@ -475,54 +532,50 @@ $("verifyPw").onclick = async () => {
   await refresh();
   let text = "Logged in as " + (r.user && r.user.username ? r.user.username : "Telegram user") + ".";
   if (r.autoRemote) text += " Remote " + r.autoRemote + " created and tested.";
-  else if (r.autoRemoteError) text += " Remote not created: " + r.autoRemoteError;
+  else if (r.autoRemoteError) text += " Remote not created: " + r.autoRemoteError + ". Open Advanced and diagnostics at the bottom to repair it.";
   showMsg($("loginMsg"), text, r.autoRemoteError ? "bad" : "ok");
-};
-
-$("runTest").onclick = async () => {
-  const accountId = $("accountSel").value;
-  $("runTest").disabled = true;
-  showMsg($("testMsg"), "Making test key and running rclone...");
-  const r = await api("/api/test-remote", { accountId });
-  await refresh();
-  if (!r.ok) showMsg($("testMsg"), r.error || "Test failed.", "bad");
-  else showMsg($("testMsg"), "Test remote works. The live config was not changed.", "ok");
-};
-
-$("cleanup").onclick = async () => {
-  showMsg($("testMsg"), "Cleaning up...");
-  const r = await api("/api/cleanup", {});
-  $("testBox").classList.add("hidden");
-  await refresh();
-  showMsg($("testMsg"), r.ok ? ("Cleanup done: " + (r.notes || []).join(", ")) : (r.error || "Cleanup failed."), r.ok ? "ok" : "bad");
 };
 
 $("runReal").onclick = async () => {
   const accountId = $("realAccount").value;
   $("runReal").disabled = true;
-  showMsg($("realMsg"), "Making remote and running rclone...");
+  showMsg($("realMsg"), "Creating remote and testing rclone...");
   const r = await api("/api/create-remote", { accountId });
   await refresh();
-  if (!r.ok) showMsg($("realMsg"), r.error || "Remote failed.", "bad");
-  else showMsg($("realMsg"), "Remote " + r.remote + " works.", "ok");
+  if (!r.ok) {
+    showMsg($("realMsg"), r.error || "Remote failed.", "bad");
+  } else {
+    showMsg($("realMsg"), "Remote " + r.remote + " works. Split accounts can now be mounted.", "ok");
+    $("realBox").classList.remove("hidden");
+    $("rName").textContent = r.remote || "";
+    $("rStatus").textContent = r.verified ? "rclone test OK" : "created, test not confirmed";
+    $("rList").textContent = (r.lines && r.lines.length) ? r.lines.join("\n") : "(no folders yet)";
+  }
   $("runReal").disabled = false;
 };
 
 // Supabase backup/restore
 $("sbBackup").onclick = async () => {
+  $("sbBackup").disabled = true;
+  showMsg($("sbMsg"), "Backing up keys...");
   const r = await api("/api/supabase/backup", {
     supabaseUrl: $("sbUrl").value.trim(),
     supabaseKey: $("sbKey").value.trim(),
     password: $("sbPw").value
   });
+  $("sbBackup").disabled = false;
   showMsg($("sbMsg"), r.ok ? r.message : (r.error || "Backup failed."), r.ok ? "ok" : "bad");
 };
 $("sbRestore").onclick = async () => {
+  if (!confirm("Restore keys now? This overwrites the config file on the phone.")) return;
+  $("sbRestore").disabled = true;
+  showMsg($("sbMsg"), "Restoring keys...");
   const r = await api("/api/supabase/restore", {
     supabaseUrl: $("sbUrl").value.trim(),
     supabaseKey: $("sbKey").value.trim(),
     password: $("sbPw").value
   });
+  $("sbRestore").disabled = false;
   showMsg($("sbMsg"), r.ok ? r.message : (r.error || "Restore failed."), r.ok ? "ok" : "bad");
   if (r.ok) await refresh();
 };
@@ -541,8 +594,82 @@ $("frRun").onclick = async () => {
   await refresh(true);
 };
 
-refresh(true);
-setInterval(() => refresh(), 5000);
+$("diagRun").onclick = async () => {
+  showMsg($("diagOut"), "Loading...");
+  $("diagOut").classList.remove("hidden");
+  const d = await api("/api/diagnostics");
+  $("diagOut").textContent = JSON.stringify(d, null, 2);
+};
+
+// Wizard login (first-use setup, login screen, session cookie)
+let appTimer = null;
+function stopAppTimer() {
+  if (appTimer) { clearInterval(appTimer); appTimer = null; }
+}
+
+async function initAuth() {
+  const a = await api("/api/auth/status");
+  const setup = !!a.setupRequired;
+  const authed = !!a.authenticated;
+  $("authSetup").classList.toggle("hidden", !setup);
+  $("authLogin").classList.toggle("hidden", setup || authed);
+  $("app").classList.toggle("hidden", !authed);
+  if (authed) {
+    $("who").textContent = "Logged in as " + (a.username || "");
+    await refresh(true);
+    if (!appTimer) appTimer = setInterval(() => refresh(), 5000);
+  } else {
+    stopAppTimer();
+  }
+  return a;
+}
+
+$("authSetupBtn").onclick = async () => {
+  const username = $("authSetupUser").value.trim();
+  const password = $("authSetupPw").value;
+  const confirm = $("authSetupPw2").value;
+  if (!/^[A-Za-z0-9_.-]{3,32}$/.test(username)) {
+    return showMsg($("authSetupMsg"), "Username must be 3 to 32 letters, numbers, dots, dashes or underscores.", "bad");
+  }
+  if (password.length < 8) return showMsg($("authSetupMsg"), "Password must be at least 8 characters.", "bad");
+  if (password !== confirm) return showMsg($("authSetupMsg"), "Passwords do not match.", "bad");
+  $("authSetupBtn").disabled = true;
+  showMsg($("authSetupMsg"), "Creating login...");
+  const r = await api("/api/auth/setup", { username, password });
+  $("authSetupBtn").disabled = false;
+  if (!r.ok) return showMsg($("authSetupMsg"), r.error || "Setup failed.", "bad");
+  $("authSetupPw").value = "";
+  $("authSetupPw2").value = "";
+  await initAuth();
+};
+
+$("authLoginBtn").onclick = async () => {
+  const username = $("authLoginUser").value.trim();
+  const password = $("authLoginPw").value;
+  if (!username || !password) return showMsg($("authLoginMsg"), "Enter your username and password.", "bad");
+  $("authLoginBtn").disabled = true;
+  showMsg($("authLoginMsg"), "Checking login...");
+  const r = await api("/api/auth/login", { username, password });
+  $("authLoginBtn").disabled = false;
+  if (!r.ok) return showMsg($("authLoginMsg"), r.error || "Login failed.", "bad");
+  $("authLoginPw").value = "";
+  showMsg($("authLoginMsg"), "");
+  await initAuth();
+};
+
+$("logoutBtn").onclick = async () => {
+  await api("/api/auth/logout", {});
+  stopAppTimer();
+  await initAuth();
+};
+
+enterSubmits($("authSetupUser"), $("authSetupBtn"));
+enterSubmits($("authSetupPw"), $("authSetupBtn"));
+enterSubmits($("authSetupPw2"), $("authSetupBtn"));
+enterSubmits($("authLoginUser"), $("authLoginBtn"));
+enterSubmits($("authLoginPw"), $("authLoginBtn"));
+
+initAuth();
 </script>
 </body>
 </html>

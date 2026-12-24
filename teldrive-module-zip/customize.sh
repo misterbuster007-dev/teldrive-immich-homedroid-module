@@ -10,11 +10,15 @@ main() {
   cd "${MODPATH}" || abort "! Failed to change directory to module path"
 
   # Unzip initial files
-  if ! unzip "${ZIPFILE}" module.prop env.sh post-fs-data.sh service.sh uninstall.sh cpython-arm64.tar.xz cacert.pem teldrive-immich.sh immich-teldrive-mover.sh immich-teldrive-orphan-sweep.sh layout-apply.py wizard-server.py wizard.html accounts.json.template fusermount3 >/dev/null 2>&1; then
+  if ! unzip "${ZIPFILE}" module.prop env.sh post-fs-data.sh service.sh uninstall.sh cpython-arm64.tar.xz cacert.pem teldrive-immich.sh immich-teldrive-mover.sh immich-teldrive-mover.py immich-teldrive-orphan-sweep.sh layout-apply.py wizard-server.py wizard.html accounts.json.template fusermount3 rclone-arm64 teldrive-arm64 >/dev/null 2>&1; then
     abort "! Failed to extract initial module files from ZIP"
   fi
 
   . ./env.sh || abort "! Failed to load environment configurations"
+
+  # Create dirs before mktemp (TMPDIR points into TD_HOME)
+  mkdir -p "${TD_HOME}/.tmp" "${TD_HOME}/.config" "${TD_HOME}/.cache" \
+           "${TD_HOME}/bin" "${TD_HOME}/etc" "${TD_HOME}/.teldrive" "${TD_STATE}"
 
   # Extract CPython
   temp=$(mktemp -d -p "${TMPDIR:-/tmp}") || abort "! Failed to create temporary directory"
@@ -36,11 +40,22 @@ main() {
 
   rm -rf "${temp}"
 
-  # Install fusermount3 so rclone can mount without the rclone.mount module
+  # fusermount3 goes into the module bin so rclone can mount without
+  # the rclone.mount module or Termux.
   if [ -f "${MODPATH}/fusermount3" ]; then
-    mkdir -p "${TD_PREFIX:-/data/data/com.termux/files/usr}/bin"
-    cp -f "${MODPATH}/fusermount3" "${TD_PREFIX:-/data/data/com.termux/files/usr}/bin/fusermount3"
-    chmod 755 "${TD_PREFIX:-/data/data/com.termux/files/usr}/bin/fusermount3"
+    cp -f "${MODPATH}/fusermount3" "${TD_HOME}/bin/fusermount3"
+    chmod 755 "${TD_HOME}/bin/fusermount3"
+  fi
+
+  # Ship the patched rclone and teldrive binaries so the module does not
+  # depend on Termux or on a download.
+  if [ -f "${MODPATH}/rclone-arm64" ]; then
+    cp -f "${MODPATH}/rclone-arm64" "${TD_RCLONE}"
+    chmod 755 "${TD_RCLONE}"
+  fi
+  if [ -f "${MODPATH}/teldrive-arm64" ]; then
+    cp -f "${MODPATH}/teldrive-arm64" "${TD_TELDRIVE}"
+    chmod 755 "${TD_TELDRIVE}"
   fi
 
   # Set permissions
@@ -50,22 +65,45 @@ main() {
   mkdir -p "${PYTHONHOME}/etc/ssl"
   mv -f cacert.pem "${PYTHONHOME}/etc/ssl/cacert.pem"
 
-  # Create dirs
-  mkdir -p "${HOME}/.tmp" "${HOME}/.config" "${HOME}/.cache"
+  # resolv.conf for Teldrive (module copy)
+  if [ ! -s "${TD_RESOLV}" ]; then
+    printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > "${TD_RESOLV}"
+  fi
 
-  # Install scripts to module path (already there from unzip)
+  # Install scripts
   chmod 755 "${MODPATH}/teldrive-immich.sh" "${MODPATH}/immich-teldrive-mover.sh" "${MODPATH}/immich-teldrive-orphan-sweep.sh"
   chmod 644 "${MODPATH}/layout-apply.py" "${MODPATH}/wizard-server.py" "${MODPATH}/wizard.html"
   chmod 600 "${MODPATH}/accounts.json.template"
+
+  # The supervisor calls mover and sweep from $TD_HOME.
+  cp -f "${MODPATH}/immich-teldrive-mover.sh" "${TD_HOME}/immich-teldrive-mover.sh"
+  cp -f "${MODPATH}/immich-teldrive-mover.py" "${TD_HOME}/immich-teldrive-mover.py"
+  cp -f "${MODPATH}/immich-teldrive-orphan-sweep.sh" "${TD_HOME}/immich-teldrive-orphan-sweep.sh"
+  cp -f "${MODPATH}/layout-apply.py" "${TD_HOME}/layout-apply.py"
+  cp -f "${MODPATH}/accounts.json.template" "${TD_HOME}/accounts.json.template"
+  chmod 755 "${TD_HOME}/immich-teldrive-mover.sh" "${TD_HOME}/immich-teldrive-orphan-sweep.sh"
+  chmod 644 "${TD_HOME}/immich-teldrive-mover.py" "${TD_HOME}/layout-apply.py" "${TD_HOME}/accounts.json.template"
+
+  if [ ! -f "${MODPATH}/accounts.json" ]; then
+    cp -f "${MODPATH}/accounts.json.template" "${MODPATH}/accounts.json"
+    chmod 600 "${MODPATH}/accounts.json"
+  fi
+
+  # Proot comes from Homedroid. Copy it into the module bin if it is there.
+  if [ -f "/data/user/0/dev.homedroid/files/bin/proot" ]; then
+    cp -f "/data/user/0/dev.homedroid/files/bin/proot" "${TD_PROOT}"
+    chmod 755 "${TD_PROOT}"
+  fi
 
   # Symlink python to a known location
   ln -sf "${PYTHONHOME}/bin/python3" "${MODPATH}/python3"
 
   # Write uninstall
-  echo "rm -rf '${HOME}'" > "${MODPATH}/uninstall.sh"
+  echo "rm -rf '${TD_HOME}'" > "${MODPATH}/uninstall.sh"
 
   ui_print "- Installation complete!"
   ui_print "  Python: ${PYTHONHOME}/bin/python3"
+  ui_print "  Home:   ${TD_HOME}"
   ui_print "  Reboot to start the service."
 }
 

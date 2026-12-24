@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Teldrive setup wizard helper (localhost only).
+"""Teldrive setup wizard helper (phone, LAN, and Tailscale).
 
 Run as root on the phone. Serves wizard.html and small JSON APIs that talk
 to the local Teldrive server and to rclone. It never prints secrets.
+A wizard login protects the page and APIs.
 """
 import base64
 import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -19,24 +21,52 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-HOST = os.environ.get("TD_WIZARD_HOST", "127.0.0.1")
-PORT = 8091
+# Bind all interfaces by default so Tailscale and the local network can reach it.
+# The wizard login protects every API route.
+HOST = os.environ.get("TD_WIZARD_HOST", "0.0.0.0")
+PORT = int(os.environ.get("TD_WIZARD_PORT", "8091"))
 TELDRIVE = "http://127.0.0.1:8090"
-TD_HOME = os.environ.get("TD_HOME", "/data/data/com.termux/files/home")
-CONFIG_FILE = TD_HOME + "/.teldrive/config.toml"
+
+TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
+TD_STATE = os.environ.get("TD_STATE", TD_HOME + "/.state")
+CONFIG_FILE = os.environ.get("TD_CONFIG", TD_HOME + "/.teldrive/config.toml")
+TD_CONFIG = os.environ.get("TD_CONFIG", TD_HOME + "/.teldrive/config.toml")
 HERE = os.path.dirname(os.path.abspath(__file__))
-ACCOUNTS_FILE = os.path.join(HERE, "accounts.json")
-STATE_DIR = os.path.join(HERE, ".state")
+ACCOUNTS_FILE = os.environ.get("TD_ACCOUNTS", os.path.join(HERE, "accounts.json"))
+STATE_DIR = TD_STATE
 TMP_CONF = os.path.join(STATE_DIR, "test-rclone.conf")
+_mod_rconf = os.environ.get("TD_RCONF", TD_HOME + "/etc/rclone.conf")
 _termux_rconf = "/data/data/com.termux/files/home/.config/rclone/rclone.conf"
-_mod_rconf = TD_HOME + "/.config/rclone/rclone.conf"
-RCLONE_CONF = os.environ.get("TD_RCLONE_CONF") or (os.path.isfile(_mod_rconf) and _mod_rconf) or (os.path.isfile(_termux_rconf) and _termux_rconf) or _mod_rconf
+RCLONE_CONF = os.environ.get("TD_RCONF") or (_mod_rconf if os.path.isfile(_mod_rconf) else (_termux_rconf if os.path.isfile(_termux_rconf) else _mod_rconf))
+IMMICH_STORAGE = os.environ.get("TD_STORAGE", "/data/user/0/dev.homedroid/files/appdata/immich/storage")
+TD_RESOLV = os.environ.get("TD_RESOLV", TD_HOME + "/etc/resolv.conf")
+TD_LOG = os.environ.get("TD_LOG", TD_HOME + "/supervisor.log")
 
 RCLONE_CANDIDATES = [
-    os.path.join(TD_HOME, ".local/bin/rclone"),
+    os.path.join(TD_HOME, "bin", "rclone"),
     "/data/data/com.termux/files/usr/bin/rclone",
     "/usr/bin/rclone",
     "rclone",
+]
+
+TELDRIVE_CANDIDATES = [
+    os.path.join(TD_HOME, "bin", "teldrive"),
+    "/data/data/com.termux/files/home/.local/bin/teldrive",
+    "teldrive",
+]
+
+PROOT_CANDIDATES = [
+    os.path.join(TD_HOME, "bin", "proot"),
+    "/data/user/0/dev.homedroid/files/bin/proot",
+    "/data/data/com.termux/files/usr/bin/proot",
+    "/usr/bin/proot",
+    "/system/bin/proot",
+]
+
+LAYOUT_APPLY_CANDIDATES = [
+    os.path.join(HERE, "layout-apply.py"),
+    os.path.join(TD_HOME, "layout-apply.py"),
+    "/data/adb/modules/teldrive-immich/layout-apply.py",
 ]
 
 # Setup layouts. Each account has a role:
@@ -56,12 +86,45 @@ ALLOWED_RE = re.compile(r"^(\s*)allowed-users\s*=\s*\[(.*?)\]\s*(#.*)?$")
 # In-memory state for the current wizard run. Secrets stay here, not on disk.
 STATE = {
     "access_token": None,
-    "flow": None,        # {flowId, passwordRequired, phone, accountId, step}
-    "user": None,        # /v1/me result + accountId
+    "flow": None,
+    "user": None,
     "pendingAccountId": None,
-    "test_key": None,    # {id, name}
-    "test_remote": None, # {remote, accountId, ok, lines}
+    "test_key": None,
+    "test_remote": None,
 }
+
+APPLY_JOB = {"proc": None, "log": None, "plan": False}
+RESTART_FLAG = os.path.join(TD_STATE, "wizard-restart-in-progress")
+TELDRIVE_PID_FILE = os.path.join(TD_STATE, "teldrive.pid")
+
+# Wizard login. Only a salted password hash is stored on disk.
+AUTH_FILE = os.path.join(TD_STATE, "wizard-auth.json")
+AUTH_ITERATIONS = 200000
+SESSION_TTL = 7 * 24 * 3600
+SESSIONS = {}  # token -> {"username": str, "expires": float}
+
+
+def rotate_log(path, max_bytes=2097152):
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) > max_bytes:
+            old = path + ".old"
+            try:
+                os.remove(old)
+            except Exception:
+                pass
+            os.replace(path, old)
+    except Exception:
+        pass
+
+
+def is_alive(pid):
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except Exception:
+        return False
 
 
 def rclone_bin():
@@ -69,6 +132,62 @@ def rclone_bin():
         if c == "rclone" or os.path.isfile(c):
             return c
     return "rclone"
+
+
+def teldrive_bin():
+    for c in TELDRIVE_CANDIDATES:
+        if c == "teldrive" or (os.path.isfile(c) and os.access(c, os.X_OK)):
+            return c
+    try:
+        out = subprocess.check_output(["which", "teldrive"], stderr=subprocess.DEVNULL, text=True).strip()
+        if out and os.path.isfile(out):
+            return out
+    except Exception:
+        pass
+    return None
+
+
+def proot_bin():
+    for c in PROOT_CANDIDATES:
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    try:
+        out = subprocess.check_output(["which", "proot"], stderr=subprocess.DEVNULL, text=True).strip()
+        if out and os.path.isfile(out):
+            return out
+    except Exception:
+        pass
+    return None
+
+
+def read_teldrive_pid():
+    try:
+        with open(TELDRIVE_PID_FILE, "r", encoding="utf-8") as f:
+            return int(f.read().strip())
+    except Exception:
+        return None
+
+
+def teldrive_pids():
+    pids = set()
+    pid = read_teldrive_pid()
+    if pid and is_alive(pid):
+        pids.add(pid)
+    try:
+        names = os.listdir("/proc")
+    except Exception:
+        names = []
+    for d in names:
+        if not d.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % d, "rb") as f:
+                cmd = f.read().replace(b"\x00", b" ").decode("utf-8", "replace")
+        except Exception:
+            continue
+        if "teldrive" in cmd and " run" in cmd and "wizard" not in cmd:
+            pids.add(int(d))
+    return sorted(pids)
 
 
 def http_json(method, path, body=None, token=None, headers=None, timeout=30):
@@ -176,6 +295,10 @@ def teldrive_up():
         return False
 
 
+def config_exists():
+    return os.path.isfile(CONFIG_FILE)
+
+
 def find_account(acc_id):
     for a in load_accounts().get("accounts", []):
         if a.get("id") == acc_id:
@@ -183,26 +306,14 @@ def find_account(acc_id):
     return None
 
 
-APPLY_JOB = {"proc": None, "log": None, "plan": False}
-
-
-def teldrive_pids():
-    pids = []
+def ensure_resolv():
     try:
-        names = os.listdir("/proc")
+        os.makedirs(os.path.dirname(TD_RESOLV), exist_ok=True)
+        if not os.path.isfile(TD_RESOLV) or os.path.getsize(TD_RESOLV) == 0:
+            with open(TD_RESOLV, "w", encoding="utf-8") as f:
+                f.write("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
     except Exception:
-        return pids
-    for d in names:
-        if not d.isdigit():
-            continue
-        try:
-            with open("/proc/%s/cmdline" % d, "rb") as f:
-                cmd = f.read().replace(b"\x00", b" ").decode("utf-8", "replace")
-        except Exception:
-            continue
-        if "teldrive" in cmd and " run" in cmd and "wizard" not in cmd:
-            pids.append(int(d))
-    return pids
+        pass
 
 
 def start_teldrive():
@@ -212,78 +323,85 @@ def start_teldrive():
     tb = teldrive_bin()
     if not tb:
         return False
-    proot_bin = None
-    proot_candidates = [
-        os.path.join(os.path.dirname(tb), "proot"),
-        "/data/data/com.termux/files/usr/bin/proot",
-        "/data/user/0/dev.homedroid/files/bin/proot",
-        "/usr/bin/proot",
-        "/system/bin/proot",
-    ]
-    for c in proot_candidates:
-        if os.path.isfile(c) and os.access(c, os.X_OK):
-            proot_bin = c
-            break
-    if proot_bin is None:
-        try:
-            out = subprocess.check_output(["which", "proot"], stderr=subprocess.DEVNULL, text=True).strip()
-            if out and os.path.isfile(out):
-                proot_bin = out
-        except Exception:
-            pass
-    resolv = "/data/data/com.termux/files/usr/etc/resolv.conf"
+    pb = proot_bin()
+    ensure_resolv()
     try:
-        os.makedirs(os.path.dirname(resolv), exist_ok=True)
-        if not os.path.isfile(resolv) or os.path.getsize(resolv) == 0:
-            with open(resolv, "w", encoding="utf-8") as f:
-                f.write("nameserver 8.8.8.8\n")
-    except Exception:
-        pass
-    try:
+        os.makedirs(os.path.dirname(os.path.join(TD_HOME, "teldrive.log")), exist_ok=True)
         logf = open(os.path.join(TD_HOME, "teldrive.log"), "a")
         if os.path.isfile("/etc/resolv.conf") and os.path.getsize("/etc/resolv.conf") > 0:
             cmd = [tb, "run", "--config", CONFIG_FILE]
-        elif proot_bin and os.path.isfile(resolv):
-            cmd = [proot_bin, "-b", resolv + ":/etc/resolv.conf", tb, "run", "--config", CONFIG_FILE]
+        elif pb and os.path.isfile(TD_RESOLV):
+            cmd = [pb, "-b", TD_RESOLV + ":/etc/resolv.conf", tb, "run", "--config", CONFIG_FILE]
         else:
             cmd = [tb, "run", "--config", CONFIG_FILE]
-        subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-    except Exception:
+        p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        try:
+            os.makedirs(TD_STATE, exist_ok=True)
+            with open(TELDRIVE_PID_FILE, "w", encoding="utf-8") as f:
+                f.write(str(p.pid))
+        except Exception:
+            pass
+        sys.stderr.write("wizard: spawned teldrive pid=%d\n" % p.pid)
+    except Exception as e:
+        sys.stderr.write("wizard: start teldrive failed: %s\n" % e)
         return False
-    for _ in range(30):
+    for _ in range(20):
         time.sleep(1)
         if teldrive_up():
             return True
     return teldrive_up()
 
 
+def set_restart_flag():
+    try:
+        os.makedirs(TD_STATE, exist_ok=True)
+        with open(RESTART_FLAG, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+    except Exception:
+        pass
+
+
+def clear_restart_flag():
+    try:
+        os.remove(RESTART_FLAG)
+    except Exception:
+        pass
+
+
 def restart_teldrive():
     """Stop Teldrive and start it again directly (do not wait for the supervisor)."""
-    for p in teldrive_pids():
+    set_restart_flag()
+    try:
+        for p in teldrive_pids():
+            try:
+                os.kill(p, signal.SIGTERM)
+            except Exception:
+                pass
+        for _ in range(10):
+            time.sleep(1)
+            if not teldrive_pids():
+                break
+        for p in teldrive_pids():
+            try:
+                os.kill(p, signal.SIGKILL)
+            except Exception:
+                pass
         try:
-            os.kill(p, signal.SIGTERM)
+            os.remove(TELDRIVE_PID_FILE)
         except Exception:
             pass
-    for _ in range(10):
-        time.sleep(1)
-        if not teldrive_pids():
-            break
-    for p in teldrive_pids():
-        try:
-            os.kill(p, signal.SIGKILL)
-        except Exception:
-            pass
-    if not start_teldrive():
-        return False, "Teldrive did not come back. Check the service log."
-    for _ in range(90):
-        time.sleep(2)
-        if teldrive_up():
-            return True, None
-    return False, "Teldrive did not come back in 180 seconds. Check the service log."
+        if not start_teldrive():
+            return False, "Teldrive did not come back. Check the service log."
+        for _ in range(90):
+            time.sleep(2)
+            if teldrive_up():
+                return True, None
+        return False, "Teldrive did not come back in 180 seconds. Check the service log."
+    finally:
+        clear_restart_flag()
 
 
 def update_allowed_users(names):
-    """Add usernames to security.allowed-users. Returns (added, error, restarted)."""
     names = [n.strip().lstrip("@") for n in names if n and n.strip()]
     if not names:
         return [], None, False
@@ -338,7 +456,6 @@ def update_allowed_users(names):
 
 
 def handle_save_layout(body):
-    # One layout only: the account list. Kept as "custom" for older files.
     layout = "custom"
     raw = body.get("accounts")
     if not isinstance(raw, list) or not raw:
@@ -377,7 +494,6 @@ def handle_save_layout(body):
         })
     if not any(a["role"] == "split" for a in accounts):
         return 400, {"ok": False, "error": "At least one account must have the split role."}
-    # Keep the mount name of an existing split account so its symlinks stay valid.
     used_mounts = set()
     for a in accounts:
         prev = old_by_id.get(a["id"])
@@ -389,7 +505,6 @@ def handle_save_layout(body):
             a["mount"] = "teldrive" if "teldrive" not in used_mounts else ".teldrive-" + a["id"]
             used_mounts.add(a["mount"])
 
-    # Describe what storage must change (the layout-apply script does the work).
     def sig(accs):
         return [(a.get("id"), a.get("role"), a.get("mount"), a.get("rclone_remote")) for a in accs]
 
@@ -411,7 +526,6 @@ def handle_save_layout(body):
         "accounts": accounts,
         "backup": old.get("backup", {"enabled": False, "target_remote": "", "target_path": "", "schedule": "weekly"}),
     }
-    # Keep the old layout as a snapshot for the layout-apply script.
     if sig(old_accs) != sig(accounts):
         prev_file = ACCOUNTS_FILE.replace("accounts.json", "accounts.prev.json")
         try:
@@ -471,6 +585,8 @@ def handle_status():
         "user": STATE.get("user"),
         "testKey": STATE.get("test_key"),
         "testRemote": STATE.get("test_remote"),
+        "binaries": binary_status(),
+        "teldrivePids": teldrive_pids(),
     }
 
 
@@ -612,7 +728,6 @@ def handle_me():
 
 
 def handle_test_remote(body):
-    """Create a test API key, write a temp rclone remote, run rclone lsd."""
     if not STATE.get("access_token") or not STATE.get("user"):
         return 400, {"ok": False, "error": "Log in first."}
     acc = find_account(body.get("accountId") or "")
@@ -670,7 +785,6 @@ def handle_test_remote(body):
 
 
 def clean_state_key():
-    """Remove the test API key and temp rclone config, if present."""
     notes = []
     key = STATE.get("test_key")
     if key and STATE.get("access_token"):
@@ -697,171 +811,13 @@ def handle_cleanup():
     return 200, {"ok": True, "notes": notes}
 
 
-LAYOUT_APPLY_CANDIDATES = [
-    os.path.join(HERE, "layout-apply.py"),
-    "/data/adb/modules/teldrive-immich/layout-apply.py",
-]
-
-
-def handle_start_apply(body):
-    """Start layout-apply.py in the background. Returns at once."""
-    global APPLY_JOB
-    proc = APPLY_JOB.get("proc")
-    if proc is not None and proc.poll() is None:
-        return 200, {"ok": True, "running": True, "message": "A storage change is already running."}
-    script = None
-    for c in LAYOUT_APPLY_CANDIDATES:
-        if os.path.isfile(c):
-            script = c
-            break
-    if not script:
-        return 400, {"ok": False, "error": "layout-apply.py is not installed."}
-    plan = bool(body.get("plan"))
-    env = dict(os.environ)
-    env["TD_HOME"] = TD_HOME
-    env["TD_ACCOUNTS"] = ACCOUNTS_FILE
-    env["TD_PREV"] = os.path.join(HERE, "accounts.prev.json")
-    env["TD_LAYOUT_LOG"] = os.path.join(HERE, "layout-apply.log")
-    env["TD_RCLONE"] = rclone_bin()
-    env["TD_RCONF"] = RCLONE_CONF
-    env["IMMICH_STORAGE"] = "/data/user/0/dev.homedroid/files/appdata/immich/storage"
-    log_path = os.path.join(HERE, "apply-output.log")
-    try:
-        logf = open(log_path, "w", encoding="utf-8")
-    except Exception as e:
-        return 400, {"ok": False, "error": "Cannot open log: %s" % e}
-    cmd = [sys.executable, script] + (["--plan"] if plan else [])
-    try:
-        p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env)
-    except Exception as e:
-        try:
-            logf.close()
-        except Exception:
-            pass
-        return 400, {"ok": False, "error": "layout-apply did not start: %s" % e}
-    logf.close()
-    APPLY_JOB = {"proc": p, "log": log_path, "plan": plan}
-    return 200, {"ok": True, "started": True, "plan": plan}
-
-
-def handle_apply_status():
-    job = APPLY_JOB
-    proc = job.get("proc")
-    if proc is None:
-        return 200, {"running": False, "output": "", "ok": None}
-    rc = proc.poll()
-    running = rc is None
-    out = ""
-    try:
-        with open(job["log"], "r", encoding="utf-8", errors="replace") as f:
-            out = f.read()
-    except Exception:
-        out = ""
-    if len(out) > 12000:
-        out = out[:12000] + "\n..."
-    ok = None if running else (rc == 0)
-    return 200, {"running": running, "output": out, "ok": ok, "returncode": rc}
-
-
-def _write_rclone_remote(remote, secret):
-    """Create or replace a remote block in the live rclone.conf. Returns error or None."""
-    try:
-        os.makedirs(os.path.dirname(RCLONE_CONF), mode=0o700, exist_ok=True)
-    except Exception:
-        pass
-    text = ""
-    try:
-        with open(RCLONE_CONF, "r", encoding="utf-8") as f:
-            text = f.read()
-    except FileNotFoundError:
-        text = ""
-    except Exception as e:
-        return "Cannot read rclone config: %s" % e
-    # Remove any existing section for this remote.
-    pattern = re.compile(r"(?ms)^\[%s\]\n.*?(?=^\[|\Z)" % re.escape(remote))
-    text = pattern.sub("", text).rstrip() + "\n"
-    block = (
-        "[%s]\n"
-        "type = teldrive\n"
-        "api_host = %s\n"
-        "api_key = %s\n"
-    ) % (remote, TELDRIVE, secret)
-    text = text.rstrip() + "\n\n" + block
-    tmp = RCLONE_CONF + ".tmp-wizard"
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(tmp, RCLONE_CONF)
-        try:
-            os.chmod(RCLONE_CONF, 0o600)
-        except Exception:
-            pass
-    except Exception as e:
-        try:
-            os.remove(tmp)
-        except Exception:
-            pass
-        return "Cannot write rclone config: %s" % e
-    return None
-
-
-def handle_create_remote(body):
-    """Create a permanent API key and add a real rclone remote for one account."""
-    if not STATE.get("access_token") or not STATE.get("user"):
-        return 400, {"ok": False, "error": "Log in first."}
-    acc = find_account(body.get("accountId") or "")
-    if not acc:
-        return 400, {"ok": False, "error": "Unknown account."}
-    logged_in_id = (STATE.get("user") or {}).get("accountId")
-    if logged_in_id and logged_in_id != acc["id"]:
-        return 400, {"ok": False, "error": "You are logged in as %s. Log in to account %s first." % (
-            (STATE.get("user") or {}).get("username", logged_in_id), acc["id"])}
-    remote = acc.get("rclone_remote") or ("teldrive-" + acc["id"])
-    status, payload = http_json(
-        "POST", "/v1/api-keys",
-        body={"name": remote},
-        token=STATE["access_token"],
-        headers={"Idempotency-Key": str(uuid.uuid4())},
-    )
-    if status != 201 or not payload.get("secret"):
-        return 400, {"ok": False, "error": "Could not make the API key: " + err_message(payload, status)}
-    key_id = payload.get("id")
-    err = _write_rclone_remote(remote, payload["secret"])
-    if err:
-        return 400, {"ok": False, "error": err}
-    # Verify with rclone.
-    try:
-        p = subprocess.run(
-            [rclone_bin(), "--config", RCLONE_CONF, "lsd", remote + ":"],
-            capture_output=True, text=True, timeout=90,
-        )
-    except Exception as e:
-        return 200, {"ok": True, "remote": remote, "verified": False,
-                     "error": "rclone did not run: " + str(e)}
-    out = (p.stdout or "").strip()
-    errtxt = (p.stderr or "").strip()
-    listing = [ln for ln in out.splitlines() if ln.strip()][:20]
-    if p.returncode != 0:
-        return 200, {"ok": False, "remote": remote, "verified": False,
-                     "error": "rclone test failed: " + (errtxt[-300:] or "exit %d" % p.returncode)}
-    return 200, {"ok": True, "remote": remote, "verified": True, "lines": listing,
-                 "keyId": key_id}
-
-
 # Encryption helpers using stdlib only (PBKDF2 + XOR)
-import base64
-import hashlib
-import json
-import os
-import urllib.request
-import urllib.error
-
 def _xor_bytes(data, key):
     out = bytearray()
     for i, b in enumerate(data):
         out.append(b ^ key[i % len(key)])
     return bytes(out)
+
 
 def _encrypt_blob(plain, password):
     salt = os.urandom(16)
@@ -870,19 +826,19 @@ def _encrypt_blob(plain, password):
     cipher = _xor_bytes(data, key)
     return base64.b64encode(salt).decode("ascii"), base64.b64encode(cipher).decode("ascii")
 
+
 def _decrypt_blob(salt_b64, cipher_b64, password):
     salt = base64.b64decode(salt_b64)
     cipher = base64.b64decode(cipher_b64)
     key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100000, dklen=32)
     return _xor_bytes(cipher, key).decode("utf-8")
 
+
 def _supabase_request(method, url, api_key, data=None):
     headers = {
         "apikey": api_key,
         "Content-Type": "application/json",
     }
-    # New Supabase keys (sb_publishable_ / sb_secret_) are not JWTs.
-    # Send them on the apikey header only, not as a Bearer token.
     if api_key.count(".") == 2 and api_key.startswith("eyJ"):
         headers["Authorization"] = "Bearer " + api_key
     body = json.dumps(data).encode("utf-8") if data is not None else None
@@ -903,6 +859,7 @@ def _supabase_request(method, url, api_key, data=None):
     except Exception as e:
         return 0, {"error": str(e)}
 
+
 def handle_supabase_backup(body):
     url = (body.get("supabaseUrl") or "").rstrip("/")
     key = body.get("supabaseKey") or ""
@@ -911,15 +868,12 @@ def handle_supabase_backup(body):
         return 400, {"ok": False, "error": "Supabase URL, API key, and password are required."}
     if len(password) < 6:
         return 400, {"ok": False, "error": "Password must be at least 6 characters."}
-    # Read config file
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
             config_text = f.read()
     except Exception as e:
         return 400, {"ok": False, "error": "Cannot read Teldrive config: %s" % e}
-    # Encrypt
     salt_b64, cipher_b64 = _encrypt_blob(config_text, password)
-    # Store in Supabase
     endpoint = url + "/rest/v1/teldrive_keys"
     payload = {
         "encrypted_data": cipher_b64,
@@ -929,6 +883,7 @@ def handle_supabase_backup(body):
     if code in (200, 201):
         return 200, {"ok": True, "message": "Keys backed up to Supabase."}
     return 400, {"ok": False, "error": "Supabase error %s: %s" % (code, resp)}
+
 
 def handle_supabase_restore(body):
     url = (body.get("supabaseUrl") or "").rstrip("/")
@@ -945,7 +900,6 @@ def handle_supabase_restore(body):
         plain = _decrypt_blob(row["salt"], row["encrypted_data"], password)
     except Exception as e:
         return 400, {"ok": False, "error": "Decryption failed (wrong password?): %s" % e}
-    # Write to config file
     try:
         tmp = CONFIG_FILE + ".tmp-restore"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -960,32 +914,6 @@ def handle_supabase_restore(body):
         return 400, {"ok": False, "error": "Cannot write config: %s" % e}
     return 200, {"ok": True, "message": "Keys restored. Restart Teldrive to apply."}
 
-import base64
-import os
-import secrets
-import subprocess
-import time
-
-def config_exists():
-    return os.path.isfile(CONFIG_FILE)
-
-def teldrive_bin():
-    candidates = [
-        os.path.join(TD_HOME, ".local", "bin", "teldrive"),
-        "/data/data/com.termux/files/home/.local/bin/teldrive",
-        "teldrive",
-    ]
-    for c in candidates:
-        if os.path.isfile(c) and os.access(c, os.X_OK):
-            return c
-    # try which
-    try:
-        out = subprocess.check_output(["which", "teldrive"], stderr=subprocess.DEVNULL, text=True).strip()
-        if out and os.path.isfile(out):
-            return out
-    except Exception:
-        pass
-    return None
 
 def handle_first_run_setup(body):
     app_id = body.get("appId")
@@ -993,7 +921,6 @@ def handle_first_run_setup(body):
     db_url = (body.get("dbUrl") or "").strip()
     if not app_id or not app_hash or not db_url:
         return 400, {"ok": False, "error": "Telegram app ID, app hash, and database URL are required."}
-    # Ensure Supabase pooler query params are present
     if "default_query_exec_mode" not in db_url:
         sep = "&" if "?" in db_url else "?"
         db_url = db_url + sep + "sslmode=require&default_query_exec_mode=simple_protocol"
@@ -1045,50 +972,18 @@ keys = { 1 = "%s" }
         except Exception:
             pass
         return 400, {"ok": False, "error": "Cannot write config: %s" % e}
-    # Try to start teldrive (use proot for DNS, like the supervisor does)
     tb = teldrive_bin()
     if tb:
-        proot_bin = None
-        proot_candidates = [
-            os.path.join(os.path.dirname(tb), "proot"),
-            "/data/data/com.termux/files/usr/bin/proot",
-            "/data/user/0/dev.homedroid/files/bin/proot",
-            "/usr/bin/proot",
-            "/system/bin/proot",
-        ]
-        for c in proot_candidates:
-            if os.path.isfile(c) and os.access(c, os.X_OK):
-                proot_bin = c
-                break
-        if proot_bin is None:
-            try:
-                out = subprocess.check_output(["which", "proot"], stderr=subprocess.DEVNULL, text=True).strip()
-                if out and os.path.isfile(out):
-                    proot_bin = out
-            except Exception:
-                pass
-        resolv = "/data/data/com.termux/files/usr/etc/resolv.conf"
-        try:
-            if proot_bin and os.path.isfile(resolv):
-                cmd = [proot_bin, "-b", resolv + ":/etc/resolv.conf", tb, "run", "--config", CONFIG_FILE]
-            else:
-                cmd = [tb, "run", "--config", CONFIG_FILE]
-            subprocess.Popen(
-                cmd,
-                stdout=open(os.path.join(TD_HOME, "teldrive.log"), "a"),
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-            )
-        except Exception as e:
-            return 200, {"ok": True, "message": "Config created. Could not start Teldrive: %s. Start it manually." % e}
+        started = start_teldrive()
+        if not started:
+            return 200, {"ok": True, "message": "Config created. Could not start Teldrive. Start it manually."}
+        for _ in range(30):
+            time.sleep(1)
+            if teldrive_up():
+                return 200, {"ok": True, "message": "Config created and Teldrive started."}
+        return 200, {"ok": True, "message": "Config created. Teldrive is starting. Wait a moment, then refresh."}
     else:
         return 200, {"ok": True, "message": "Config created. Teldrive binary not found. Install Teldrive, then start it manually."}
-    # Wait up to 30s for teldrive to come up
-    for _ in range(30):
-        time.sleep(1)
-        if teldrive_up():
-            return 200, {"ok": True, "message": "Config created and Teldrive started."}
-    return 200, {"ok": True, "message": "Config created. Teldrive is starting. Wait a moment, then refresh."}
 
 
 def handle_logout():
@@ -1098,13 +993,418 @@ def handle_logout():
     return 200, {"ok": True}
 
 
+# ---------- Diagnostics / pre-apply / binaries ----------
+
+def binary_status():
+    def check(path):
+        return {"path": path, "exists": os.path.isfile(path),
+                "executable": os.path.isfile(path) and os.access(path, os.X_OK)}
+    return {
+        "rclone": check(os.path.join(TD_HOME, "bin", "rclone")),
+        "teldrive": check(os.path.join(TD_HOME, "bin", "teldrive")),
+        "proot": check(os.path.join(TD_HOME, "bin", "proot")),
+        "fusermount3": check(os.path.join(TD_HOME, "bin", "fusermount3")),
+        "python": check(os.path.join(TD_HOME, "usr", "bin", "python3")),
+        "rcloneResolved": rclone_bin(),
+        "teldriveResolved": teldrive_bin(),
+    }
+
+
+def handle_diagnostics():
+    mounts = []
+    try:
+        for line in open("/proc/mounts", "r", encoding="utf-8", errors="replace"):
+            parts = line.split()
+            if len(parts) >= 3 and IMMICH_STORAGE in parts[1]:
+                mounts.append(parts[1])
+    except Exception:
+        pass
+    pid_file = read_teldrive_pid()
+    return 200, {
+        "tdHome": TD_HOME,
+        "stateDir": TD_STATE,
+        "configFile": CONFIG_FILE,
+        "configExists": config_exists(),
+        "accountsFile": ACCOUNTS_FILE,
+        "accountsExists": os.path.isfile(ACCOUNTS_FILE),
+        "rcloneConf": RCLONE_CONF,
+        "rcloneConfExists": os.path.isfile(RCLONE_CONF),
+        "immichStorage": IMMICH_STORAGE,
+        "immichStorageExists": os.path.isdir(IMMICH_STORAGE),
+        "resolv": TD_RESOLV,
+        "resolvExists": os.path.isfile(TD_RESOLV),
+        "binaries": binary_status(),
+        "teldrivePids": teldrive_pids(),
+        "teldrivePidFile": pid_file,
+        "teldrivePidAlive": is_alive(pid_file),
+        "teldriveUp": teldrive_up(),
+        "restartFlag": os.path.isfile(RESTART_FLAG),
+        "authConfigured": _read_auth() is not None,
+        "mounts": mounts,
+        "layoutApply": [c for c in LAYOUT_APPLY_CANDIDATES if os.path.isfile(c)],
+    }
+
+
+def handle_precheck():
+    issues = []
+    if not os.path.isfile(ACCOUNTS_FILE):
+        issues.append("accounts.json is missing")
+    data = load_accounts()
+    accs = data.get("accounts", [])
+    if not accs:
+        issues.append("no accounts defined")
+    if not any(a.get("role") == "split" for a in accs):
+        issues.append("at least one account must have the split role")
+    if not os.path.isfile(RCLONE_CONF):
+        issues.append("rclone config is missing")
+    rb = rclone_bin()
+    if not os.path.isfile(rb) and rb != "rclone":
+        issues.append("rclone binary is missing")
+    if not os.path.isdir(IMMICH_STORAGE):
+        issues.append("Immich storage directory is missing")
+    script = None
+    for c in LAYOUT_APPLY_CANDIDATES:
+        if os.path.isfile(c):
+            script = c
+            break
+    if not script:
+        issues.append("layout-apply.py is not installed")
+    tb = teldrive_bin()
+    if not tb:
+        issues.append("Teldrive binary is missing")
+    return 200, {"ok": not issues, "issues": issues}
+
+
+BUNDLED_BINARIES = {
+    "rclone": ("rclone-arm64", os.path.join(TD_HOME, "bin", "rclone")),
+    "teldrive": ("teldrive-arm64", os.path.join(TD_HOME, "bin", "teldrive")),
+    "fusermount3": ("fusermount3", os.path.join(TD_HOME, "bin", "fusermount3")),
+}
+
+
+def handle_install_binary(body):
+    name = (body.get("name") or "").strip().lower()
+    url = (body.get("url") or "").strip()
+    if name == "proot":
+        dest = os.path.join(TD_HOME, "bin", "proot")
+        src = "/data/user/0/dev.homedroid/files/bin/proot"
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        if url:
+            try:
+                _download(url, dest)
+            except Exception as e:
+                return 400, {"ok": False, "error": "download failed: %s" % e}
+            os.chmod(dest, 0o755)
+            return 200, {"ok": True, "name": name, "path": dest}
+        if os.path.isfile(src):
+            shutil.copy2(src, dest)
+            os.chmod(dest, 0o755)
+            return 200, {"ok": True, "name": name, "path": dest}
+        return 400, {"ok": False, "error": "proot not found; provide a url"}
+    if name not in BUNDLED_BINARIES:
+        return 400, {"ok": False, "error": "unknown binary: " + name}
+    bundled_name, dest = BUNDLED_BINARIES[name]
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if url:
+        try:
+            _download(url, dest)
+        except Exception as e:
+            return 400, {"ok": False, "error": "download failed: %s" % e}
+    else:
+        src = os.path.join(HERE, bundled_name)
+        if not os.path.isfile(src):
+            return 400, {"ok": False, "error": "bundled file not found: " + bundled_name + "; provide a url"}
+        shutil.copy2(src, dest)
+    try:
+        os.chmod(dest, 0o755)
+    except Exception:
+        pass
+    return 200, {"ok": True, "name": name, "path": dest, "exists": os.path.isfile(dest)}
+
+
+def _download(url, dest):
+    if not url.startswith("https://"):
+        raise ValueError("only https urls are allowed")
+    tmp = dest + ".tmp-download"
+    try:
+        with urllib.request.urlopen(url, timeout=300) as r:
+            with open(tmp, "wb") as f:
+                shutil.copyfileobj(r, f)
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        raise
+
+
+# ---------- layout apply ----------
+
+LAYOUT_APPLY_CANDIDATES = [
+    os.path.join(HERE, "layout-apply.py"),
+    os.path.join(TD_HOME, "layout-apply.py"),
+    "/data/adb/modules/teldrive-immich/layout-apply.py",
+]
+
+
+def handle_start_apply(body):
+    global APPLY_JOB
+    proc = APPLY_JOB.get("proc")
+    if proc is not None and proc.poll() is None:
+        return 200, {"ok": True, "running": True, "message": "A storage change is already running."}
+    # Pre-apply sanity checks.
+    code, pre = handle_precheck()
+    if not pre.get("ok"):
+        return 400, {"ok": False, "error": "Pre-apply checks failed: " + "; ".join(pre.get("issues", [])),
+                     "issues": pre.get("issues", [])}
+    script = None
+    for c in LAYOUT_APPLY_CANDIDATES:
+        if os.path.isfile(c):
+            script = c
+            break
+    if not script:
+        return 400, {"ok": False, "error": "layout-apply.py is not installed."}
+    plan = bool(body.get("plan"))
+    env = dict(os.environ)
+    env["TD_HOME"] = TD_HOME
+    env["TD_ACCOUNTS"] = ACCOUNTS_FILE
+    env["TD_PREV"] = ACCOUNTS_FILE.replace("accounts.json", "accounts.prev.json")
+    env["TD_LAYOUT_LOG"] = os.path.join(TD_HOME, "immich-teldrive-layout.log")
+    env["TD_RCLONE"] = rclone_bin()
+    env["TD_RCONF"] = RCLONE_CONF
+    env["IMMICH_STORAGE"] = IMMICH_STORAGE
+    log_path = os.path.join(TD_STATE, "apply-output.log")
+    os.makedirs(TD_STATE, exist_ok=True)
+    try:
+        logf = open(log_path, "w", encoding="utf-8")
+    except Exception as e:
+        return 400, {"ok": False, "error": "Cannot open log: %s" % e}
+    cmd = [sys.executable, script] + (["--plan"] if plan else [])
+    try:
+        p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env)
+    except Exception as e:
+        try:
+            logf.close()
+        except Exception:
+            pass
+        return 400, {"ok": False, "error": "layout-apply did not start: %s" % e}
+    logf.close()
+    APPLY_JOB = {"proc": p, "log": log_path, "plan": plan}
+    return 200, {"ok": True, "started": True, "plan": plan}
+
+
+def handle_apply_status():
+    job = APPLY_JOB
+    proc = job.get("proc")
+    if proc is None:
+        return 200, {"running": False, "output": "", "ok": None}
+    rc = proc.poll()
+    running = rc is None
+    out = ""
+    try:
+        with open(job["log"], "r", encoding="utf-8", errors="replace") as f:
+            out = f.read()
+    except Exception:
+        out = ""
+    if len(out) > 12000:
+        out = out[:12000] + "\n..."
+    ok = None if running else (rc == 0)
+    return 200, {"running": running, "output": out, "ok": ok, "returncode": rc}
+
+
+def _write_rclone_remote(remote, secret):
+    try:
+        os.makedirs(os.path.dirname(RCLONE_CONF), mode=0o700, exist_ok=True)
+    except Exception:
+        pass
+    text = ""
+    try:
+        with open(RCLONE_CONF, "r", encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        text = ""
+    except Exception as e:
+        return "Cannot read rclone config: %s" % e
+    pattern = re.compile(r"(?ms)^\[%s\]\n.*?(?=^\[|\Z)" % re.escape(remote))
+    text = pattern.sub("", text).rstrip() + "\n"
+    block = (
+        "[%s]\n"
+        "type = teldrive\n"
+        "api_host = %s\n"
+        "api_key = %s\n"
+    ) % (remote, TELDRIVE, secret)
+    text = text.rstrip() + "\n\n" + block
+    tmp = RCLONE_CONF + ".tmp-wizard"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, RCLONE_CONF)
+        try:
+            os.chmod(RCLONE_CONF, 0o600)
+        except Exception:
+            pass
+    except Exception as e:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        return "Cannot write rclone config: %s" % e
+    return None
+
+
+# ---------- wizard login ----------
+
+def _read_auth():
+    try:
+        with open(AUTH_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or not data.get("username") or not data.get("hash") or not data.get("salt"):
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _write_auth(username, password):
+    salt = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, AUTH_ITERATIONS, dklen=32)
+    data = {
+        "username": username,
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "hash": base64.b64encode(dk).decode("ascii"),
+        "iterations": AUTH_ITERATIONS,
+        "created_at": int(time.time()),
+    }
+    os.makedirs(TD_STATE, mode=0o700, exist_ok=True)
+    tmp = AUTH_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, AUTH_FILE)
+    try:
+        os.chmod(AUTH_FILE, 0o600)
+    except Exception:
+        pass
+
+
+def _check_password(info, password):
+    try:
+        salt = base64.b64decode(info.get("salt", ""))
+        expected = base64.b64decode(info.get("hash", ""))
+        iters = int(info.get("iterations") or AUTH_ITERATIONS)
+        got = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iters, dklen=32)
+        return secrets.compare_digest(got, expected)
+    except Exception:
+        return False
+
+
+def _new_session(username):
+    token = secrets.token_urlsafe(32)
+    SESSIONS[token] = {"username": username, "expires": time.time() + SESSION_TTL}
+    return token
+
+
+def _cookie_header(token, max_age=SESSION_TTL):
+    return {"Set-Cookie": "td_wizard_session=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=%d" % (token, max_age)}
+
+
+def handle_auth_status(session):
+    info = _read_auth()
+    return 200, {
+        "ok": True,
+        "setupRequired": info is None,
+        "authenticated": session is not None,
+        "username": session.get("username") if session else None,
+    }
+
+
+def handle_auth_setup(body):
+    if os.path.isfile(AUTH_FILE) or _read_auth() is not None:
+        return 400, {"ok": False, "error": "Wizard login already exists. Log in instead."}, {}
+    username = (body.get("username") or "").strip()
+    password = body.get("password") or ""
+    if not re.match(r"^[A-Za-z0-9_.-]{3,32}$", username):
+        return 400, {"ok": False, "error": "Username must be 3 to 32 letters, numbers, dots, dashes or underscores."}, {}
+    if len(password) < 8:
+        return 400, {"ok": False, "error": "Password must be at least 8 characters."}, {}
+    try:
+        _write_auth(username, password)
+    except Exception as e:
+        return 400, {"ok": False, "error": "Cannot save wizard login: %s" % e}, {}
+    token = _new_session(username)
+    return 200, {"ok": True, "username": username}, _cookie_header(token)
+
+
+def handle_auth_login(body):
+    info = _read_auth()
+    if info is None:
+        return 400, {"ok": False, "error": "Wizard setup is not done yet.", "setupRequired": True}, {}
+    username = (body.get("username") or "").strip()
+    password = body.get("password") or ""
+    if username != info.get("username") or not _check_password(info, password):
+        time.sleep(0.5)
+        return 401, {"ok": False, "error": "Bad username or password."}, {}
+    token = _new_session(username)
+    return 200, {"ok": True, "username": username}, _cookie_header(token)
+
+
+def handle_auth_logout(session, token):
+    if token:
+        SESSIONS.pop(token, None)
+    return 200, {"ok": True}, _cookie_header("", max_age=0)
+
+
+def handle_create_remote(body):
+    if not STATE.get("access_token") or not STATE.get("user"):
+        return 400, {"ok": False, "error": "Log in first."}
+    acc = find_account(body.get("accountId") or "")
+    if not acc:
+        return 400, {"ok": False, "error": "Unknown account."}
+    logged_in_id = (STATE.get("user") or {}).get("accountId")
+    if logged_in_id and logged_in_id != acc["id"]:
+        return 400, {"ok": False, "error": "You are logged in as %s. Log in to account %s first." % (
+            (STATE.get("user") or {}).get("username", logged_in_id), acc["id"])}
+    remote = acc.get("rclone_remote") or ("teldrive-" + acc["id"])
+    status, payload = http_json(
+        "POST", "/v1/api-keys",
+        body={"name": remote},
+        token=STATE["access_token"],
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    if status != 201 or not payload.get("secret"):
+        return 400, {"ok": False, "error": "Could not make the API key: " + err_message(payload, status)}
+    key_id = payload.get("id")
+    err = _write_rclone_remote(remote, payload["secret"])
+    if err:
+        return 400, {"ok": False, "error": err}
+    try:
+        p = subprocess.run(
+            [rclone_bin(), "--config", RCLONE_CONF, "lsd", remote + ":"],
+            capture_output=True, text=True, timeout=90,
+        )
+    except Exception as e:
+        return 200, {"ok": True, "remote": remote, "verified": False,
+                     "error": "rclone did not run: " + str(e)}
+    out = (p.stdout or "").strip()
+    errtxt = (p.stderr or "").strip()
+    listing = [ln for ln in out.splitlines() if ln.strip()][:20]
+    if p.returncode != 0:
+        return 200, {"ok": False, "remote": remote, "verified": False,
+                     "error": "rclone test failed: " + (errtxt[-300:] or "exit %d" % p.returncode)}
+    return 200, {"ok": True, "remote": remote, "verified": True, "lines": listing,
+                 "keyId": key_id}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "teldrive-wizard/1.0"
 
     def log_message(self, fmt, *args):
         sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
 
-    def _send(self, code, data, ctype="application/json"):
+    def _send(self, code, data, ctype="application/json", headers=None):
         if isinstance(data, (dict, list)):
             data = json.dumps(data).encode("utf-8")
         elif isinstance(data, str):
@@ -1114,8 +1414,36 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
+
+    def _session_token(self):
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "td_wizard_session":
+                return v.strip()
+        return None
+
+    def _session(self):
+        token = self._session_token()
+        if not token:
+            return None
+        sess = SESSIONS.get(token)
+        if not sess:
+            return None
+        if sess.get("expires", 0) < time.time():
+            SESSIONS.pop(token, None)
+            return None
+        return sess
+
+    def _auth_error(self):
+        info = _read_auth()
+        if info is None:
+            return 401, {"ok": False, "error": "Wizard setup required.", "setupRequired": True}
+        return 401, {"ok": False, "error": "Login required."}
 
     def _body(self):
         try:
@@ -1132,6 +1460,14 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/", "/index.html", "/wizard.html"):
                 with open(os.path.join(HERE, "wizard.html"), "rb") as f:
                     return self._send(200, f.read(), "text/html; charset=utf-8")
+            if path == "/api/auth/status":
+                code, payload = handle_auth_status(self._session())
+                return self._send(code, payload)
+            if path.startswith("/api/"):
+                sess = self._session()
+                if not sess:
+                    code, payload = self._auth_error()
+                    return self._send(code, payload)
             if path == "/api/status":
                 return self._send(200, handle_status())
             if path == "/api/apply-status":
@@ -1140,6 +1476,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/me":
                 code, payload = handle_me()
                 return self._send(code, payload)
+            if path == "/api/diagnostics":
+                code, payload = handle_diagnostics()
+                return self._send(code, payload)
+            if path == "/api/precheck":
+                code, payload = handle_precheck()
+                return self._send(code, payload)
+            if path == "/api/binaries":
+                return self._send(200, binary_status())
             return self._send(404, {"ok": False, "error": "not found"})
         except Exception as e:
             return self._send(500, {"ok": False, "error": "server error: " + str(e)})
@@ -1148,6 +1492,20 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         try:
             body = self._body()
+            if path == "/api/auth/setup":
+                code, payload, hdrs = handle_auth_setup(body)
+                return self._send(code, payload, headers=hdrs)
+            if path == "/api/auth/login":
+                code, payload, hdrs = handle_auth_login(body)
+                return self._send(code, payload, headers=hdrs)
+            if path == "/api/auth/logout":
+                code, payload, hdrs = handle_auth_logout(self._session(), self._session_token())
+                return self._send(code, payload, headers=hdrs)
+            if path.startswith("/api/"):
+                sess = self._session()
+                if not sess:
+                    code, payload = self._auth_error()
+                    return self._send(code, payload)
             if path == "/api/layout":
                 code, payload = handle_save_layout(body)
             elif path == "/api/login/start":
@@ -1172,6 +1530,8 @@ class Handler(BaseHTTPRequestHandler):
                 code, payload = handle_first_run_setup(body)
             elif path == "/api/logout":
                 code, payload = handle_logout()
+            elif path == "/api/install-binary":
+                code, payload = handle_install_binary(body)
             else:
                 code, payload = 404, {"ok": False, "error": "not found"}
             return self._send(code, payload)
@@ -1181,11 +1541,13 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    rotate_log(os.path.join(HERE, "wizard.log"))
     if len(sys.argv) > 1 and sys.argv[1] == "--check":
         print("accounts:", json.dumps(load_accounts()))
         print("teldriveUp:", teldrive_up())
-        print("rclone:", rclone_bin(), os.path.isfile(rclone_bin()))
+        print("rclone:", rclone_bin(), os.path.isfile(rclone_bin()) if rclone_bin() != "rclone" else "n/a")
         print("config:", CONFIG_FILE, os.path.isfile(CONFIG_FILE))
+        print("binaries:", json.dumps(binary_status()))
         return 0
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     sys.stderr.write("wizard listening on http://%s:%d\n" % (HOST, PORT))

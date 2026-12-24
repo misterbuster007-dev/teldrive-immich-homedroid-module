@@ -14,3 +14,9 @@ __pycache__/
 .DS_Store
 Thumbs.db
 github_token.txt
+
+# Build artifacts and binaries (ship via GitHub Releases)
+binaries/
+*-arm64
+*.zip
+teldrive-module-zip/__pycache__/

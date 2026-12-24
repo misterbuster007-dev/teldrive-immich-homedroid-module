@@ -1,0 +1,19 @@
+{
+  "layout": "single",
+  "accounts": [
+    {
+      "id": "a",
+      "label": "Account A",
+      "role": "split",
+      "mount": "teldrive",
+      "telegram_username": "",
+      "rclone_remote": "teldrive"
+    }
+  ],
+  "backup": {
+    "enabled": false,
+    "target_remote": "",
+    "target_path": "",
+    "schedule": "weekly"
+  }
+}
