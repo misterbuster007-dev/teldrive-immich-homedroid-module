@@ -96,6 +96,8 @@ def main():
             if ".immich" in dirs:
                 dirs.remove(".immich")
             for name in files:
+                if name == ".immich":
+                    continue
                 p = os.path.join(root, name)
                 try:
                     st = os.lstat(p)
