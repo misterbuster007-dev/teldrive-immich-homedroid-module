@@ -13,6 +13,7 @@ ACCOUNTS=${TD_ACCOUNTS:-/data/adb/modules/teldrive-immich/accounts.json}
 LOG=${TD_LOG:-/data/local/tmp/teldrive-immich.log}
 TELDRIVE=${TD_TELDRIVE:-$TD_HOME/bin/teldrive}
 RCLONE=${TD_RCLONE:-$TD_HOME/bin/rclone}
+FUSERMOUNT=${TD_FUSERMOUNT:-$TD_HOME/bin/fusermount3}
 PY=${TD_PY:-$TD_HOME/usr/bin/python3}
 PROOT=${TD_PROOT:-$TD_HOME/bin/proot}
 [ -x "$PROOT" ] || PROOT=/data/user/0/dev.homedroid/files/bin/proot
@@ -73,6 +74,25 @@ storage_ok() {
   for d in upload thumbs backups library profile encoded-video; do
     [ -d "$STORAGE/$d" ] || return 1
     [ -e "$STORAGE/$d/.immich" ] || return 1
+  done
+  return 0
+}
+
+unmount_storage_mounts() {
+  # Unmount any rclone FUSE mount at or under Immich storage.
+  [ -r /proc/mounts ] || return 0
+  awk -v base="$STORAGE" '$3 == "fuse.rclone" { p=$2; if (p == base || index(p, base "/") == 1) print p }' /proc/mounts | sort -r | while read -r mp; do
+    [ -n "$mp" ] || continue
+    echo "$(date) unmounting rclone mount $mp" >> "$LOG"
+    if [ -x "$FUSERMOUNT" ]; then
+      "$FUSERMOUNT" -u "$mp" >/dev/null 2>&1
+    fi
+    if grep -qs " $mp fuse.rclone " /proc/mounts; then
+      umount "$mp" >/dev/null 2>&1
+    fi
+    if grep -qs " $mp fuse.rclone " /proc/mounts; then
+      umount -l "$mp" >/dev/null 2>&1
+    fi
   done
   return 0
 }
@@ -149,6 +169,7 @@ while true; do
       echo "$(date) WARNING Immich storage missing or not owned by 10276; pausing mounts, mover, and sweeper" >> "$LOG"
       STORAGE_WARNED=1
     fi
+    unmount_storage_mounts
   fi
 
   NM=0
