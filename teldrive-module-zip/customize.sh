@@ -30,6 +30,8 @@ main() {
     abort "! Failed to extract CPython build"
   fi
 
+  # Replace an old CPython tree so a reinstall over an existing module works.
+  rm -rf "${PYTHONHOME}"
   mkdir -p "${PYTHONHOME}"
   ui_print "- Installing CPython..."
 
