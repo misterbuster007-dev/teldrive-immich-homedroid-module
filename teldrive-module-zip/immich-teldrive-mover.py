@@ -294,6 +294,37 @@ def main():
 
     # Copy new files from each split to each backup account.
     if backups:
+        # Cache backup account sizes independently of the copy loop so the bot
+        # can show them even if no copy has run yet.
+        try:
+            _stale = True
+            try:
+                _c = json.load(open(BACKUP_SIZES_FILE))
+                if time.time() - _c.get("ts", 0) < SIZE_CACHE_TTL:
+                    _stale = False
+            except Exception:
+                _stale = True
+            if _stale:
+                _bs = {}
+                for _bid, _bremote in backups:
+                    try:
+                        _out = subprocess.check_output(
+                            [RCLONE, "--config", RCONF, "size", "--json", _bremote + ":immich/upload"],
+                            stderr=subprocess.DEVNULL, timeout=120)
+                        _bs[_bremote] = int(json.loads(_out).get("bytes") or 0)
+                    except Exception as _e:
+                        _bs[_bremote] = 0
+                        log("backup size measure failed for %s: %s" % (_bremote, _e))
+                try:
+                    os.makedirs(TD_STATE, exist_ok=True)
+                    with open(BACKUP_SIZES_FILE, "w") as _bf:
+                        json.dump({"ts": time.time(), "bytes": _bs}, _bf)
+                    log("backup sizes cached: %s" % _bs)
+                except Exception as _e:
+                    log("backup size cache write failed: %s" % _e)
+        except Exception as _e:
+            log("backup size cache error: %s" % _e)
+
         now = int(time.time())
         last = 0
         try:
