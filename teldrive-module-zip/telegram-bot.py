@@ -500,7 +500,7 @@ def help_text():
         "Commands:",
         "/status - state now (Immich, watcher, stray files)",
         "/logs - watcher log, last 20 lines",
-        "/mounts - rclone mounts",
+        "/mounts (or /drives) - rclone drives",
         "/accounts - account list",
         "/mover - mover stats",
         "/digest - send digest now",
@@ -1313,15 +1313,15 @@ def handle_command(chat_id, text, message_id):
         return
 
     if cmd == "/logs":
-        tg.send_message("Watcher log (last 20):\n" + read_tail(WATCH_LOG, 20))
+        tg.send_message("Watcher log (last 20):\n" + read_tail(WATCH_LOG, 20), reply_markup=tg.logs_menu())
         return
 
-    if cmd == "/mounts":
-        tg.send_message("Mounts:\n" + mounts_text())
+    if cmd == "/mounts" or cmd == "/drives":
+        tg.send_message("Drives:\n" + mounts_text(), reply_markup=tg.drives_menu())
         return
 
     if cmd == "/accounts":
-        tg.send_message("Accounts:\n" + accounts_text())
+        tg.send_message("Accounts:\n" + accounts_text(), reply_markup=tg.drives_menu())
         return
 
     if cmd == "/wizard" or cmd == "/wizardlink":
@@ -1418,13 +1418,13 @@ def handle_callback(chat_id, cb):
     if data == "status":
         show(mid, "Status:\n" + status_text(), tg.back_main())
     elif data == "logs":
-        show(mid, "Watcher log (last 20):\n" + read_tail(WATCH_LOG, 20), tg.back_main())
+        show(mid, "Watcher log (last 20):\n" + read_tail(WATCH_LOG, 20), tg.logs_menu())
     elif data == "mounts":
-        show(mid, "Mounts:\n" + mounts_text(), tg.back_main())
+        show(mid, "Drives:\n" + mounts_text(), tg.drives_menu())
     elif data == "accounts":
-        show(mid, "Accounts:\n" + accounts_text(), tg.back_main())
+        show(mid, "Accounts:\n" + accounts_text(), tg.drives_menu())
     elif data == "validate":
-        show(mid, validate_text(), tg.back_main())
+        show(mid, validate_text(), tg.settings_menu())
     elif data == "unlock":
         _typ, _code = _read_stored_cred()
         if _typ and _code:
@@ -1591,7 +1591,10 @@ def main():
                         _startup_sent = True
                 except Exception:
                     pass
-            updates = tg.get_updates(token, offset=offset, timeout=20)
+            # While the startup message has not been sent yet, poll Telegram
+            # with a shorter timeout so the retry loop runs faster at boot.
+            _poll_to = 5 if (not _startup_sent) else 20
+            updates = tg.get_updates(token, offset=offset, timeout=_poll_to)
             maybe_send_digest()
             # Check mount health every 5 minutes.
             if time.time() - last_mount_check > 300:

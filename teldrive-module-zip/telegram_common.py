@@ -196,10 +196,25 @@ def main_menu():
          {"text": "Unlock", "callback_data": "unlock"}],
         [{"text": "Mover", "callback_data": "mover"},
          {"text": "Digest", "callback_data": "digest"},
-         {"text": "SendLog", "callback_data": "sendlog"}],
-        [{"text": "Restart", "callback_data": "restart"},
-         {"text": "Repair", "callback_data": "repair"},
-         {"text": "Validate", "callback_data": "validate"}],
+         {"text": "Restart", "callback_data": "restart"}],
+        [{"text": "Repair", "callback_data": "repair"},
+         {"text": "Settings", "callback_data": "settings"}],
+    ]}
+
+
+def logs_menu():
+    # Sub-menu shown after tapping Logs: send the full log files or go back.
+    return {"inline_keyboard": [
+        [{"text": "SendLog", "callback_data": "sendlog"}],
+        [{"text": "Back", "callback_data": "menu"}],
+    ]}
+
+
+def drives_menu():
+    # Sub-menu shown after tapping Drives: account list or go back.
+    return {"inline_keyboard": [
+        [{"text": "Accounts", "callback_data": "accounts"}],
+        [{"text": "Back", "callback_data": "menu"}],
     ]}
 
 
