@@ -198,7 +198,7 @@ def main_menu():
          {"text": "Digest", "callback_data": "digest"},
          {"text": "Restart", "callback_data": "restart"}],
         [{"text": "Repair", "callback_data": "repair"},
-         {"text": "Settings", "callback_data": "settings"}],
+         {"text": "Validate", "callback_data": "validate"}],
     ]}
 
 

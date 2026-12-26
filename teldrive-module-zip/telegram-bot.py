@@ -802,17 +802,6 @@ def set_digest_hour(h):
     os.replace(tmp, p)
 
 
-def settings_text():
-    return "Settings:"
-
-
-def settings_menu():
-    return {"inline_keyboard": [
-        [{"text": "Validate", "callback_data": "validate"}],
-        [{"text": "Back", "callback_data": "menu"}],
-    ]}
-
-
 def digest_menu():
     return {"inline_keyboard": [
         [{"text": "Digest time", "callback_data": "digesttime"}],
@@ -1278,10 +1267,6 @@ def handle_command(chat_id, text, message_id):
         tg.send_message(msg, reply_markup=kb)
         return
 
-    if cmd == "/settings":
-        tg.send_message(settings_text(), reply_markup=settings_menu())
-        return
-
     if cmd == "/mover":
         tg.send_message(mover_text(), reply_markup=tg.back_main())
         return
@@ -1346,7 +1331,7 @@ def handle_command(chat_id, text, message_id):
         return
 
     if cmd == "/validate":
-        tg.send_message(validate_text(), reply_markup=settings_menu())
+        tg.send_message(validate_text(), reply_markup=tg.back_main())
         return
 
     if cmd == "/update":
@@ -1425,7 +1410,7 @@ def handle_callback(chat_id, cb):
     elif data == "accounts":
         show(mid, "Accounts:\n" + accounts_text(), tg.accounts_menu())
     elif data == "validate":
-        show(mid, validate_text(), tg.settings_menu())
+        show(mid, validate_text(), tg.back_main())
     elif data == "unlock":
         _typ, _code = _read_stored_cred()
         if _typ and _code:
@@ -1473,8 +1458,6 @@ def handle_callback(chat_id, cb):
     elif data == "upd_no":
         _clear_pending_update()
         show(mid, "Menu", tg.main_menu())
-    elif data == "settings":
-        show(mid, settings_text(), settings_menu())
     elif data == "digesttime":
         show(mid, "Digest time now: %02d:00\nPick an hour:" % digest_hour(), digesttime_menu())
     elif data.startswith("dt_set_"):
@@ -1485,7 +1468,7 @@ def handle_callback(chat_id, cb):
             set_digest_hour(h)
             show(mid, "Digest time set to %02d:00\nPick an hour:" % h, digesttime_menu())
         except Exception as e:
-            show(mid, "Could not save digest time: %s" % e, settings_menu())
+            show(mid, "Could not save digest time: %s" % e, digesttime_menu())
     elif data == "menu":
         show(mid, "Menu", tg.main_menu())
     elif data == "digest":
