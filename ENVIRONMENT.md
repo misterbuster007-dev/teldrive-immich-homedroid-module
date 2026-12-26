@@ -33,7 +33,10 @@
 
 ## Phone (Termux)
 - Termux SSH helper is on port 8024 (not 8022).
-- SSH key is encrypted. The ssh-agent socket path changes each restart. To connect:
+- Fast path that works without a passphrase prompt, from Git Bash (Windows OpenSSH):
+  `"C:/Windows/System32/OpenSSH/ssh.exe" -o BatchMode=yes -o ConnectTimeout=10 -i C:/Users/Richard/.ssh/xiaomi_termux -p 8024 u0_a289@homedroid.tail905207.ts.net "<cmd>"`
+  Root: `... "su -c '<cmd>'"` (no popup, no request_elevation needed).
+- Shared terminal only (if needed): the ssh-agent socket path changes each restart.
   1. Open the shared terminal (right panel).
   2. Run: `eval $(ssh-agent -s) && ssh-add ~/.ssh/xiaomi_termux`
   3. Type the passphrase when asked.
@@ -45,6 +48,9 @@
 - Phone IP via Tailscale: 100.94.100.15. MagicDNS: homedroid.tail905207.ts.net.
 - The Termux terminal on the right is already on the phone.
 - PC IP via Tailscale: 100.97.22.109.
+- After a reboot the phone must be unlocked once: Termux Postgres (port 5433)
+  is in credential-encrypted storage, so Teldrive and the mounts start only
+  after the first unlock. The supervisor retries Postgres every 60 seconds.
 
 ## Keys and secrets
 - `unlock.key` in the project root (gitignored): the shared unlock key. Copy on phone: `/data/adb/teldrive-immich/.state/unlock.key`.

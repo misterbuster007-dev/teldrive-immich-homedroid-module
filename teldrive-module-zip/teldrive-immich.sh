@@ -39,14 +39,28 @@ fi
 echo $$ > "$LOCK"
 echo "$(date) supervisor starting pid=$$" >> "$LOG"
 
+_teldrive_pids() {
+  for p in /proc/[0-9]*; do
+    [ -r "$p/cmdline" ] || continue
+    pid=$(basename "$p")
+    [ "$pid" = "$$" ] && continue
+    exe=$(readlink "$p/exe" 2>/dev/null)
+    [ "$exe" = "$TELDRIVE" ] && echo "$pid"
+  done
+}
+
 teldrive_running() {
   if [ -s "$TD_STATE/teldrive.pid" ]; then
     P="$(cat "$TD_STATE/teldrive.pid" 2>/dev/null)"
-    if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then return 0; fi
+    if [ -n "$P" ]; then
+      exe=$(readlink "/proc/$P/exe" 2>/dev/null)
+      if [ "$exe" = "$TELDRIVE" ]; then return 0; fi
+    fi
+    rm -f "$TD_STATE/teldrive.pid"
   fi
-  for p in /proc/[0-9]*; do
-    [ -r "$p/cmdline" ] || continue
-    tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -qE 'teldrive[^ ]* run|/teldrive run' && return 0
+  for pid in $(_teldrive_pids); do
+    echo "$pid" > "$TD_STATE/teldrive.pid"
+    return 0
   done
   return 1
 }
@@ -112,6 +126,11 @@ detect_storage() {
 }
 
 start_teldrive() {
+  for pid in $(_teldrive_pids); do
+    echo "$pid" > "$TD_STATE/teldrive.pid"
+    echo "$(date) adopted existing teldrive pid=$pid" >> "$LOG"
+    return 0
+  done
   ensure_resolv
   if [ ! -x "$TELDRIVE" ]; then
     echo "$(date) ERROR teldrive binary missing: $TELDRIVE" >> "$LOG"
