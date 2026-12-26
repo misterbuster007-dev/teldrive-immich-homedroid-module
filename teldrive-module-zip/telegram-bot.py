@@ -803,12 +803,11 @@ def set_digest_hour(h):
 
 
 def settings_text():
-    return "Settings:\nDigest time: %02d:00" % digest_hour()
+    return "Settings:"
 
 
 def settings_menu():
     return {"inline_keyboard": [
-        [{"text": "Digest time", "callback_data": "digesttime"}],
         [{"text": "Validate", "callback_data": "validate"}],
         [{"text": "Back", "callback_data": "menu"}],
     ]}
@@ -926,6 +925,8 @@ def mover_text():
             _sz = _backup_sizes.get(remote)
             if isinstance(_sz, int):
                 lines.append("%s (%s): %.1f GB" % (label, remote, float(_sz) / 1073741824.0))
+            else:
+                lines.append("%s (%s): size not cached yet" % (label, remote))
             # Last copy result per split account.
             _log_path = os.path.join(TD_HOME, "immich-teldrive-backup.log")
             _results = {}
@@ -1321,7 +1322,7 @@ def handle_command(chat_id, text, message_id):
         return
 
     if cmd == "/accounts":
-        tg.send_message("Accounts:\n" + accounts_text(), reply_markup=tg.drives_menu())
+        tg.send_message("Accounts:\n" + accounts_text(), reply_markup=tg.accounts_menu())
         return
 
     if cmd == "/wizard" or cmd == "/wizardlink":
@@ -1422,7 +1423,7 @@ def handle_callback(chat_id, cb):
     elif data == "mounts":
         show(mid, "Drives:\n" + mounts_text(), tg.drives_menu())
     elif data == "accounts":
-        show(mid, "Accounts:\n" + accounts_text(), tg.drives_menu())
+        show(mid, "Accounts:\n" + accounts_text(), tg.accounts_menu())
     elif data == "validate":
         show(mid, validate_text(), tg.settings_menu())
     elif data == "unlock":

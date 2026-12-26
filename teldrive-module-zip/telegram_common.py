@@ -218,6 +218,13 @@ def drives_menu():
     ]}
 
 
+def accounts_menu():
+    # Shown after tapping Accounts: only Back to Drives.
+    return {"inline_keyboard": [
+        [{"text": "Back", "callback_data": "mounts"}],
+    ]}
+
+
 def back_main():
     return {"inline_keyboard": [[{"text": "Back", "callback_data": "menu"}]]}
 
