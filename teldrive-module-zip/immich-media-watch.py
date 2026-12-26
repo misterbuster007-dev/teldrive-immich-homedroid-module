@@ -45,6 +45,7 @@ LAST_PID_FILE = os.path.join(TD_STATE, "immich-watch.pid")
 COOLDOWN_FILE = os.path.join(TD_STATE, "repair-cooldown")
 RESTART_TIMES_FILE = os.path.join(TD_STATE, "restart-times.json")
 AUTO_PAUSE_FILE = os.path.join(TD_STATE, "auto-pause")
+REPAIR_TIMES_FILE = os.path.join(TD_STATE, "repair-times.json")
 PAUSE_SECONDS = 3600
 LOG = os.path.join(TD_HOME, "media-watch.log")
 SUP_LOG = "/data/adb/modules/teldrive-immich/supervisor.log"
@@ -378,11 +379,30 @@ def set_cooldown():
 
 
 def repair():
+    # Track repair runs (not raw restarts). Pause only if repair itself ran too often.
+    try:
+        _rt = json.load(open(REPAIR_TIMES_FILE)) if os.path.exists(REPAIR_TIMES_FILE) else []
+    except Exception:
+        _rt = []
+    _rt = [t for t in _rt if time.time() - t < 3600]
+    if len(_rt) >= 3:
+        alert("repair_cap", "Immich repaired %d times in 1 hour. Auto-repair paused for %d s. Check Homedroid." % (len(_rt), PAUSE_SECONDS), critical=True)
+        set_auto_pause()
+        log("auto-repair paused for %d s (repair cap exceeded: %d repairs)" % (PAUSE_SECONDS, len(_rt)))
+        return
     if cooldown_active():
         log("repair skipped: cooldown active")
         return
     set_flag()
     set_cooldown()
+    # record this repair run
+    _rt.append(time.time())
+    try:
+        os.makedirs(TD_STATE, exist_ok=True)
+        with open(REPAIR_TIMES_FILE, "w") as f:
+            json.dump(_rt, f)
+    except Exception:
+        pass
     try:
         log("repair started")
         # 1. re-pin start.sh
@@ -598,7 +618,7 @@ def main():
                 except Exception:
                     pass
                 if count_it:
-                    # track restart times for auto-restart cap
+                    # track restart times for status display only (not for auto-pause)
                     try:
                         times = json.load(open(RESTART_TIMES_FILE)) if os.path.exists(RESTART_TIMES_FILE) else []
                     except Exception:
@@ -611,11 +631,6 @@ def main():
                             json.dump(times, f)
                     except Exception:
                         pass
-                    if len(times) > 3:
-                        alert("restart_cap", "Immich restarted %d times in 1 hour. Auto-repair paused for %d s. Check Homedroid." % (len(times), PAUSE_SECONDS), critical=True)
-                        set_auto_pause()
-                        log("auto-repair paused for %d s (restart cap exceeded)" % PAUSE_SECONDS)
-                        continue
 
             # Network and thermal guards (rate-limited alerts).
             try:

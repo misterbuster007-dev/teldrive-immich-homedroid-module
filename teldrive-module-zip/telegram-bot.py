@@ -814,6 +814,13 @@ def settings_menu():
     ]}
 
 
+def digest_menu():
+    return {"inline_keyboard": [
+        [{"text": "Digest time", "callback_data": "digesttime"}],
+        [{"text": "Back", "callback_data": "menu"}],
+    ]}
+
+
 def digesttime_menu():
     cur = digest_hour()
     rows = []
@@ -826,7 +833,7 @@ def digesttime_menu():
             row = []
     if row:
         rows.append(row)
-    rows.append([{"text": "Back", "callback_data": "settings"}])
+    rows.append([{"text": "Back", "callback_data": "digest"}])
     return {"inline_keyboard": rows}
 
 
@@ -1360,7 +1367,7 @@ def handle_command(chat_id, text, message_id):
                 pass
             return
         set_confirm("repair")
-        tg.send_message("Reply /repair again within 60s to confirm.")
+        tg.send_message("Reply /repair again within 60s to confirm Immich repair.")
         return
 
     if cmd == "/restart":
@@ -1375,7 +1382,7 @@ def handle_command(chat_id, text, message_id):
                 pass
             return
         set_confirm("restart")
-        tg.send_message("Reply /restart again within 60s to confirm.")
+        tg.send_message("Reply /restart again within 60s to confirm Immich image server reset.")
         return
 
     # handle yes/no confirmation text
@@ -1417,7 +1424,7 @@ def handle_callback(chat_id, cb):
     elif data == "accounts":
         show(mid, "Accounts:\n" + accounts_text(), tg.back_main())
     elif data == "validate":
-        show(mid, validate_text(), settings_menu())
+        show(mid, validate_text(), tg.back_main())
     elif data == "unlock":
         _typ, _code = _read_stored_cred()
         if _typ and _code:
@@ -1436,10 +1443,10 @@ def handle_callback(chat_id, cb):
             show(mid, unlock_help_text(), tg.back_main())
     elif data == "restart":
         set_confirm("restart")
-        tg.send_message("Reply /restart again within 60s to confirm.")
+        tg.send_message("Reply /restart again within 60s to confirm Immich image server reset.")
     elif data == "repair":
         set_confirm("repair")
-        tg.send_message("Reply /repair again within 60s to confirm.")
+        tg.send_message("Reply /repair again within 60s to confirm Immich repair.")
     elif data == "wizard":
         try:
             until = tg.open_wizard_window()
@@ -1481,7 +1488,7 @@ def handle_callback(chat_id, cb):
     elif data == "menu":
         show(mid, "Menu", tg.main_menu())
     elif data == "digest":
-        show(mid, digest_text(), tg.back_main())
+        show(mid, digest_text(), digest_menu())
     elif data == "sendlog":
         tg.send_message("Sending logs...")
         for p in (WATCH_LOG, LOG, os.path.join(TD_HOME, "immich-teldrive-mover.log")):

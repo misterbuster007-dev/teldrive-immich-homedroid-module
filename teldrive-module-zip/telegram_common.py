@@ -190,17 +190,16 @@ def main_menu():
     return {"inline_keyboard": [
         [{"text": "Status", "callback_data": "status"},
          {"text": "Logs", "callback_data": "logs"},
-         {"text": "Mounts", "callback_data": "mounts"}],
-        [{"text": "Accounts", "callback_data": "accounts"},
-         {"text": "Mover", "callback_data": "mover"},
-         {"text": "Digest", "callback_data": "digest"}],
+         {"text": "Drives", "callback_data": "mounts"}],
+        [{"text": "Wizard", "callback_data": "wizard"},
+         {"text": "Update", "callback_data": "update"},
+         {"text": "Unlock", "callback_data": "unlock"}],
+        [{"text": "Mover", "callback_data": "mover"},
+         {"text": "Digest", "callback_data": "digest"},
+         {"text": "SendLog", "callback_data": "sendlog"}],
         [{"text": "Restart", "callback_data": "restart"},
          {"text": "Repair", "callback_data": "repair"},
-         {"text": "Unlock", "callback_data": "unlock"}],
-        [{"text": "Wizard", "callback_data": "wizard"},
-         {"text": "SendLog", "callback_data": "sendlog"},
-         {"text": "Update", "callback_data": "update"}],
-        [{"text": "Settings", "callback_data": "settings"}],
+         {"text": "Validate", "callback_data": "validate"}],
     ]}
 
 
