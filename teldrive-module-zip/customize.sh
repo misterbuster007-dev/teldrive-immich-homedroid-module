@@ -10,7 +10,7 @@ main() {
   cd "${MODPATH}" || abort "! Failed to change directory to module path"
 
   # Unzip initial files
-  if ! unzip "${ZIPFILE}" module.prop env.sh post-fs-data.sh service.sh uninstall.sh cpython-arm64.tar.xz cacert.pem teldrive-immich.sh immich-teldrive-mover.sh immich-teldrive-mover.py immich-teldrive-orphan-sweep.sh layout-apply.py wizard-server.py wizard.html accounts.json.template fusermount3 rclone-arm64 teldrive-arm64 system/etc/resolv.conf >/dev/null 2>&1; then
+  if ! unzip "${ZIPFILE}" module.prop env.sh post-fs-data.sh service.sh uninstall.sh cpython-arm64.tar.xz cacert.pem teldrive-immich.sh immich-teldrive-mover.sh immich-teldrive-mover.py immich-teldrive-orphan-sweep.sh immich-media-detect.py immich-media-watch.py telegram_common.py telegram-bot.py layout-apply.py wizard-server.py wizard.html td-unlock.html accounts.json.template fusermount3 rclone-arm64 teldrive-arm64 system/etc/resolv.conf >/dev/null 2>&1; then
     abort "! Failed to extract initial module files from ZIP"
   fi
 
@@ -19,6 +19,12 @@ main() {
   # Create dirs before mktemp (TMPDIR points into TD_HOME)
   mkdir -p "${TD_HOME}/.tmp" "${TD_HOME}/.config" "${TD_HOME}/.cache" \
            "${TD_HOME}/bin" "${TD_HOME}/etc" "${TD_HOME}/.teldrive" "${TD_STATE}"
+
+  # Code lives only in the module folder. Remove stale code copies from TD_HOME.
+  rm -f "${TD_HOME}/immich-teldrive-mover.sh" "${TD_HOME}/immich-teldrive-mover.py" \
+        "${TD_HOME}/immich-media-detect.py" "${TD_HOME}/immich-media-watch.py" \
+        "${TD_HOME}/telegram_common.py" "${TD_HOME}/telegram-bot.py" \
+        "${TD_HOME}/immich-teldrive-orphan-sweep.sh" "${TD_HOME}/layout-apply.py"
 
   # Extract CPython
   temp=$(mktemp -d -p "${TMPDIR:-/tmp}") || abort "! Failed to create temporary directory"
@@ -74,17 +80,13 @@ main() {
 
   # Install scripts
   chmod 755 "${MODPATH}/teldrive-immich.sh" "${MODPATH}/immich-teldrive-mover.sh" "${MODPATH}/immich-teldrive-orphan-sweep.sh"
-  chmod 644 "${MODPATH}/layout-apply.py" "${MODPATH}/wizard-server.py" "${MODPATH}/wizard.html" "${MODPATH}/system/etc/resolv.conf"
+  chmod 644 "${MODPATH}/layout-apply.py" "${MODPATH}/wizard-server.py" "${MODPATH}/wizard.html" "${MODPATH}/td-unlock.html" "${MODPATH}/system/etc/resolv.conf"
   chmod 600 "${MODPATH}/accounts.json.template"
 
-  # The supervisor calls mover and sweep from $TD_HOME.
-  cp -f "${MODPATH}/immich-teldrive-mover.sh" "${TD_HOME}/immich-teldrive-mover.sh"
-  cp -f "${MODPATH}/immich-teldrive-mover.py" "${TD_HOME}/immich-teldrive-mover.py"
-  cp -f "${MODPATH}/immich-teldrive-orphan-sweep.sh" "${TD_HOME}/immich-teldrive-orphan-sweep.sh"
-  cp -f "${MODPATH}/layout-apply.py" "${TD_HOME}/layout-apply.py"
+  # Code lives only in the module folder. TD_HOME holds state only.
+  # Keep a template copy in TD_HOME for first-run account creation.
   cp -f "${MODPATH}/accounts.json.template" "${TD_HOME}/accounts.json.template"
-  chmod 755 "${TD_HOME}/immich-teldrive-mover.sh" "${TD_HOME}/immich-teldrive-orphan-sweep.sh"
-  chmod 644 "${TD_HOME}/immich-teldrive-mover.py" "${TD_HOME}/layout-apply.py" "${TD_HOME}/accounts.json.template"
+  chmod 644 "${TD_HOME}/accounts.json.template"
 
   if [ ! -f "${TD_HOME}/accounts.json" ]; then
     cp -f "${MODPATH}/accounts.json.template" "${TD_HOME}/accounts.json"

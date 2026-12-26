@@ -5,7 +5,7 @@
       "id": "a",
       "label": "Account A",
       "role": "split",
-      "mount": "teldrive",
+      "mount": "teldrive-a",
       "telegram_username": "",
       "rclone_remote": "teldrive-a"
     }

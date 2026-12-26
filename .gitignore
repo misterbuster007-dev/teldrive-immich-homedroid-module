@@ -1,5 +1,6 @@
 # Secrets and local notes - never commit
 teldrive-config.toml
+_teldrive_keys/
 telegram_api.txt
 telegram_id.txt
 *.bak
@@ -14,9 +15,14 @@ __pycache__/
 .DS_Store
 Thumbs.db
 github_token.txt
+unlock.key
+unlock-used.txt
 
 # Build artifacts and binaries (ship via GitHub Releases)
 binaries/
 *-arm64
 *.zip
 teldrive-module-zip/__pycache__/
+
+# Personal unlock page with embedded key (never commit)
+td-unlock.html

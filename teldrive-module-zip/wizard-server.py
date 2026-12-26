@@ -29,6 +29,7 @@ PORT = int(os.environ.get("TD_WIZARD_PORT", "8091"))
 TELDRIVE = "http://127.0.0.1:8090"
 
 TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
+TD_MODDIR = os.environ.get("TD_MODDIR", "/data/adb/modules/teldrive-immich")
 TD_STATE = os.environ.get("TD_STATE", TD_HOME + "/.state")
 CONFIG_FILE = os.environ.get("TD_CONFIG", TD_HOME + "/.teldrive/config.toml")
 TD_CONFIG = os.environ.get("TD_CONFIG", TD_HOME + "/.teldrive/config.toml")
@@ -37,7 +38,17 @@ ACCOUNTS_FILE = os.environ.get("TD_ACCOUNTS", os.path.join(HERE, "accounts.json"
 STATE_DIR = TD_STATE
 TMP_CONF = os.path.join(STATE_DIR, "test-rclone.conf")
 RCLONE_CONF = os.environ.get("TD_RCONF") or (TD_HOME + "/etc/rclone.conf")
-IMMICH_STORAGE = os.environ.get("TD_STORAGE", "/data/user/0/dev.homedroid/files/appdata/immich/storage")
+def _read_state_media_root():
+    try:
+        with open(os.path.join(TD_STATE, "media_root"), "r", encoding="utf-8") as f:
+            v = f.read().strip()
+            if v:
+                return v
+    except Exception:
+        pass
+    return None
+
+IMMICH_STORAGE = os.environ.get("TD_STORAGE") or os.environ.get("IMMICH_STORAGE") or _read_state_media_root() or "/data/user/0/dev.homedroid/files/appdata/immich/storage"
 TD_RESOLV = os.environ.get("TD_RESOLV", TD_HOME + "/etc/resolv.conf")
 TD_LOG = os.environ.get("TD_LOG", TD_HOME + "/supervisor.log")
 
@@ -61,7 +72,7 @@ PROOT_CANDIDATES = [
 
 LAYOUT_APPLY_CANDIDATES = [
     os.path.join(HERE, "layout-apply.py"),
-    os.path.join(TD_HOME, "layout-apply.py"),
+    os.path.join(TD_MODDIR, "layout-apply.py"),
     "/data/adb/modules/teldrive-immich/layout-apply.py",
 ]
 
@@ -95,9 +106,50 @@ TELDRIVE_PID_FILE = os.path.join(TD_STATE, "teldrive.pid")
 
 # Wizard login. Only a salted password hash is stored on disk.
 AUTH_FILE = os.path.join(TD_STATE, "wizard-auth.json")
+WINDOW_FILE = os.path.join(TD_STATE, "wizard-open-until")
 AUTH_ITERATIONS = 200000
 SESSION_TTL = 7 * 24 * 3600
 SESSIONS = {}  # token -> {"username": str, "expires": float}
+
+
+def wizard_open():
+    # Open until the first-run config exists, then only inside the window
+    # that /wizardlink sets in Telegram.
+    if not config_exists():
+        return True
+    try:
+        return time.time() < float(open(WINDOW_FILE).read().strip())
+    except Exception:
+        return False
+
+
+UNLOCK_KEY_FILE = os.path.join(TD_STATE, "unlock.key")
+UNLOCK_HTML_FILE = os.path.join(HERE, "td-unlock.html")
+
+
+def ensure_unlock_key():
+    """Make the unlock key once (random hex) and return it. Never log it."""
+    try:
+        os.makedirs(TD_STATE, mode=0o700, exist_ok=True)
+    except Exception:
+        pass
+    try:
+        fd = os.open(UNLOCK_KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_hex(32) + "\n")
+        try:
+            os.chmod(UNLOCK_KEY_FILE, 0o600)
+        except Exception:
+            pass
+    except FileExistsError:
+        pass
+    except Exception:
+        pass
+    try:
+        with open(UNLOCK_KEY_FILE, "r", encoding="utf-8") as f:
+            return f.read().strip() or None
+    except Exception:
+        return None
 
 
 def rotate_log(path, max_bytes=2097152):
@@ -502,7 +554,7 @@ def handle_save_layout(body):
             used_mounts.add(a["mount"])
     for a in accounts:
         if a["role"] == "split" and not a["mount"]:
-            a["mount"] = "teldrive" if "teldrive" not in used_mounts else ".teldrive-" + a["id"]
+            a["mount"] = "teldrive-" + a["id"]
             used_mounts.add(a["mount"])
 
     def sig(accs):
@@ -740,6 +792,9 @@ def handle_test_remote(body):
     if STATE.get("test_key"):
         clean_state_key()
 
+    # Clean up any old test keys with the same name.
+    _delete_keys_by_name("wizard-test-" + acc["id"])
+
     status, payload = http_json(
         "POST", "/v1/api-keys",
         body={"name": "wizard-test-" + acc["id"]},
@@ -764,7 +819,7 @@ def handle_test_remote(body):
 
     try:
         p = subprocess.run(
-            [rclone_bin(), "--config", TMP_CONF, "lsd", remote + ":"],
+            [rclone_bin(), "--config", TMP_CONF, "ls", remote + ":"],
             capture_output=True, text=True, timeout=90,
         )
     except Exception as e:
@@ -1061,6 +1116,93 @@ def binary_status():
     }
 
 
+def handle_immich_media():
+    """Re-detect the Immich media root and return it."""
+    global IMMICH_STORAGE
+    script = os.path.join(TD_MODDIR, "immich-media-detect.py")
+    if os.path.isfile(script):
+        try:
+            subprocess.run([sys.executable, script], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=120)
+        except Exception:
+            pass
+    root = _read_state_media_root() or IMMICH_STORAGE
+    IMMICH_STORAGE = root
+    valid = os.path.isdir(root) and os.path.isfile(os.path.join(root, "upload", ".immich"))
+    return 200, {
+        "mediaRoot": root,
+        "valid": valid,
+        "mountPoint": os.path.join(root, "teldrive-a") if root else None,
+        "uploadDir": os.path.join(root, "upload") if root else None,
+    }
+
+
+def handle_telegram_get():
+    """Return the saved Telegram bot config (token masked)."""
+    conf = os.path.join(TD_STATE, "telegram.conf")
+    token = None
+    chat_id = None
+    try:
+        for line in open(conf, "r", encoding="utf-8"):
+            line = line.strip()
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                if k.strip() == "bot_token":
+                    token = v.strip()
+                elif k.strip() == "chat_id":
+                    chat_id = v.strip()
+    except Exception:
+        pass
+    masked = (token[:6] + "..." + token[-4:]) if token and len(token) > 10 else ("set" if token else None)
+    return 200, {"ok": True, "botTokenSet": bool(token), "botTokenMasked": masked,
+                 "chatId": chat_id}
+
+
+def handle_telegram_save(body):
+    """Save Telegram bot token and chat ID to telegram.conf."""
+    token = (body.get("botToken") or "").strip()
+    chat_id = (body.get("chatId") or "").strip()
+    if not token or not chat_id:
+        return 400, {"ok": False, "error": "Bot token and chat ID are required."}
+    os.makedirs(TD_STATE, mode=0o700, exist_ok=True)
+    conf = os.path.join(TD_STATE, "telegram.conf")
+    try:
+        with open(conf, "w", encoding="utf-8") as f:
+            f.write("bot_token=%s\nchat_id=%s\n" % (token, chat_id))
+        os.chmod(conf, 0o600)
+    except Exception as e:
+        return 400, {"ok": False, "error": "Cannot write config: %s" % e}
+    return 200, {"ok": True, "message": "Telegram config saved. Restart the bot or reboot."}
+
+def handle_unlock_cred_save(body):
+    """Save unlock credential (pattern/pin/password) to TD_STATE for auto-unlock."""
+    typ = (body.get("unlockType") or "").strip().lower()
+    code = (body.get("unlockCode") or "").strip()
+    if typ not in ("pattern", "pin", "password"):
+        return 400, {"ok": False, "error": "Lock type must be pattern, pin, or password."}
+    if not code:
+        return 400, {"ok": False, "error": "Credential is required."}
+    os.makedirs(TD_STATE, mode=0o700, exist_ok=True)
+    path = os.path.join(TD_STATE, "unlock_cred.txt")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("type:%s\ncode:%s\n" % (typ, code))
+        os.chmod(path, 0o600)
+    except Exception as e:
+        return 400, {"ok": False, "error": "Cannot write credential: %s" % e}
+    # Also allow clearing: if code is empty, delete the file.
+    return 200, {"ok": True, "message": "Unlock credential saved. Send /unlock in Telegram to auto-unlock."}
+
+def handle_unlock_cred_clear():
+    """Remove stored unlock credential."""
+    path = os.path.join(TD_STATE, "unlock_cred.txt")
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+    except Exception:
+        pass
+    return 200, {"ok": True, "message": "Unlock credential removed."}
+
 def handle_diagnostics():
     mounts = []
     try:
@@ -1194,7 +1336,7 @@ def _download(url, dest):
 
 LAYOUT_APPLY_CANDIDATES = [
     os.path.join(HERE, "layout-apply.py"),
-    os.path.join(TD_HOME, "layout-apply.py"),
+    os.path.join(TD_MODDIR, "layout-apply.py"),
     "/data/adb/modules/teldrive-immich/layout-apply.py",
 ]
 
@@ -1456,7 +1598,33 @@ def handle_auth_login(body):
 def handle_auth_logout(session, token):
     if token:
         SESSIONS.pop(token, None)
+    # Clear global state so the user can log in again.
+    STATE["access_token"] = None
+    STATE["user"] = None
+    STATE["flow"] = None
+    STATE["pendingAccountId"] = None
     return 200, {"ok": True}, _cookie_header("", max_age=0)
+
+
+def _delete_keys_by_name(name):
+    """Delete all existing API keys whose name matches, to avoid accumulation."""
+    try:
+        status, payload = http_json(
+            "GET", "/v1/api-keys", token=STATE["access_token"]
+        )
+        if status != 200 or not isinstance(payload, dict):
+            return
+        for item in payload.get("items", []) or []:
+            if item.get("name") == name and item.get("id"):
+                try:
+                    http_json(
+                        "DELETE", "/v1/api-keys/" + item["id"],
+                        token=STATE["access_token"],
+                    )
+                except Exception:
+                    pass
+    except Exception:
+        pass
 
 
 def handle_create_remote(body):
@@ -1470,6 +1638,8 @@ def handle_create_remote(body):
         return 400, {"ok": False, "error": "You are logged in as %s. Log in to account %s first." % (
             (STATE.get("user") or {}).get("username", logged_in_id), acc["id"])}
     remote = acc.get("rclone_remote") or ("teldrive-" + acc["id"])
+    # Clean up any old keys with the same name first.
+    _delete_keys_by_name(remote)
     status, payload = http_json(
         "POST", "/v1/api-keys",
         body={"name": remote},
@@ -1484,7 +1654,7 @@ def handle_create_remote(body):
         return 400, {"ok": False, "error": err}
     try:
         p = subprocess.run(
-            [rclone_bin(), "--config", RCLONE_CONF, "lsd", remote + ":"],
+            [rclone_bin(), "--config", RCLONE_CONF, "ls", remote + ":"],
             capture_output=True, text=True, timeout=90,
         )
     except Exception as e:
@@ -1559,6 +1729,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         try:
+            if not wizard_open():
+                return self._send(403, "Wizard is closed. Send /wizardlink in Telegram to open it for 30 min.", "text/plain; charset=utf-8")
             if path in ("/", "/index.html", "/wizard.html"):
                 with open(os.path.join(HERE, "wizard.html"), "rb") as f:
                     return self._send(200, f.read(), "text/html; charset=utf-8")
@@ -1584,8 +1756,26 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/precheck":
                 code, payload = handle_precheck()
                 return self._send(code, payload)
+            if path == "/api/immich-media":
+                code, payload = handle_immich_media()
+                return self._send(code, payload)
+            if path == "/api/telegram":
+                code, payload = handle_telegram_get()
+                return self._send(code, payload)
             if path == "/api/binaries":
                 return self._send(200, binary_status())
+            if path == "/api/unlock-page":
+                key = ensure_unlock_key()
+                if not key:
+                    return self._send(500, {"ok": False, "error": "Could not read unlock key."})
+                try:
+                    with open(UNLOCK_HTML_FILE, "r", encoding="utf-8") as f:
+                        html = f.read()
+                except Exception:
+                    return self._send(500, {"ok": False, "error": "Unlock page template missing."})
+                data = html.replace('data-key="__TD_KEY__"', 'data-key="%s"' % key).encode("utf-8")
+                return self._send(200, data, "text/html; charset=utf-8", headers={
+                    "Content-Disposition": 'attachment; filename="td-unlock.html"'})
             return self._send(404, {"ok": False, "error": "not found"})
         except Exception as e:
             return self._send(500, {"ok": False, "error": "server error: " + str(e)})
@@ -1593,6 +1783,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.split("?")[0]
         try:
+            if not wizard_open():
+                return self._send(403, "Wizard is closed. Send /wizardlink in Telegram to open it for 30 min.", "text/plain; charset=utf-8")
             body = self._body()
             if path == "/api/auth/setup":
                 code, payload, hdrs = handle_auth_setup(body)
@@ -1634,6 +1826,12 @@ class Handler(BaseHTTPRequestHandler):
                 code, payload = handle_logout()
             elif path == "/api/install-binary":
                 code, payload = handle_install_binary(body)
+            elif path == "/api/telegram":
+                code, payload = handle_telegram_save(body)
+            elif path == "/api/unlock-cred":
+                code, payload = handle_unlock_cred_save(body)
+            elif path == "/api/unlock-cred/clear":
+                code, payload = handle_unlock_cred_clear()
             else:
                 code, payload = 404, {"ok": False, "error": "not found"}
             return self._send(code, payload)
@@ -1645,6 +1843,7 @@ def main():
     os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
     rotate_log(os.path.join(HERE, "wizard.log"))
     _migrate_rclone_remotes()
+    ensure_unlock_key()
     if len(sys.argv) > 1 and sys.argv[1] == "--check":
         print("accounts:", json.dumps(load_accounts()))
         print("teldriveUp:", teldrive_up())

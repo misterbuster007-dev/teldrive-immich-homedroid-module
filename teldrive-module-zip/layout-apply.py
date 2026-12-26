@@ -30,7 +30,19 @@ import sys
 import time
 
 TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
-STORAGE = os.environ.get("IMMICH_STORAGE", "/data/user/0/dev.homedroid/files/appdata/immich/storage")
+
+def _read_state_media_root():
+    td_state = os.environ.get("TD_STATE", os.path.join(TD_HOME, ".state"))
+    try:
+        with open(os.path.join(td_state, "media_root"), "r", encoding="utf-8") as f:
+            v = f.read().strip()
+            if v:
+                return v
+    except Exception:
+        pass
+    return None
+
+STORAGE = os.environ.get("IMMICH_STORAGE") or os.environ.get("TD_STORAGE") or _read_state_media_root() or "/data/user/0/dev.homedroid/files/appdata/immich/storage"
 HOMEDIR = TD_HOME
 ACCOUNTS = os.environ.get("TD_ACCOUNTS", os.path.join(os.environ.get("TD_HOME", "/data/adb/teldrive-immich"), "accounts.json"))
 PREV = os.environ.get("TD_PREV", ACCOUNTS.replace("accounts.json", "accounts.prev.json"))
@@ -211,6 +223,17 @@ def main():
             failed += 1
             continue
         old_remote = old["rclone_remote"]
+        # Handle mount rename: same account, new mount name.
+        new_same = [a for a in splits if a.get("id") == old.get("id")]
+        if new_same and new_same[0].get("mount") != mount:
+            new_acct = new_same[0]
+            target_abs = os.path.join(STORAGE, new_acct["mount"], REMOTE_PATH, rel)
+            if set_link(link_path, target_abs):
+                moved += 1
+                log("renamed mount %s -> %s for %s" % (mount, new_acct["mount"], rel))
+            else:
+                failed += 1
+            continue
         target = target_split(exclude_remote=old_remote)
         t_remote = target["rclone_remote"]
 

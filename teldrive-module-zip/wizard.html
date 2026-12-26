@@ -245,6 +245,35 @@ CREATE POLICY "teldrive_keys_insert" ON public.teldrive_keys FOR INSERT TO anon 
         </dl>
         <pre id="rList"></pre>
       </div>
+      <h3>Telegram alerts (bot token and chat ID)</h3>
+      <p class="warn">The bot sends alerts on glitches and answers commands. Get a token from @BotFather and your chat ID from getUpdates. Leave blank to disable.</p>
+      <div class="row">
+        <label>Bot token <input id="tgToken" type="password" placeholder="123456:ABC-DEF..." autocomplete="off" /></label>
+        <label>Chat ID <input id="tgChatId" placeholder="123456789" autocomplete="off" /></label>
+        <button id="tgSave" class="primary">Save Telegram config</button>
+      </div>
+      <div id="tgMsg" class="msg"></div>
+      <h3>Phone unlock page (offline)</h3>
+      <p class="warn">Download a small HTML page with this phone's unlock key inside. Keep the file private. It works with no internet: open it in a browser, enter your pattern, PIN or password, and send the token to the Telegram bot. If Chrome shows an insecure download warning, tap <b>Keep</b>. The warning is because this wizard page uses HTTP, not HTTPS. The file is safe.</p>
+      <div class="row">
+        <button id="unlockPageBtn" class="primary">Download unlock page</button>
+      </div>
+      <div id="unlockPageMsg" class="msg"></div>
+      <h3>Auto-unlock credential (optional, less secure)</h3>
+      <p class="warn">Store your lock pattern, PIN or password on the phone so the bot can unlock without a token. This is less secure: anyone with root access can read it. Leave blank to disable.</p>
+      <div class="row">
+        <label>Lock type
+          <select id="unlockType">
+            <option value="pattern">Pattern</option>
+            <option value="pin">PIN</option>
+            <option value="password">Password</option>
+          </select>
+        </label>
+        <label>Credential <input id="unlockCode" type="password" placeholder="pattern digits, PIN, or password" autocomplete="off" /></label>
+        <button id="unlockCredSave" class="primary">Save</button>
+        <button id="unlockCredClear">Clear</button>
+      </div>
+      <div id="unlockCredMsg" class="msg"></div>
       <h3>Module diagnostics</h3>
       <div class="row">
         <button id="diagRun">Refresh diagnostics</button>
@@ -602,11 +631,63 @@ $("frRun").onclick = async () => {
   await refresh(true);
 };
 
+$("unlockCredSave").onclick = async () => {
+  showMsg($("unlockCredMsg"), "Saving...");
+  const r = await api("/api/unlock-cred", {
+    unlockType: $("unlockType").value,
+    unlockCode: $("unlockCode").value
+  });
+  if (r.ok) {
+    showMsg($("unlockCredMsg"), r.message || "Saved.", "ok");
+    $("unlockCode").value = "";
+  } else {
+    showMsg($("unlockCredMsg"), r.error || "Save failed.", "bad");
+  }
+};
+$("unlockCredClear").onclick = async () => {
+  showMsg($("unlockCredMsg"), "Clearing...");
+  const r = await api("/api/unlock-cred/clear", {});
+  if (r.ok) showMsg($("unlockCredMsg"), r.message || "Cleared.", "ok");
+  else showMsg($("unlockCredMsg"), r.error || "Clear failed.", "bad");
+};
+
+$("unlockPageBtn").onclick = async () => {
+  showMsg($("unlockPageMsg"), "Making file...");
+  try {
+    const r = await fetch("/api/unlock-page", { credentials: "same-origin" });
+    if (!r.ok) {
+      let t = "Download failed.";
+      try { const j = await r.json(); if (j && j.error) t = j.error; } catch (e) {}
+      return showMsg($("unlockPageMsg"), t, "bad");
+    }
+    const blob = await r.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "td-unlock.html";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    showMsg($("unlockPageMsg"), "Saved td-unlock.html. Keep this file private.", "ok");
+  } catch (e) {
+    showMsg($("unlockPageMsg"), "Download failed.", "bad");
+  }
+};
+
 $("diagRun").onclick = async () => {
   showMsg($("diagOut"), "Loading...");
   $("diagOut").classList.remove("hidden");
   const d = await api("/api/diagnostics");
   $("diagOut").textContent = JSON.stringify(d, null, 2);
+};
+
+$("tgSave").onclick = async () => {
+  const r = await api("/api/telegram", "POST", {
+    botToken: $("tgToken").value.trim(),
+    chatId: $("tgChatId").value.trim()
+  });
+  if (!r.ok) showMsg($("tgMsg"), r.error || "Save failed.", "bad");
+  else showMsg($("tgMsg"), r.message || "Saved.", "ok");
 };
 
 // Wizard login (first-use setup, login screen, session cookie)

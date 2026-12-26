@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unlock token maker</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 460px; margin: 20px auto; padding: 0 14px; background: #111; color: #eee; }
+  h1 { font-size: 1.2rem; }
+  label { display: block; margin: 14px 0 4px; font-size: .9rem; color: #bbb; }
+  input, select { width: 100%; padding: 10px; font-size: 1rem; box-sizing: border-box; background: #222; color: #eee; border: 1px solid #444; border-radius: 6px; }
+  button { margin-top: 14px; padding: 12px 16px; font-size: 1rem; background: #2d7ff9; color: #fff; border: 0; border-radius: 6px; width: 100%; }
+  button:disabled { opacity: .5; }
+  #out { margin-top: 14px; padding: 10px; background: #1b1b1b; border: 1px solid #444; border-radius: 6px; word-break: break-all; font-family: monospace; min-height: 1.2em; user-select: all; }
+  .hint { font-size: .85rem; color: #999; margin-top: 6px; line-height: 1.4; }
+  .numpad { font-family: monospace; font-size: 1rem; white-space: pre; background: #1b1b1b; padding: 8px 12px; border-radius: 6px; display: inline-block; margin-top: 6px; }
+  .msg { color: #ffb347; font-size: .9rem; margin-top: 8px; }
+  .row { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: .85rem; color: #bbb; }
+  .row input { width: auto; }
+  #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #263238; color: #fff; padding: 10px 16px; border-radius: 20px; font-size: .95rem; opacity: 0; pointer-events: none; transition: opacity .2s; z-index: 10; }
+  #toast.show { opacity: 1; }
+  #copy { background: #444; display: none; }
+</style>
+</head>
+<body>
+<h1>Unlock token maker (offline)</h1>
+<p class="hint">No network. The code stays in this browser tab. Copy the token to Telegram, then send it to the bot. It is valid for 5 minutes and one use. The bot deletes your message. If you got this file from the wizard, the key is already inside. Keep this file private.</p>
+
+<label for="key">Key (from unlock.key on your PC)</label>
+<input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="paste the key here" data-key="__TD_KEY__">
+<div class="row"><input id="saveKey" type="checkbox"><label for="saveKey" style="margin:0">Save key on this device</label></div>
+
+<label for="typ">Type</label>
+<select id="typ">
+  <option value="pattern">pattern (p)</option>
+  <option value="pin">PIN (n)</option>
+  <option value="pw">password (w)</option>
+</select>
+
+<label for="code">Code</label>
+<input id="code" autocomplete="off" spellcheck="false" autocapitalize="off">
+<div class="hint" id="codeHint">Pattern: 4 to 9 digits from 1 to 9. Numpad layout (top to bottom):
+<div class="numpad">7 8 9
+4 5 6
+1 2 3</div></div>
+
+<button id="go">Make token</button>
+<button id="copy">Copy token</button>
+<div id="msg" class="msg"></div>
+<div id="out"></div>
+<div id="toast"></div>
+<div class="hint" id="after" style="display:none">Send this line to the bot now. It is valid for 5 minutes and one use.</div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const enc = new TextEncoder();
+
+function toHex(buf) {
+  return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("");
+}
+function b64(buf) {
+  let s = "";
+  const u = new Uint8Array(buf);
+  for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]);
+  return btoa(s);
+}
+async function sha256(data) {
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+}
+async function hmacSha256(keyBytes, data) {
+  const k = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", k, data));
+}
+function concat(a, b) {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+// Same format as td-unlock-encode.py and the bot:
+// key = key file text (hex), nonce = 16 random bytes
+// keystream block i = sha256(key || "|" || nonce || uint32(i) big endian)
+// plaintext = "type:code:unix_ts"
+// token = "TDU1." + nonce_hex + "." + base64(ct xor keystream) + "." + first 32 hex of hmac_sha256(key, "TDU1|nonce_hex|ct_b64")
+async function makeToken(keyText, typ, code) {
+  const key = enc.encode(keyText);
+  const nonce = crypto.getRandomValues(new Uint8Array(16));
+  const pt = enc.encode(typ + ":" + code + ":" + Math.floor(Date.now() / 1000));
+  let ks = new Uint8Array(0);
+  for (let i = 0; ks.length < pt.length; i++) {
+    const ctr = new Uint8Array([(i >>> 24) & 255, (i >>> 16) & 255, (i >>> 8) & 255, i & 255]);
+    const block = await sha256(concat(concat(concat(key, enc.encode("|")), nonce), ctr));
+    ks = concat(ks, block);
+  }
+  const ct = new Uint8Array(pt.length);
+  for (let i = 0; i < pt.length; i++) ct[i] = pt[i] ^ ks[i];
+  const nonceHex = toHex(nonce);
+  const ctB64 = b64(ct);
+  const tag = toHex(await hmacSha256(key, enc.encode("TDU1|" + nonceHex + "|" + ctB64))).slice(0, 32);
+  return "TDU1." + nonceHex + "." + ctB64 + "." + tag;
+}
+
+try {
+  const pre = $("key").dataset.key;
+  if (pre && pre !== "__TD_KEY__") $("key").value = pre;
+  const saved = localStorage.getItem("tdUnlockKey");
+  if (saved && !$("key").value) { $("key").value = saved; $("saveKey").checked = true; }
+} catch (e) {}
+
+let toastTimer = null;
+function showToast(text) {
+  const t = $("toast");
+  t.textContent = text;
+  t.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove("show"), 2500);
+}
+function legacyCopy(text) {
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch (e) { return false; }
+}
+function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    return navigator.clipboard.writeText(text).then(() => true).catch(() => legacyCopy(text));
+  }
+  return Promise.resolve(legacyCopy(text));
+}
+function copyToken() {
+  const tok = $("out").textContent.trim();
+  if (!tok) return;
+  copyText(tok).then((ok) => {
+    if (ok) showToast("Token copied to clipboard");
+    else {
+      $("msg").textContent = "Could not copy. Tap and hold the token to copy it.";
+    }
+  });
+}
+$("copy").addEventListener("click", copyToken);
+
+$("codeHint").style.display = "";
+$("typ").addEventListener("change", () => {
+  $("codeHint").style.display = $("typ").value === "pattern" ? "" : "none";
+  $("code").value = "";
+});
+
+$("go").addEventListener("click", async () => {
+  $("msg").textContent = "";
+  $("out").textContent = "";
+  $("after").style.display = "none";
+  $("copy").style.display = "none";
+  const keyText = $("key").value.trim();
+  const typ = $("typ").value;
+  const code = $("code").value.trim();
+  if (!keyText) { $("msg").textContent = "Paste the key first."; return; }
+  if (!code) { $("msg").textContent = "Enter the code."; return; }
+  if (typ === "pattern" && !/^[1-9]{4,9}$/.test(code)) {
+    $("msg").textContent = "Pattern must be 4 to 9 digits from 1 to 9 (numpad: 7 8 9 / 4 5 6 / 1 2 3).";
+    return;
+  }
+  try {
+    if ($("saveKey").checked) localStorage.setItem("tdUnlockKey", keyText);
+    else localStorage.removeItem("tdUnlockKey");
+  } catch (e) {}
+  if (!window.crypto || !crypto.subtle) {
+    $("msg").textContent = "This browser does not allow crypto here. Open this file in Chrome, Edge or Firefox.";
+    return;
+  }
+  $("go").disabled = true;
+  try {
+    const tok = await makeToken(keyText, typ, code);
+    $("out").textContent = tok;
+    $("after").style.display = "";
+    $("copy").style.display = "block";
+    copyToken();
+  } catch (e) {
+    $("msg").textContent = "Error: " + (e && e.message ? e.message : e);
+  }
+  $("go").disabled = false;
+});
+</script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/python3
+#!/usr/bin/env python3
 """Adjust storage after a layout change in accounts.json.
 
 Run after the wizard saves a new layout, or after you remove a lost account.
@@ -29,14 +29,32 @@ import subprocess
 import sys
 import time
 
-PREFIX = "/data/data/com.termux/files/usr"
+TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
+TERMUX_HOME = "/data/data/com.termux/files/home"
+TERMUX_PREFIX = "/data/data/com.termux/files/usr"
 STORAGE = os.environ.get("IMMICH_STORAGE", "/data/user/0/dev.homedroid/files/appdata/immich/storage")
-HOMEDIR = os.environ.get("TD_HOME", "/data/data/com.termux/files/home")
+HOMEDIR = TD_HOME
 ACCOUNTS = os.environ.get("TD_ACCOUNTS", "/data/adb/modules/teldrive-immich/accounts.json")
 PREV = os.environ.get("TD_PREV", ACCOUNTS.replace("accounts.json", "accounts.prev.json"))
-RCLONE = os.environ.get("TD_RCLONE", PREFIX + "/bin/rclone")
-RCONF = os.environ.get("TD_RCONF", HOMEDIR + "/.config/rclone/rclone.conf")
-LOG = os.environ.get("TD_LAYOUT_LOG", HOMEDIR + "/immich-teldrive-layout.log")
+RCLONE = os.environ.get("TD_RCLONE", None)
+if not RCLONE:
+    for _c in (os.path.join(TD_HOME, "bin/rclone"), TERMUX_PREFIX + "/bin/rclone"):
+        if os.path.isfile(_c):
+            RCLONE = _c
+            break
+    if not RCLONE:
+        RCLONE = "rclone"
+_mod_rconf = os.path.join(TD_HOME, "etc/rclone.conf")
+_termux_rconf = os.path.join(TERMUX_HOME, ".config/rclone/rclone.conf")
+if os.environ.get("TD_RCONF"):
+    RCONF = os.environ.get("TD_RCONF")
+elif os.path.isfile(_mod_rconf):
+    RCONF = _mod_rconf
+elif os.path.isfile(_termux_rconf):
+    RCONF = _termux_rconf
+else:
+    RCONF = _mod_rconf
+LOG = os.environ.get("TD_LAYOUT_LOG", os.path.join(TD_HOME, "immich-teldrive-layout.log"))
 UPLOAD = os.path.join(STORAGE, "upload")
 REMOTE_PATH = "immich/upload"
 

@@ -1,20 +1,46 @@
 #!/system/bin/sh
-# Multi-account supervisor for Teldrive + Immich (root, service.d).
-# Reads accounts.json for split accounts and mounts each one with rclone.
-LOG=/data/local/tmp/teldrive-immich.log
-echo "$(date) supervisor starting" >> "$LOG"
+# Multi-account supervisor for Teldrive + Immich (root).
+# It starts one Teldrive process, mounts each split account with rclone, and
+# runs the mover/sweep. It always uses module paths from env.sh.
 
-export PREFIX=/data/data/com.termux/files/usr
-export HOME=/data/data/com.termux/files/home
-export XDG_CACHE_HOME=$HOME/.cache
-export PATH=$PREFIX/bin:$HOME/.local/bin:$PATH
-STORAGE=/data/user/0/dev.homedroid/files/appdata/immich/storage
+TD_HOME=${TD_HOME:-/data/adb/teldrive-immich}
+TD_STATE=${TD_STATE:-$TD_HOME/.state}
+TD_CONFIG=${TD_CONFIG:-$TD_HOME/.teldrive/config.toml}
+TD_RCONF=${TD_RCONF:-$TD_HOME/etc/rclone.conf}
+TD_RESOLV=${TD_RESOLV:-$TD_HOME/etc/resolv.conf}
+STORAGE=${TD_STORAGE:-/data/user/0/dev.homedroid/files/appdata/immich/storage}
 ACCOUNTS=${TD_ACCOUNTS:-/data/adb/modules/teldrive-immich/accounts.json}
-RCLONE="$PREFIX/bin/rclone"
-PY="$PREFIX/bin/python3"
-RCONF="$HOME/.config/rclone/rclone.conf"
+LOG=${TD_LOG:-/data/local/tmp/teldrive-immich.log}
+TELDRIVE=${TD_TELDRIVE:-$TD_HOME/bin/teldrive}
+RCLONE=${TD_RCLONE:-$TD_HOME/bin/rclone}
+PY=${TD_PY:-$TD_HOME/usr/bin/python3}
+PROOT=${TD_PROOT:-$TD_HOME/bin/proot}
+[ -x "$PROOT" ] || PROOT=/data/user/0/dev.homedroid/files/bin/proot
+[ -x "$PROOT" ] || PROOT=/data/data/com.termux/files/usr/bin/proot
+export HOME="$TD_HOME"
+export PATH="$TD_HOME/bin:$TD_HOME/usr/bin:$PATH"
+export XDG_CACHE_HOME="$HOME/.cache"
+export TD_HOME TD_STATE TD_CONFIG TD_RCONF TD_RESOLV TD_STORAGE TD_ACCOUNTS TD_LOG TD_TELDRIVE TD_RCLONE TD_PY
+
+mkdir -p "$TD_STATE" "$HOME/.teldrive" "$HOME/etc" 2>/dev/null
+
+# --- Single-supervisor lock -------------------------------------------------
+LOCK="$TD_STATE/supervisor.pid"
+if [ -f "$LOCK" ]; then
+  OLDPID="$(cat "$LOCK" 2>/dev/null)"
+  if [ -n "$OLDPID" ] && [ "$OLDPID" != "$$" ] && kill -0 "$OLDPID" 2>/dev/null; then
+    echo "$(date) supervisor already running (PID $OLDPID); exiting" >> "$LOG"
+    exit 0
+  fi
+fi
+echo $$ > "$LOCK"
+echo "$(date) supervisor starting pid=$$" >> "$LOG"
 
 teldrive_running() {
+  if [ -s "$TD_STATE/teldrive.pid" ]; then
+    P="$(cat "$TD_STATE/teldrive.pid" 2>/dev/null)"
+    if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then return 0; fi
+  fi
   for p in /proc/[0-9]*; do
     [ -r "$p/cmdline" ] || continue
     tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q 'teldrive.*run' && return 0
@@ -30,11 +56,42 @@ rotate() {
   return 0
 }
 
+ensure_resolv() {
+  if [ ! -s "$TD_RESOLV" ]; then
+    mkdir -p "$(dirname "$TD_RESOLV")" 2>/dev/null
+    printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > "$TD_RESOLV" 2>/dev/null
+  fi
+  # Try to bind-mount our resolv.conf when /etc/resolv.conf exists but is empty.
+  if [ -s "$TD_RESOLV" ] && [ -f /etc/resolv.conf ] && ! grep -qs '^nameserver' /etc/resolv.conf; then
+    mount --bind "$TD_RESOLV" /etc/resolv.conf 2>/dev/null
+  fi
+}
+
+start_teldrive() {
+  ensure_resolv
+  if [ ! -x "$TELDRIVE" ]; then
+    echo "$(date) ERROR teldrive binary missing: $TELDRIVE" >> "$LOG"
+    return 1
+  fi
+  if [ -s /etc/resolv.conf ]; then
+    "$TELDRIVE" run --config "$TD_CONFIG" < /dev/null >> "$HOME/teldrive.log" 2>&1 &
+  elif [ -x "$PROOT" ] && [ -s "$TD_RESOLV" ]; then
+    "$PROOT" -b "$TD_RESOLV:/etc/resolv.conf" "$TELDRIVE" run --config "$TD_CONFIG" \
+      < /dev/null >> "$HOME/teldrive.log" 2>&1 &
+  else
+    "$TELDRIVE" run --config "$TD_CONFIG" < /dev/null >> "$HOME/teldrive.log" 2>&1 &
+  fi
+  TPID=$!
+  echo "$TPID" > "$TD_STATE/teldrive.pid"
+  echo "$(date) spawned teldrive pid=$TPID" >> "$LOG"
+  return 0
+}
+
 until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 2; done
 
 i=0
 while [ $i -lt 720 ]; do
-  if [ -s "$HOME/.teldrive/config.toml" ] && [ -d "$STORAGE" ]; then
+  if [ -s "$TD_CONFIG" ] && [ -d "$STORAGE" ]; then
     break
   fi
   sleep 5; i=$((i+1))
@@ -51,25 +108,15 @@ while true; do
   for f in "$HOME"/rclone-mount*.log; do rotate "$f" 5242880; done
   OK=1
 
+  # Wizard restart handshake: do not respawn or remount during a wizard restart.
+  if [ -f "$TD_STATE/wizard-restart-in-progress" ]; then
+    sleep 3
+    continue
+  fi
+
   if ! teldrive_running; then
     echo "$(date) starting teldrive" >> "$LOG"
-    # find proot
-    PROOT=""
-    for c in "$PREFIX/bin/proot" /data/user/0/dev.homedroid/files/bin/proot /usr/bin/proot /system/bin/proot; do
-      if [ -x "$c" ]; then PROOT="$c"; break; fi
-    done
-    if [ ! -s "$PREFIX/etc/resolv.conf" ]; then
-      mkdir -p "$PREFIX/etc" 2>/dev/null
-      echo "nameserver 8.8.8.8" > "$PREFIX/etc/resolv.conf" 2>/dev/null
-    fi
-    if [ -n "$PROOT" ] && [ -s "$PREFIX/etc/resolv.conf" ]; then
-      "$PROOT" -b "$PREFIX/etc/resolv.conf:/etc/resolv.conf" \
-        $HOME/.local/bin/teldrive run --config $HOME/.teldrive/config.toml \
-        < /dev/null >> $HOME/teldrive.log 2>&1 &
-    else
-      $HOME/.local/bin/teldrive run --config $HOME/.teldrive/config.toml \
-        < /dev/null >> $HOME/teldrive.log 2>&1 &
-    fi
+    start_teldrive || OK=0
     sleep 10
     teldrive_running || OK=0
   fi
@@ -95,7 +142,7 @@ PY
     chown 10276:10276 "$MP" 2>/dev/null
     if ! grep -qs " $MP fuse.rclone " /proc/mounts; then
       echo "$(date) mounting rclone for $id ($remote)" >> "$LOG"
-      "$RCLONE" --config "$RCONF" mount "$remote:" "$MP" \
+      "$RCLONE" --config "$TD_RCONF" mount "$remote:" "$MP" \
         --vfs-cache-mode full --vfs-cache-max-size 5G --vfs-cache-max-age 24h \
         --allow-other --uid 10276 --gid 10276 --umask 000 \
         --daemon --log-file "$HOME/rclone-mount-$id.log"
@@ -103,7 +150,7 @@ PY
     fi
   done
 
-  CHK=/data/local/tmp/teldrive-immich.mounts
+  CHK="$TD_STATE/mounts.check"
   : > "$CHK"
   printf '%s\n' "$SPLITS" | while read -r id mount remote; do
     [ -n "$remote" ] || continue
@@ -115,8 +162,10 @@ PY
   rm -f "$CHK"
 
   if [ "$NM" -gt 0 ]; then
-    "$PREFIX/bin/bash" "$HOME/immich-teldrive-mover.sh"
-    "$PREFIX/bin/bash" "$HOME/immich-teldrive-orphan-sweep.sh"
+    MOVER="$HOME/immich-teldrive-mover.sh"
+    SWEEP="$HOME/immich-teldrive-orphan-sweep.sh"
+    [ -f "$MOVER" ] && sh "$MOVER"
+    [ -f "$SWEEP" ] && sh "$SWEEP"
   fi
 
   NOW=$(date +%s)

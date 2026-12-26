@@ -4,6 +4,7 @@
 # runs the mover/sweep. It always uses module paths from env.sh.
 
 TD_HOME=${TD_HOME:-/data/adb/teldrive-immich}
+TD_MODDIR=${TD_MODDIR:-/data/adb/modules/teldrive-immich}
 TD_STATE=${TD_STATE:-$TD_HOME/.state}
 TD_CONFIG=${TD_CONFIG:-$TD_HOME/.teldrive/config.toml}
 TD_RCONF=${TD_RCONF:-$TD_HOME/etc/rclone.conf}
@@ -45,7 +46,7 @@ teldrive_running() {
   fi
   for p in /proc/[0-9]*; do
     [ -r "$p/cmdline" ] || continue
-    tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q 'teldrive.*run' && return 0
+    tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -qE 'teldrive[^ ]* run|/teldrive run' && return 0
   done
   return 1
 }
@@ -98,6 +99,18 @@ unmount_storage_mounts() {
   return 0
 }
 
+detect_storage() {
+  if [ -x "$PY" ] && [ -f "$TD_MODDIR/immich-media-detect.py" ]; then
+    ROOT="$($PY "$TD_MODDIR/immich-media-detect.py" 2>/dev/null | tail -n1)"
+    if [ -n "$ROOT" ] && [ -d "$ROOT" ]; then
+      STORAGE="$ROOT"
+      TD_STORAGE="$ROOT"
+      export TD_STORAGE STORAGE
+      echo "$(date) detected immich media root: $ROOT" >> "$LOG"
+    fi
+  fi
+}
+
 start_teldrive() {
   ensure_resolv
   if [ ! -x "$TELDRIVE" ]; then
@@ -119,6 +132,8 @@ start_teldrive() {
 }
 
 until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 2; done
+
+detect_storage
 
 i=0
 while [ $i -lt 720 ]; do
@@ -151,6 +166,12 @@ while true; do
     continue
   fi
 
+  # Media-root repair in progress: pause mover and sweep.
+  if [ -f "$TD_STATE/repair-in-progress" ]; then
+    sleep 5
+    continue
+  fi
+
   if ! teldrive_running; then
     echo "$(date) starting teldrive" >> "$LOG"
     start_teldrive || OK=0
@@ -166,6 +187,7 @@ while true; do
       STORAGE_WARNED=0
     fi
   else
+    detect_storage
     if [ "$STORAGE_WARNED" != "1" ]; then
       echo "$(date) WARNING Immich storage missing or not owned by 10276; pausing mounts, mover, and sweeper" >> "$LOG"
       STORAGE_WARNED=1
@@ -196,7 +218,7 @@ PY
       if [ -d "$MP" ] && ! grep -qs " $MP fuse.rclone " /proc/mounts; then
         echo "$(date) mounting rclone for $id ($remote)" >> "$LOG"
         "$RCLONE" --config "$TD_RCONF" mount "$remote:" "$MP" \
-          --vfs-cache-mode full --vfs-cache-max-size 5G --vfs-cache-max-age 24h \
+          --vfs-cache-mode full --vfs-cache-max-size ${TD_VFS_CACHE_SIZE:-2G} --vfs-cache-max-age ${TD_VFS_CACHE_AGE:-1h} \
           --allow-other --uid 10276 --gid 10276 --umask 000 \
           --daemon --log-file "$HOME/rclone-mount-$id.log"
         sleep 3
@@ -216,8 +238,8 @@ PY
   fi
 
   if [ "$NM" -gt 0 ]; then
-    MOVER="$HOME/immich-teldrive-mover.sh"
-    SWEEP="$HOME/immich-teldrive-orphan-sweep.sh"
+    MOVER="$TD_MODDIR/immich-teldrive-mover.sh"
+    SWEEP="$TD_MODDIR/immich-teldrive-orphan-sweep.sh"
     [ -f "$MOVER" ] && sh "$MOVER"
     [ -f "$SWEEP" ] && sh "$SWEEP"
   fi

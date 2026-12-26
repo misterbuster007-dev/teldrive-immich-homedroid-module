@@ -1,6 +1,6 @@
 id=teldrive-immich
 name=Teldrive Immich Homedroid
-version=v0.2.5
-versionCode=7
+version=v0.2.52
+versionCode=54
 author=misterbuster007-dev
 description=Multi-account Teldrive + Immich layout with web wizard (login required)

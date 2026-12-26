@@ -2,6 +2,7 @@
 # Module paths. All runtime data lives under $TD_HOME. The module is self-contained.
 
 export TD_HOME="/data/adb/teldrive-immich"
+export TD_MODDIR="/data/adb/modules/teldrive-immich"
 export TD_STATE="${TD_HOME}/.state"
 export TD_CONFIG="${TD_HOME}/.teldrive/config.toml"
 export TD_RCONF="${TD_HOME}/etc/rclone.conf"
@@ -11,7 +12,12 @@ export TD_RCLONE="${TD_HOME}/bin/rclone"
 export TD_PROOT="${TD_HOME}/bin/proot"
 export TD_FUSERMOUNT="${TD_HOME}/bin/fusermount3"
 export TD_ACCOUNTS="${TD_HOME}/accounts.json"
-export TD_STORAGE="/data/user/0/dev.homedroid/files/appdata/immich/storage"
+# TD_STORAGE is auto-detected from $TD_STATE/media_root when available.
+if [ -s "${TD_STATE}/media_root" ]; then
+  TD_STORAGE="$(cat "${TD_STATE}/media_root" 2>/dev/null | tr -d '\r\n')"
+fi
+[ -n "${TD_STORAGE}" ] || TD_STORAGE="/data/user/0/dev.homedroid/files/appdata/immich/storage"
+export TD_STORAGE
 export TD_LOG="/data/adb/modules/teldrive-immich/supervisor.log"
 
 
