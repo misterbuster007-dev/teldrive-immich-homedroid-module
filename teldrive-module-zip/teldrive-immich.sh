@@ -172,6 +172,12 @@ while true; do
     continue
   fi
 
+  # Start the local Termux Postgres that holds the Teldrive index, if needed.
+  if ! /data/data/com.termux/files/usr/bin/pg_isready -h 127.0.0.1 -p 5433 >/dev/null 2>&1; then
+    su 10289 -c 'sh /data/data/com.termux/files/home/pg_start_termux.sh' >/dev/null 2>&1
+    sleep 2
+  fi
+
   if ! teldrive_running; then
     echo "$(date) starting teldrive" >> "$LOG"
     start_teldrive || OK=0

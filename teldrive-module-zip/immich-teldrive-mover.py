@@ -74,6 +74,28 @@ class _timeout:
         return False
 
 
+def _fix_symlink_label(path, ref_dir):
+    """Give a new symlink the same SELinux label as its parent directory.
+
+    The mover runs as root. On Android a root-made symlink gets the wrong
+    label (u:object_r:app_data_file:s0 without the app categories) and the
+    Immich app cannot read it (EACCES). chcon -h copies the parent label.
+    """
+    try:
+        out = subprocess.check_output(["ls", "-dZ", ref_dir], stderr=subprocess.DEVNULL)
+        parts = out.decode("utf-8", "replace").split()
+        ctx = None
+        for p in parts:
+            if p.startswith("u:object_r:"):
+                ctx = p
+                break
+        if ctx:
+            subprocess.check_call(["chcon", "-h", ctx, path],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
 def log(msg):
     try:
         with open(LOG, "a", encoding="utf-8") as f:
@@ -257,6 +279,7 @@ def main():
                         os.chown(src, OWNER, OWNER, follow_symlinks=False)
                     except Exception:
                         pass
+                    _fix_symlink_label(src, UPLOAD)
                     log("moved %s to %s" % (rel, remote))
                     bytes_by_mount[mount] = bytes_by_mount.get(mount, 0) + size
                     ok = True
