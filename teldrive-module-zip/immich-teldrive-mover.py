@@ -208,7 +208,7 @@ def main():
                 for acc_id, mount, remote in active:
                     try:
                         out = subprocess.check_output(
-                            [RCLONE, "--config", RCONF, "size", "--json", remote + ":immich/upload"],
+                            [RCLONE, "--config", RCONF, "size", "--json", remote + ":"],
                             stderr=subprocess.DEVNULL, timeout=90)
                         bytes_by_mount[mount] = int(json.loads(out).get("bytes") or 0)
                     except Exception:
@@ -309,7 +309,7 @@ def main():
                 for _bid, _bremote in backups:
                     try:
                         _out = subprocess.check_output(
-                            [RCLONE, "--config", RCONF, "size", "--json", _bremote + ":immich/upload"],
+                            [RCLONE, "--config", RCONF, "size", "--json", _bremote + ":"],
                             stderr=subprocess.DEVNULL, timeout=120)
                         _bs[_bremote] = int(json.loads(_out).get("bytes") or 0)
                     except Exception as _e:
@@ -388,7 +388,7 @@ def main():
                         for _bid, bremote in backups:
                             try:
                                 out = subprocess.check_output(
-                                    [RCLONE, "--config", RCONF, "size", "--json", bremote + ":immich/upload"],
+                                    [RCLONE, "--config", RCONF, "size", "--json", bremote + ":"],
                                     stderr=subprocess.DEVNULL, timeout=120)
                                 bs[bremote] = int(json.loads(out).get("bytes") or 0)
                             except Exception:
