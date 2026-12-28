@@ -48,7 +48,7 @@
 - Phone IP via Tailscale: 100.94.100.15. MagicDNS: homedroid.tail905207.ts.net.
 - The Termux terminal on the right is already on the phone.
 - PC IP via Tailscale: 100.97.22.109.
-- After a reboot the phone must be unlocked once: Termux Postgres (port 5433)
+- After a reboot the phone must be unlocked once: Homedroid Postgres (port 5432)
   is in credential-encrypted storage, so Teldrive and the mounts start only
   after the first unlock. The supervisor retries Postgres every 60 seconds.
 

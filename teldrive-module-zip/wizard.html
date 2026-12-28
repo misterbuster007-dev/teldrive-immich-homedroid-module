@@ -84,6 +84,7 @@
     </label>
     <div class="row">
       <button id="authLoginBtn" class="primary">Log in</button>
+      <button id="authResetBtn" class="hidden">Reset password on this phone</button>
     </div>
     <div id="authLoginMsg" class="msg"></div>
   </section>
@@ -99,6 +100,11 @@
   <section id="firstRunSection" class="hidden">
     <h2>First run setup</h2>
     <p class="warn">No config file found. Set up Teldrive for the first time, or restore your keys below.</p>
+    <div id="frModeButtons" class="row">
+      <button id="frModeNew" class="primary">New Teldrive setup</button>
+      <button id="frModeRestore" class="secondary">Restore from backup</button>
+    </div>
+    <div id="frNewBox" class="hidden">
     <details>
       <summary>Setup instructions (read before filling)</summary>
       <p><b>1. Your own Telegram app:</b> Go to https://my.telegram.org, log in, open "API development tools", and create an app. Copy the API ID (number) and API hash.</p>
@@ -112,15 +118,53 @@
     <label class="field">Telegram API hash
       <input id="frAppHash" placeholder="abc123..." autocomplete="off" />
     </label>
-    <label class="field">Database URL (PostgreSQL connection string)
+    <label class="field">Database
+      <select id="frDbMode">
+        <option value="local">Local PostgreSQL in Homedroid</option>
+        <option value="external">External PostgreSQL</option>
+      </select>
+    </label>
+    <p id="frLocalDbNote">Install and start Immich in Homedroid so PostgreSQL is available.</p>
+    <label id="frExternalDb" class="field hidden">Database URL (PostgreSQL connection string)
       <input id="frDbUrl" placeholder="postgresql://postgres.[project-ref]:[YOUR-DATABASE-PASSWORD]@aws-1-[region].pooler.supabase.com:6543/postgres" autocomplete="off" />
+    </label>
+    <div class="row">
+      <label><input id="frEncrypt" type="checkbox" checked /> Encrypt new uploads to Telegram (recommended)</label>
+    </div>
+    <label class="field">Telegram bot token (optional, for alerts and backups)
+      <input id="frBotToken" type="password" placeholder="123456:ABC-DEF..." autocomplete="off" />
+    </label>
+    <label class="field">Telegram chat ID (optional)
+      <input id="frChatId" placeholder="123456789" autocomplete="off" />
     </label>
     <div class="row">
       <button id="frRun" class="primary">Create config and start Teldrive</button>
     </div>
     <div id="frMsg" class="msg"></div>
+    </div>
+    <div id="frRestoreBox" class="hidden">
+      <label class="field">Bootstrap file
+        <input id="frBootFile" type="file" accept=".json,.enc,application/json" />
+      </label>
+      <label class="field">Bootstrap password (if encrypted)
+        <input id="frBootPw" type="password" autocomplete="off" />
+      </label>
+      <button id="frInspectBoot">Check backup</button>
+      <label id="frRestoreSourceField" class="field hidden">Restore from
+        <select id="frRestoreSrc"></select>
+      </label>
+      <label id="frRestoreImmichField" class="hidden">
+        <input id="frRestoreImmich" type="checkbox" /> Restore the Immich database. Install and start Immich in Homedroid first.
+      </label>
+      <div class="row">
+        <button id="frRestoreBtn" class="primary" disabled>Restore now</button>
+      </div>
+      <div id="frRestoreMsg" class="msg"></div>
+    </div>
     <p class="warn">Teldrive binary: <span id="frBin">checking...</span></p>
   </section>
+
+  <div id="mainSections" class="hidden">
 
   <section>
     <h2>1. Choose your setup</h2>
@@ -183,48 +227,64 @@
     </div>
   </section>
 
+  <section id="encCard">
+    <h2>Encryption for new uploads</h2>
+    <p id="encStatus" class="pill">Checking encryption setting...</p>
+    <p class="warn">Existing files keep their current encryption state. Saving a change restarts Teldrive.</p>
+    <div class="row">
+      <label><input id="encRequired" type="checkbox" disabled /> Encrypt new uploads to Telegram</label>
+      <button id="encSave" class="primary" disabled>Save encryption setting</button>
+    </div>
+    <div id="encMsg" class="msg"></div>
+  </section>
+
   <section id="backupCard">
-    <h2>3. Back up and restore keys (optional)</h2>
-    <details>
-      <summary>Create the key backup table in Supabase (read once)</summary>
-      <p class="warn">This table is separate from Teldrive's file index. It holds only your encrypted config file. Run this SQL in the Supabase SQL editor:</p>
-      <pre>CREATE TABLE IF NOT EXISTS teldrive_keys (id bigserial primary key, encrypted_data text, salt text, created_at timestamptz default now());
-GRANT SELECT, INSERT ON public.teldrive_keys TO anon, authenticated;
-GRANT USAGE, SELECT ON SEQUENCE public.teldrive_keys_id_seq TO anon, authenticated;
-ALTER TABLE public.teldrive_keys ENABLE ROW LEVEL SECURITY;
-CREATE POLICY "teldrive_keys_read" ON public.teldrive_keys FOR SELECT TO anon USING (true);
-CREATE POLICY "teldrive_keys_insert" ON public.teldrive_keys FOR INSERT TO anon WITH CHECK (true);</pre>
-    </details>
-
-    <p class="warn"><b>Back up keys</b> saves your Teldrive config file to Supabase, encrypted with your password. It contains the keys, database URL, and Telegram app credentials. It does <b>not</b> save photos, Telegram chunks, or the file index. <b>Restore keys</b> reads the newest saved config and overwrites the config file on the phone.</p>
-    <p class="warn strong"><b>Warning:</b> If you start a new setup with a new Supabase project, do not reuse an old project unless you restore the old config keys. The old file rows stay in the old project. New keys can make them unreadable. The orphan sweeper can delete old files that are visible but not linked in Immich.</p>
-
-    <label class="field">Supabase project URL (like https://xxxx.supabase.co, not the dashboard link)
-      <input id="sbUrl" placeholder="https://xxxx.supabase.co" />
-    </label>
-    <label class="field">Supabase API key (publishable sb_publishable_... or secret sb_secret_...; legacy anon/service_role also accepted)
-      <input id="sbKey" placeholder="sb_publishable_..." />
-    </label>
-    <label class="field">Backup password (min 6 chars, save it in your password manager; needed to restore)
-      <input id="sbPw" name="teldrive-backup-password" type="password" autocomplete="new-password" minlength="6" />
-    </label>
-    <label class="field">Confirm backup password (for Back up keys)
-      <input id="sbPw2" name="teldrive-backup-password-confirm" type="password" autocomplete="new-password" minlength="6" />
-    </label>
-
-    <div class="box">
-      <h3>Back up keys to Supabase</h3>
-      <p class="warn">Use this when Teldrive is set up and you want a saved copy of the config.</p>
-      <button id="sbBackup" class="primary">Back up keys</button>
+    <h2>3. Backups (database, keys, files)</h2>
+    <p class="warn">A backup saves the Teldrive database (file index, Telegram sessions, API keys), the Immich database (optional), the config files and the list of Immich file links. Files stay in Telegram. The encrypted backup goes to the destinations you pick. <b>The small bootstrap file is the only file you must keep outside the phone.</b> It unlocks the backup.</p>
+    <div id="bkpState" class="msg"></div>
+    <div class="row">
+      <label><input id="bkpNightly" type="checkbox" /> Nightly backup</label>
+      <label>Hour <input id="bkpHour" type="number" min="0" max="23" value="3" /></label>
+      <label>Keep <input id="bkpKeep" type="number" min="1" max="60" value="7" /></label>
+      <label><input id="bkpImmich" type="checkbox" checked /> Include Immich database</label>
     </div>
-
-    <div class="box">
-      <h3>Restore keys from Supabase</h3>
-      <p class="warn">Use this on a clean install. It overwrites the config file on the phone. Restart the phone or the module after restore.</p>
-      <button id="sbRestore" class="secondary">Restore keys</button>
+    <div id="bkpDests" class="row"></div>
+    <div class="row">
+      <label>Online Postgres URL (optional) <input id="bkpOnlineUrl" type="text" placeholder="postgres://user:pass@host:5432/db" style="width:100%" /></label>
     </div>
-
-    <div id="sbMsg" class="msg"></div>
+    <div class="row">
+      <label>New bootstrap password <input id="bkpBootPass" type="password" autocomplete="new-password" /></label>
+      <label>Confirm new bootstrap password <input id="bkpBootPassConfirm" type="password" autocomplete="new-password" /></label>
+    </div>
+    <div class="row">
+      <button id="bkpSave" class="primary">Save backup settings</button>
+      <button id="bkpRun">Back up now</button>
+      <button id="bkpDownload" class="secondary">Download bootstrap file</button>
+    </div>
+    <div id="bkpMsg" class="msg"></div>
+    <pre id="bkpOut" class="hidden"></pre>
+    <div class="box">
+      <h3>Saved bootstrap files on phone</h3>
+      <ul id="bkpBootList"><li>None yet.</li></ul>
+    </div>
+    <div class="box">
+      <h3>Restore from a bootstrap file (new device or recovery)</h3>
+      <p class="warn">Use this on a clean install. Select the bootstrap JSON file you kept outside the phone. The wizard downloads the backup from the Telegram bot chat, restores the databases and config, and fixes the Immich links. Restart the phone or module after restore.</p>
+      <div class="row">
+        <input id="bkpBootFile" type="file" accept=".json,.enc,application/json" />
+        <label>Bootstrap password (only if the file is encrypted) <input id="bkpRestorePw" type="password" autocomplete="off" /></label>
+        <label><input id="bkpWithImmich" type="checkbox" /> Also restore the Immich database (stop Immich first)</label>
+      </div>
+      <div class="row">
+        <button id="bkpRestore" class="secondary">Restore from bootstrap file</button>
+        <button id="bkpRestoreOnline" class="secondary">Restore from online bootstrap</button>
+      </div>
+      <div class="row">
+        <label>Drive remote <select id="bkpDriveSel"></select></label>
+        <button id="bkpRestoreDrive" class="secondary">Restore from drive</button>
+      </div>
+    <div id="bkpRestoreMsg" class="msg"></div>
+    </div>
   </section>
 
   <section id="diagCard">
@@ -281,6 +341,7 @@ CREATE POLICY "teldrive_keys_insert" ON public.teldrive_keys FOR INSERT TO anon 
       <pre id="diagOut" class="hidden"></pre>
     </details>
   </section>
+  </div>
   </div>
 </main>
 
@@ -406,7 +467,8 @@ $("saveLayout").onclick = async () => {
 
 function render() {
   const firstRun = !!status.firstRun;
-  $("firstRunSection").classList.toggle("hidden", !firstRun);
+      $("firstRunSection").classList.toggle("hidden", !firstRun);
+    $("mainSections").classList.toggle("hidden", firstRun);
   if (firstRun) {
     $("frBin").textContent = status.teldriveBin || "not found";
   }
@@ -586,35 +648,186 @@ $("runReal").onclick = async () => {
   $("runReal").disabled = false;
 };
 
-// Supabase backup/restore
-$("sbBackup").onclick = async () => {
-  const pw = $("sbPw").value;
-  const pw2 = $("sbPw2").value;
-  if (pw.length < 6) return showMsg($("sbMsg"), "Backup password must be at least 6 characters.", "bad");
-  if (pw !== pw2) return showMsg($("sbMsg"), "The two backup passwords do not match.", "bad");
-  $("sbBackup").disabled = true;
-  showMsg($("sbMsg"), "Backing up keys...");
-  const r = await api("/api/supabase/backup", {
-    supabaseUrl: $("sbUrl").value.trim(),
-    supabaseKey: $("sbKey").value.trim(),
-    password: $("sbPw").value
+// Backups
+let bkpDestList = [];
+let hasBootstrapPass = false;
+async function loadBackups() {
+  const r = await api("/api/backup");
+  if (!r.ok) return;
+  hasBootstrapPass = !!r.has_bootstrap_password;
+  bkpDestList = r.destinations || [];
+  const cfg = r.config || {};
+  $("bkpNightly").checked = !!cfg.nightly;
+  $("bkpHour").value = cfg.hour != null ? cfg.hour : 3;
+  $("bkpKeep").value = cfg.keep != null ? cfg.keep : 7;
+  $("bkpImmich").checked = cfg.immich !== false;
+  $("bkpOnlineUrl").value = cfg.online_db_url || "";
+  const sel = cfg.destinations || ["bot"];
+  const box = $("bkpDests");
+  box.innerHTML = "";
+  bkpDestList.forEach((d) => {
+    const lab = document.createElement("label");
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.value = d.id;
+    cb.checked = sel.indexOf(d.id) !== -1;
+    lab.appendChild(cb);
+    lab.appendChild(document.createTextNode(" " + d.label));
+    box.appendChild(lab);
   });
-  $("sbBackup").disabled = false;
-  showMsg($("sbMsg"), r.ok ? r.message : (r.error || "Backup failed."), r.ok ? "ok" : "bad");
+  const driveSel = $("bkpDriveSel");
+  if (driveSel) {
+    driveSel.innerHTML = "";
+    (r.destinations || []).filter((d) => d.id !== "bot").forEach((d) => {
+      const o = document.createElement("option");
+      o.value = d.id;
+      o.textContent = d.label;
+      driveSel.appendChild(o);
+    });
+  }
+  const bootList = $("bkpBootList");
+  if (bootList) {
+    const boots = r.bootstraps || [];
+    bootList.innerHTML = boots.length ? boots.map((b) => "<li>" + b + "</li>").join("") : "<li>None yet.</li>";
+  }
+  const st = r.status || {};
+  if (st.last_run) {
+    const when = new Date(st.last_run * 1000).toLocaleString();
+    showMsg($("bkpState"), "Last backup: " + when + " - " + (st.message || ""), st.ok === false ? "bad" : (st.ok ? "ok" : ""));
+  } else {
+    showMsg($("bkpState"), "No backup yet." + (r.engine ? "" : " backup-engine.py is not installed."));
+  }
+}
+function bkpCollect() {
+  const dests = [];
+  $("bkpDests").querySelectorAll("input:checked").forEach((c) => dests.push(c.value));
+  return {
+    nightly: $("bkpNightly").checked,
+    hour: parseInt($("bkpHour").value, 10) || 0,
+    keep: parseInt($("bkpKeep").value, 10) || 7,
+    immich: $("bkpImmich").checked,
+    destinations: dests,
+    online_db_url: $("bkpOnlineUrl").value.trim(),
+    bootstrap_password: $("bkpBootPass").value
+  };
+}
+$("bkpSave").onclick = async () => {
+  const c = bkpCollect();
+  if (c.bootstrap_password !== $("bkpBootPassConfirm").value) {
+    return showMsg($("bkpMsg"), "The bootstrap passwords do not match.", "bad");
+  }
+  const needsPass = (c.destinations.length > 0 || (c.online_db_url || "").trim()) && !hasBootstrapPass && !(c.bootstrap_password || "").trim();
+  if (needsPass) return showMsg($("bkpMsg"), "Set a bootstrap password first.", "bad");
+  const r = await api("/api/backup/config", c);
+  if (!r.ok) return showMsg($("bkpMsg"), r.error || "Save failed.", "bad");
+  $("bkpBootPass").value = "";
+  $("bkpBootPassConfirm").value = "";
+  showMsg($("bkpMsg"), "Backup settings saved.", "ok");
+  loadBackups();
 };
-$("sbRestore").onclick = async () => {
-  if ($("sbPw").value.length < 6) return showMsg($("sbMsg"), "Enter the backup password you used when you saved the keys (min 6 chars).", "bad");
-  if (!confirm("Restore keys now? This overwrites the config file on the phone.")) return;
-  $("sbRestore").disabled = true;
-  showMsg($("sbMsg"), "Restoring keys...");
-  const r = await api("/api/supabase/restore", {
-    supabaseUrl: $("sbUrl").value.trim(),
-    supabaseKey: $("sbKey").value.trim(),
-    password: $("sbPw").value
-  });
-  $("sbRestore").disabled = false;
-  showMsg($("sbMsg"), r.ok ? r.message : (r.error || "Restore failed."), r.ok ? "ok" : "bad");
-  if (r.ok) await refresh();
+async function bkpPoll() {
+  const s = await api("/api/backup/status").catch(() => ({ error: "Could not read the backup status." }));
+  if (s.error) {
+    showMsg($("bkpMsg"), s.error, "bad");
+    return;
+  }
+  const out = $("bkpOut");
+  out.classList.toggle("hidden", !s.output);
+  out.textContent = s.output || "";
+  if (!s.running) {
+    const st = s.status || {};
+    if (st.ok === true) showMsg($("bkpMsg"), st.message || "Done.", "ok");
+    else if (st.ok === false) showMsg($("bkpMsg"), st.message || "Failed.", "bad");
+    else showMsg($("bkpMsg"), "No backup result yet.");
+    loadBackups();
+    return;
+  }
+  setTimeout(bkpPoll, 2000);
+}
+$("bkpRun").onclick = async () => {
+  const r = await api("/api/backup/run", {});
+  if (!r.ok && !r.started) return showMsg($("bkpMsg"), r.error || "Failed.", "bad");
+  showMsg($("bkpMsg"), "Backup running. Keep this page open...");
+  bkpPoll();
+};
+$("bkpDownload").onclick = async () => {
+  const r = await fetch("/api/backup/bootstrap", { credentials: "same-origin" });
+  if (!r.ok) {
+    let t = "Download failed. Run a backup first.";
+    try { const j = await r.json(); if (j && j.error) t = j.error; } catch (e) {}
+    return showMsg($("bkpMsg"), t, "bad");
+  }
+  const blob = await r.blob();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = /filename="([^"]+)"/.exec(r.headers.get("Content-Disposition") || "")?.[1] || "teldrive-bootstrap.enc";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  showMsg($("bkpMsg"), "Saved teldrive-bootstrap.json. Keep it private and outside the phone.", "ok");
+};
+$("bkpRestore").onclick = async () => {
+  const f = $("bkpBootFile").files && $("bkpBootFile").files[0];
+  if (!f) return showMsg($("bkpRestoreMsg"), "Select the bootstrap file first.", "bad");
+  if (!confirm("Restore databases and config from this backup now? This overwrites the current database.")) return;
+  const text = await f.text();
+  let boot = null;
+  try { boot = JSON.parse(text); } catch (e) { boot = null; }
+  let body;
+  if (boot) {
+    body = { bootstrap: boot, withImmich: $("bkpWithImmich").checked };
+  } else {
+    const pw = $("bkpRestorePw").value;
+    if (!pw) return showMsg($("bkpRestoreMsg"), "Enter the bootstrap password for this file.", "bad");
+    const buf = await f.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let b64 = "";
+    for (let i = 0; i < bytes.length; i++) b64 += String.fromCharCode(bytes[i]);
+    b64 = btoa(b64);
+    body = { bootstrapEnc: b64, password: pw, withImmich: $("bkpWithImmich").checked };
+  }
+  const r = await api("/api/backup/restore", body);
+  if (!r.ok && !r.started) return showMsg($("bkpRestoreMsg"), r.error || "Failed.", "bad");
+  showMsg($("bkpRestoreMsg"), "Restore running. Keep this page open...");
+  bkpPoll();
+};
+$("bkpRestoreOnline").onclick = async () => {
+  if (!confirm("Restore databases and config from the online bootstrap now? This overwrites the current database.")) return;
+  const r = await api("/api/backup/restore", { fromOnline: true, withImmich: $("bkpWithImmich").checked });
+  if (!r.ok && !r.started) return showMsg($("bkpRestoreMsg"), r.error || "Failed.", "bad");
+  showMsg($("bkpRestoreMsg"), "Restore running. Keep this page open...");
+  bkpPoll();
+};
+
+$("bkpRestoreDrive").onclick = async () => {
+  const remote = $("bkpDriveSel").value;
+  if (!remote) return showMsg($("bkpRestoreMsg"), "Pick a drive.", "bad");
+  if (!confirm("Restore from " + remote + " now? This overwrites the current database.")) return;
+  const r = await api("/api/backup/restore", { fromDrive: remote, withImmich: $("bkpWithImmich").checked });
+  if (!r.ok && !r.started) return showMsg($("bkpRestoreMsg"), r.error || "Failed.", "bad");
+  showMsg($("bkpRestoreMsg"), "Restore running. Keep this page open...");
+  bkpPoll();
+};
+
+async function loadEncryption() {
+  const r = await api("/api/encryption");
+  if (!r.ok) {
+    $("encStatus").textContent = "Could not read the encryption setting.";
+    return;
+  }
+  $("encRequired").checked = !!r.enabled;
+  $("encStatus").textContent = r.enabled ? "New uploads are encrypted" : "New uploads are unencrypted";
+  $("encRequired").disabled = false;
+  $("encSave").disabled = false;
+}
+$("encSave").onclick = async () => {
+  $("encSave").disabled = true;
+  showMsg($("encMsg"), "Saving...");
+  const r = await api("/api/encryption", { enabled: $("encRequired").checked });
+  $("encSave").disabled = false;
+  showMsg($("encMsg"), r.ok ? (r.message || "Saved.") : (r.error || "Failed."), r.ok ? "ok" : "bad");
+  if (r.ok) await loadEncryption();
 };
 
 $("frRun").onclick = async () => {
@@ -623,95 +836,143 @@ $("frRun").onclick = async () => {
   const r = await api("/api/first-run", {
     appId: $("frAppId").value.trim(),
     appHash: $("frAppHash").value.trim(),
-    dbUrl: $("frDbUrl").value.trim()
+    dbUrl: $("frDbUrl").value.trim(),
+    dbMode: $("frDbMode").value,
+    encryptionRequired: $("frEncrypt").checked,
+    botToken: $("frBotToken").value.trim(),
+    chatId: $("frChatId").value.trim()
   });
   if (!r.ok) showMsg($("frMsg"), r.error || "Setup failed.", "bad");
   else showMsg($("frMsg"), r.message || "Done.", "ok");
   $("frRun").disabled = false;
-  await refresh(true);
+  if (r.ok) await initAuth();
 };
 
-$("unlockCredSave").onclick = async () => {
-  showMsg($("unlockCredMsg"), "Saving...");
-  const r = await api("/api/unlock-cred", {
-    unlockType: $("unlockType").value,
-    unlockCode: $("unlockCode").value
-  });
-  if (r.ok) {
-    showMsg($("unlockCredMsg"), r.message || "Saved.", "ok");
-    $("unlockCode").value = "";
+$("frDbMode").onchange = () => {
+  const external = $("frDbMode").value === "external";
+  $("frExternalDb").classList.toggle("hidden", !external);
+  $("frLocalDbNote").classList.toggle("hidden", external);
+};
+
+let frMode = null;
+function frToggleMode(mode) {
+  if (mode) frMode = mode;
+  $("frRestoreBox").classList.toggle("hidden", frMode !== "restore");
+  $("frNewBox").classList.toggle("hidden", frMode !== "new");
+  const newBtn = $("frRun") && $("frRun").parentElement;
+  if (newBtn) newBtn.classList.toggle("hidden", frMode !== "new");
+}
+$("frModeNew").onclick = () => frToggleMode("new");
+$("frModeRestore").onclick = () => frToggleMode("restore");
+
+let checkedBootstrap = null;
+function clearCheckedBootstrap() {
+  checkedBootstrap = null;
+  $("frRestoreBtn").disabled = true;
+  $("frRestoreSourceField").classList.add("hidden");
+  $("frRestoreImmichField").classList.add("hidden");
+  $("frRestoreImmich").checked = false;
+}
+$("frBootFile").onchange = clearCheckedBootstrap;
+$("frBootPw").oninput = clearCheckedBootstrap;
+$("frInspectBoot").onclick = async () => {
+  clearCheckedBootstrap();
+  const f = $("frBootFile").files && $("frBootFile").files[0];
+  if (!f) return showMsg($("frRestoreMsg"), "Select the bootstrap file first.", "bad");
+  const text = await f.text();
+  let boot = null;
+  try { boot = JSON.parse(text); } catch (e) { boot = null; }
+  let body;
+  if (boot) {
+    body = { bootstrap: boot };
   } else {
-    showMsg($("unlockCredMsg"), r.error || "Save failed.", "bad");
+    const pw = $("frBootPw").value;
+    if (!pw) return showMsg($("frRestoreMsg"), "Enter the bootstrap password for this file.", "bad");
+    const buf = await f.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let b64 = "";
+    for (let i = 0; i < bytes.length; i++) b64 += String.fromCharCode(bytes[i]);
+    b64 = btoa(b64);
+    body = { bootstrapEnc: b64, password: pw };
   }
-};
-$("unlockCredClear").onclick = async () => {
-  showMsg($("unlockCredMsg"), "Clearing...");
-  const r = await api("/api/unlock-cred/clear", {});
-  if (r.ok) showMsg($("unlockCredMsg"), r.message || "Cleared.", "ok");
-  else showMsg($("unlockCredMsg"), r.error || "Clear failed.", "bad");
-};
-
-$("unlockPageBtn").onclick = async () => {
-  showMsg($("unlockPageMsg"), "Making file...");
-  try {
-    const r = await fetch("/api/unlock-page", { credentials: "same-origin" });
-    if (!r.ok) {
-      let t = "Download failed.";
-      try { const j = await r.json(); if (j && j.error) t = j.error; } catch (e) {}
-      return showMsg($("unlockPageMsg"), t, "bad");
-    }
-    const blob = await r.blob();
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "td-unlock.html";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-    showMsg($("unlockPageMsg"), "Saved td-unlock.html. Keep this file private.", "ok");
-  } catch (e) {
-    showMsg($("unlockPageMsg"), "Download failed.", "bad");
+  const result = await api("/api/backup/inspect", body);
+  if (!result.ok) return showMsg($("frRestoreMsg"), result.error || "Could not read the backup.", "bad");
+  checkedBootstrap = body;
+  const select = $("frRestoreSrc");
+  select.replaceChildren();
+  for (const source of result.sources) {
+    const option = new Option(source.label + (source.available ? "" : " (connection required)"), source.id);
+    option.disabled = !source.available;
+    select.add(option);
   }
+  const available = result.sources.find(source => source.available);
+  if (available) select.value = available.id;
+  $("frRestoreSourceField").classList.remove("hidden");
+  $("frRestoreImmichField").classList.toggle("hidden", !result.hasImmich);
+  $("frRestoreBtn").disabled = !available;
+  showMsg($("frRestoreMsg"), available ? "Choose where to get the backup bundle." : "No recorded backup source is connected.");
 };
-
-$("diagRun").onclick = async () => {
-  showMsg($("diagOut"), "Loading...");
-  $("diagOut").classList.remove("hidden");
-  const d = await api("/api/diagnostics");
-  $("diagOut").textContent = JSON.stringify(d, null, 2);
-};
-
-$("tgSave").onclick = async () => {
-  const r = await api("/api/telegram", "POST", {
-    botToken: $("tgToken").value.trim(),
-    chatId: $("tgChatId").value.trim()
+$("frRestoreBtn").onclick = async () => {
+  if (!checkedBootstrap || !confirm("Restore this backup? This can overwrite existing databases and settings.")) return;
+  $("frRestoreBtn").disabled = true;
+  const r = await api("/api/backup/restore", {
+    ...checkedBootstrap, source: $("frRestoreSrc").value, withImmich: $("frRestoreImmich").checked
   });
-  if (!r.ok) showMsg($("tgMsg"), r.error || "Save failed.", "bad");
-  else showMsg($("tgMsg"), r.message || "Saved.", "ok");
+  if (!r.started) {
+    $("frRestoreBtn").disabled = false;
+    return showMsg($("frRestoreMsg"), r.error || r.message || "Failed.", "bad");
+  }
+  showMsg($("frRestoreMsg"), "Restore running...");
+  async function pollRestore() {
+    const job = await api("/api/backup/status");
+    if (job.running) return setTimeout(pollRestore, 2000);
+    const restore = job.status || {};
+    showMsg($("frRestoreMsg"), job.error || restore.message || "Restore stopped.", restore.ok ? "ok" : "bad");
+    if (restore.ok) await initAuth();
+    else $("frRestoreBtn").disabled = false;
+  }
+  setTimeout(pollRestore, 2000);
 };
 
 // Wizard login (first-use setup, login screen, session cookie)
 let appTimer = null;
+let resettingPassword = false;
 function stopAppTimer() {
   if (appTimer) { clearInterval(appTimer); appTimer = null; }
 }
 
 async function initAuth() {
   const a = await api("/api/auth/status");
+  resettingPassword = false;
   const setup = !!a.setupRequired;
   const authed = !!a.authenticated;
   $("authSetup").classList.toggle("hidden", !setup);
   $("authLogin").classList.toggle("hidden", setup || authed);
-  $("app").classList.toggle("hidden", !authed);
+  $("authResetBtn").classList.toggle("hidden", !a.localReset);
+  $("authSetupBtn").textContent = "Create login";
   if (authed) {
     $("who").textContent = "Logged in as " + (a.username || "");
     await refresh(true);
+    $("app").classList.toggle("hidden", !status || !!status.error);
+    if (status && !status.error && !status.firstRun) {
+      loadBackups();
+      loadEncryption();
+    }
     if (!appTimer) appTimer = setInterval(() => refresh(), 5000);
   } else {
+    $("app").classList.add("hidden");
     stopAppTimer();
   }
   return a;
 }
+
+$("authResetBtn").onclick = () => {
+  resettingPassword = true;
+  $("authSetupUser").value = $("authLoginUser").value;
+  $("authLogin").classList.add("hidden");
+  $("authSetup").classList.remove("hidden");
+  $("authSetupBtn").textContent = "Reset password";
+};
 
 $("authSetupBtn").onclick = async () => {
   const username = $("authSetupUser").value.trim();
@@ -724,7 +985,7 @@ $("authSetupBtn").onclick = async () => {
   if (password !== confirm) return showMsg($("authSetupMsg"), "Passwords do not match.", "bad");
   $("authSetupBtn").disabled = true;
   showMsg($("authSetupMsg"), "Creating login...");
-  const r = await api("/api/auth/setup", { username, password });
+  const r = await api(resettingPassword ? "/api/auth/reset" : "/api/auth/setup", { username, password });
   $("authSetupBtn").disabled = false;
   if (!r.ok) return showMsg($("authSetupMsg"), r.error || "Setup failed.", "bad");
   $("authSetupPw").value = "";

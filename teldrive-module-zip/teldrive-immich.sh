@@ -191,12 +191,7 @@ while true; do
     continue
   fi
 
-  # Start the local Termux Postgres that holds the Teldrive index, if needed.
-  if ! /data/data/com.termux/files/usr/bin/pg_isready -h 127.0.0.1 -p 5433 >/dev/null 2>&1; then
-    su 10289 -c 'sh /data/data/com.termux/files/home/pg_start_termux.sh' >/dev/null 2>&1
-    sleep 2
-  fi
-
+  # Homedroid owns local PostgreSQL. Retry Teldrive while it starts.
   if ! teldrive_running; then
     echo "$(date) starting teldrive" >> "$LOG"
     start_teldrive || OK=0
@@ -267,6 +262,17 @@ PY
     SWEEP="$TD_MODDIR/immich-teldrive-orphan-sweep.sh"
     [ -f "$MOVER" ] && sh "$MOVER"
     [ -f "$SWEEP" ] && sh "$SWEEP"
+  fi
+
+  # Run the local daily dump if its helper is installed. Retry on failure.
+  TODAY=$(date +%Y%m%d)
+  if [ -f "$TD_HOME/pg_backup.sh" ] &&
+     [ "$(cat "$TD_STATE/pg_backup_last" 2>/dev/null)" != "$TODAY" ]; then
+    if sh "$TD_HOME/pg_backup.sh"; then
+      echo "$TODAY" > "$TD_STATE/pg_backup_last"
+    else
+      echo "$(date) local Postgres backup failed" >> "$LOG"
+    fi
   fi
 
   NOW=$(date +%s)

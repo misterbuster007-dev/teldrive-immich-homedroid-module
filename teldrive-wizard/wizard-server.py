@@ -985,6 +985,9 @@ allowed-users = []
 [encryption]
 active-key-version = 1
 keys = { 1 = "%s" }
+
+[uploads]
+encryption-required = true
 """ % (db_url, app_id, app_hash, signing_key, data_key, enc_key)
     tmp = CONFIG_FILE + ".tmp-first"
     try:

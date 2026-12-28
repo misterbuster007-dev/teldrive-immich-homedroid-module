@@ -1,0 +1,1692 @@
+#!/usr/bin/env python3
+"""Backup and restore engine for the Teldrive + Immich module (phone, root).
+
+Usage:
+  backup-engine.py run [--date YYYYMMDD] [--dest DEST ...]
+  backup-engine.py restore --from BOOTSTRAP.json [--with-immich]
+  backup-engine.py list
+  backup-engine.py status
+
+A run builds one dated bundle:
+  teldrive.sql.gz.enc   gzip pg_dump of the local teldrive DB (encrypted)
+  immich.sql.gz.enc     gzip pg_dump of the local immich DB (encrypted)
+  configs.tar.gz.enc    config.toml, accounts.json, rclone.conf, symlinks.json, info.json
+
+Destinations (chosen by the user in wizard/bot):
+  bot        send the encrypted files to the Telegram bot chat (parts <= 15 MiB).
+             The small bootstrap file records the file ids and the decryption key.
+  <remote>   rclone copy of the encrypted bundle to <remote>:backups/<date>/
+
+The bootstrap file (backups/bootstrap/teldrive-bootstrap-<date>.json) is the
+only file that must be kept outside the phone. It holds the Teldrive config
+keys, the backup key, and the location of the Telegram parts. Without it the
+Telegram copy cannot be read again.
+"""
+import argparse
+import base64
+import configparser
+import contextlib
+import fcntl
+import glob
+import gzip
+import hashlib
+import hmac
+import io
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tarfile
+import time
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+
+TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
+TD_MODDIR = os.environ.get("TD_MODDIR", "/data/adb/modules/teldrive-immich")
+TD_STATE = os.environ.get("TD_STATE", TD_HOME + "/.state")
+TD_CONFIG = os.environ.get("TD_CONFIG", TD_HOME + "/.teldrive/config.toml")
+TD_ACCOUNTS = os.environ.get("TD_ACCOUNTS", TD_HOME + "/accounts.json")
+TD_RCONF = os.environ.get("TD_RCONF", TD_HOME + "/etc/rclone.conf")
+TD_RCLONE = os.environ.get("TD_RCLONE") or os.path.join(TD_HOME, "bin", "rclone")
+
+BACKUP_ROOT = os.path.join(TD_HOME, "backups")
+BUNDLE_ROOT = os.path.join(BACKUP_ROOT, "bundles")
+BOOTSTRAP_ROOT = os.path.join(BACKUP_ROOT, "bootstrap")
+CONF_FILE = os.path.join(TD_STATE, "backup-config.json")
+KEY_FILE = os.path.join(TD_STATE, "backup-bootstrap-key")
+STATUS_FILE = os.path.join(TD_STATE, "backup-status.json")
+LOG_FILE = os.path.join(TD_HOME, "backup.log")
+WORK_ROOT = os.path.join(TD_HOME, ".tmp", "backup-work")
+LOCK_FILE = os.path.join(TD_STATE, "backup-engine.lock")
+IMMICH_PASS_FILE = os.path.join(TD_STATE, "immich_db_pass.txt")
+STATE_PG_PASS = os.path.join(TD_STATE, "pg_pass.txt")
+HOMEDROID_PG_IMAGE = "/data/user/0/dev.homedroid/files/images/immich-postgres"
+PG_PORT = "5432"
+BOT_PART_MAX = 15 * 1024 * 1024
+OWNER_UID = 10276
+MAGIC = b"TDB1"
+FORMAT = "teldrive-backup-bootstrap/1"
+DRIVE_INDEX_VERSION = 1
+DRIVE_INDEX_TABLES = ("users", "sessions", "api_keys", "bots", "channels", "files", "file_parts")
+DEFAULT_MEDIA_ROOT = "/data/user/0/dev.homedroid/files/appdata/immich/storage"
+
+
+# ---------- small helpers ----------
+
+def log(msg):
+    line = "%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    print(line, flush=True)
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+        if os.path.getsize(LOG_FILE) > 2097152:
+            os.replace(LOG_FILE, LOG_FILE + ".old")
+    except Exception:
+        pass
+
+
+def _read_id(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            v = f.read().strip()
+            return v or None
+    except Exception:
+        return None
+
+
+def _immich_password():
+    pw = _read_id(IMMICH_PASS_FILE)
+    if pw:
+        return pw
+    # Fall back to the saved proot command line on a fresh device.
+    try:
+        args = json.load(open(os.path.join(TD_STATE, "immich-proot-cmd.json")))
+        for a in args or []:
+            if isinstance(a, str) and a.startswith("DB_PASSWORD="):
+                pw = a.split("=", 1)[1].strip()
+                if pw:
+                    try:
+                        os.makedirs(TD_STATE, exist_ok=True)
+                        with open(IMMICH_PASS_FILE, "w", encoding="utf-8") as f:
+                            f.write(pw)
+                        os.chmod(IMMICH_PASS_FILE, 0o600)
+                    except Exception:
+                        pass
+                    return pw
+    except Exception:
+        pass
+    return None
+
+
+def _media_root():
+    v = os.environ.get("TD_STORAGE") or os.environ.get("IMMICH_STORAGE")
+    if v:
+        return v
+    try:
+        with open(os.path.join(TD_STATE, "media_root"), "r", encoding="utf-8") as f:
+            v = f.read().strip()
+            if v:
+                return v
+    except Exception:
+        pass
+    return DEFAULT_MEDIA_ROOT
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ---------- config and status ----------
+
+def default_cfg():
+    return {"nightly": False, "hour": 3, "keep": 7, "destinations": ["bot"], "immich": True}
+
+
+def load_cfg():
+    cfg = default_cfg()
+    try:
+        with open(CONF_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f) or {}
+        cfg.update(d)
+    except Exception:
+        pass
+    if not isinstance(cfg.get("destinations"), list):
+        cfg["destinations"] = ["bot"]
+    try:
+        cfg["keep"] = max(1, int(cfg.get("keep") or 7))
+        cfg["hour"] = min(23, max(0, int(cfg.get("hour") or 3)))
+    except Exception:
+        cfg["keep"] = 7
+        cfg["hour"] = 3
+    return cfg
+
+
+def save_cfg(cfg):
+    os.makedirs(TD_STATE, exist_ok=True)
+    tmp = CONF_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, CONF_FILE)
+
+
+def load_status():
+    st = {"running": False, "ok": None, "message": "", "last_run": 0,
+          "last_date": "", "bootstrap": "", "bot_messages": {}}
+    try:
+        with open(STATUS_FILE, "r", encoding="utf-8") as f:
+            st.update(json.load(f) or {})
+    except Exception:
+        pass
+    return st
+
+
+def save_status(**kw):
+    st = load_status()
+    st.update(kw)
+    os.makedirs(TD_STATE, exist_ok=True)
+    tmp = STATUS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, indent=2)
+    os.replace(tmp, STATUS_FILE)
+
+
+# ---------- encryption (stdlib only) ----------
+
+def _xor_stream(data, key, nonce):
+    out = bytearray()
+    off = 0
+    total = len(data)
+    ch_size = 4 * 1024 * 1024
+    while off < total:
+        chunk = data[off:off + ch_size]
+        n = len(chunk)
+        ks = bytearray()
+        ctr = off // 32
+        while len(ks) < n:
+            ks += hashlib.sha256(key + nonce + ctr.to_bytes(8, "big")).digest()
+            ctr += 1
+        ks = bytes(ks[:n])
+        x = int.from_bytes(chunk, "big") ^ int.from_bytes(ks, "big")
+        out += x.to_bytes(n, "big")
+        off += n
+    return bytes(out)
+
+
+CHUNK = 4 * 1024 * 1024
+
+
+def _xor_chunk(chunk, key, nonce, off):
+    n = len(chunk)
+    ks = bytearray()
+    ctr = off // 32
+    while len(ks) < n:
+        ks += hashlib.sha256(key + nonce + ctr.to_bytes(8, "big")).digest()
+        ctr += 1
+    ks = bytes(ks[:n])
+    x = int.from_bytes(chunk, "big") ^ int.from_bytes(ks, "big")
+    return x.to_bytes(n, "big")
+
+
+def encrypt_file(src, dst, key):
+    nonce = os.urandom(16)
+    tmp = dst + ".cipher.tmp"
+    h = hmac.new(key, MAGIC + nonce, hashlib.sha256)
+    try:
+        with open(src, "rb") as f, open(tmp, "wb") as out:
+            off = 0
+            while True:
+                chunk = f.read(CHUNK)
+                if not chunk:
+                    break
+                c = _xor_chunk(chunk, key, nonce, off)
+                out.write(c)
+                h.update(c)
+                off += len(chunk)
+        tag = h.digest()
+        with open(dst, "wb") as f:
+            f.write(MAGIC)
+            f.write(nonce)
+            f.write(tag)
+            with open(tmp, "rb") as c:
+                shutil.copyfileobj(c, f, CHUNK)
+    finally:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+
+
+def decrypt_file(src, dst, key):
+    with open(src, "rb") as f:
+        magic = f.read(4)
+        if magic != MAGIC:
+            raise ValueError("not an encrypted backup file")
+        nonce = f.read(16)
+        tag = f.read(32)
+        if len(nonce) != 16 or len(tag) != 32:
+            raise ValueError("not an encrypted backup file")
+        tmp = dst + ".plain.tmp"
+        h = hmac.new(key, MAGIC + nonce, hashlib.sha256)
+        try:
+            with open(tmp, "wb") as out:
+                off = 0
+                while True:
+                    chunk = f.read(CHUNK)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    plain = _xor_chunk(chunk, key, nonce, off)
+                    out.write(plain)
+                    off += len(chunk)
+            if not hmac.compare_digest(tag, h.digest()):
+                raise ValueError("wrong key or corrupt backup file")
+            os.replace(tmp, dst)
+        finally:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+
+
+def get_key():
+    try:
+        with open(KEY_FILE, "r", encoding="utf-8") as f:
+            k = f.read().strip()
+            if k:
+                raw = base64.b64decode(k)
+                if len(raw) == 32:
+                    return raw
+    except Exception:
+        pass
+    os.makedirs(TD_STATE, exist_ok=True)
+    raw = os.urandom(32)
+    fd = os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(base64.b64encode(raw).decode("ascii"))
+    return raw
+
+
+# ---------- Telegram bot API (bootstrap channel) ----------
+
+def _ssl_ctx():
+    for c in (os.path.join(TD_HOME, "usr", "etc", "ssl", "cacert.pem"),
+              os.path.join(TD_MODDIR, "cacert.pem"),
+              "/etc/ssl/certs/ca-certificates.crt"):
+        if os.path.isfile(c):
+            try:
+                return ssl.create_default_context(cafile=c)
+            except Exception:
+                pass
+    return ssl.create_default_context()
+
+
+def load_bot_creds():
+    d = {}
+    try:
+        with open(os.path.join(TD_STATE, "telegram.conf"), "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if "=" in line and not line.startswith("#"):
+                    k, v = line.split("=", 1)
+                    d[k.strip()] = v.strip()
+    except Exception:
+        pass
+    return d.get("bot_token"), d.get("chat_id")
+
+
+def _bot_call(token, method, params=None, timeout=30):
+    data = urllib.parse.urlencode(params or {}).encode("utf-8")
+    req = urllib.request.Request("https://api.telegram.org/bot%s/%s" % (token, method),
+                                 data=data, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx()) as r:
+        res = json.loads(r.read().decode("utf-8"))
+    if not res.get("ok"):
+        raise RuntimeError("Telegram %s failed: %s" % (method, res.get("description")))
+    return res
+
+
+def bot_send_document(token, chat_id, path, caption):
+    boundary = "----tdbkp%d" % int(time.time() * 1000)
+    parts = []
+    parts.append(("--%s\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n%s\r\n"
+                  % (boundary, chat_id)).encode("utf-8"))
+    if caption:
+        parts.append(("--%s\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n%s\r\n"
+                      % (boundary, caption[:1024])).encode("utf-8"))
+    fname = os.path.basename(path)
+    parts.append(("--%s\r\nContent-Disposition: form-data; name=\"document\"; filename=\"%s\"\r\n"
+                  "Content-Type: application/octet-stream\r\n\r\n" % (boundary, fname)).encode("utf-8"))
+    with open(path, "rb") as f:
+        parts.append(f.read())
+    parts.append(("\r\n--%s--\r\n" % boundary).encode("utf-8"))
+    body = b"".join(parts)
+    req = urllib.request.Request("https://api.telegram.org/bot%s/sendDocument" % token,
+                                 data=body, method="POST")
+    req.add_header("Content-Type", "multipart/form-data; boundary=" + boundary)
+    with urllib.request.urlopen(req, timeout=180, context=_ssl_ctx()) as r:
+        res = json.loads(r.read().decode("utf-8"))
+    if not res.get("ok"):
+        raise RuntimeError("sendDocument failed: %s" % res.get("description"))
+    result = res.get("result") or {}
+    doc = result.get("document") or {}
+    return {"message_id": result.get("message_id"), "file_id": doc.get("file_id"),
+            "size": doc.get("file_size")}
+
+
+def bot_get_file(token, file_id):
+    res = _bot_call(token, "getFile", {"file_id": file_id}, timeout=60)
+    fp = (res.get("result") or {}).get("file_path")
+    if not fp:
+        raise RuntimeError("getFile returned no path")
+    req = urllib.request.Request("https://api.telegram.org/file/bot%s/%s" % (token, fp))
+    with urllib.request.urlopen(req, timeout=300, context=_ssl_ctx()) as r:
+        return r.read()
+
+
+def bot_delete_message(token, chat_id, message_id):
+    try:
+        _bot_call(token, "deleteMessage", {"chat_id": chat_id, "message_id": message_id}, timeout=30)
+    except Exception:
+        pass
+
+
+# ---------- Postgres helpers ----------
+
+def _pg_tool(name):
+    chroot = shutil.which("chroot")
+    if chroot:
+        tools = glob.glob(os.path.join(HOMEDROID_PG_IMAGE, "usr/lib/postgresql/[0-9]*/bin", name))
+        if tools:
+            tool = max(tools, key=lambda path: int(os.path.basename(os.path.dirname(os.path.dirname(path)))))
+            return [chroot, HOMEDROID_PG_IMAGE, "/" + os.path.relpath(tool, HOMEDROID_PG_IMAGE)]
+    cands = [os.path.join(TD_HOME, "usr", "bin", name),
+             "/usr/bin/" + name, "/system/bin/" + name]
+    for c in cands:
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return [c]
+    tool = shutil.which(name)
+    if tool and not tool.startswith("/data/data/com.termux/"):
+        return [tool]
+    return None
+
+
+def _pg_env(pw):
+    env = dict(os.environ)
+    env["PGPASSWORD"] = pw or ""
+    return env
+
+
+def parse_db_url(cfg_text):
+    m = re.search(r'^\s*url\s*=\s*"([^"]+)"', cfg_text or "", re.M)
+    if not m:
+        return None
+    u = urllib.parse.urlparse(m.group(1))
+    return {
+        "user": u.username or "",
+        "password": urllib.parse.unquote(u.password or ""),
+        "host": u.hostname or "",
+        "port": u.port or 0,
+        "db": (u.path or "/").lstrip("/"),
+    }
+
+
+def dump_db(dbname, user, pw, out_path):
+    pg = _pg_tool("pg_dump")
+    if not pg:
+        raise RuntimeError("pg_dump not found")
+    cmd = pg + ["-h", "127.0.0.1", "-p", PG_PORT, "-U", user, "-d", dbname,
+           "--clean", "--if-exists"]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         env=_pg_env(pw))
+    try:
+        with gzip.open(out_path, "wb") as gz:
+            shutil.copyfileobj(p.stdout, gz, 1024 * 1024)
+    finally:
+        try:
+            p.stdout.close()
+        except Exception:
+            pass
+    err = p.stderr.read().decode("utf-8", "replace")
+    rc = p.wait()
+    if rc != 0:
+        raise RuntimeError("pg_dump %s failed: %s" % (dbname, err.strip()[-300:]))
+
+
+def _psql(psql, dbname, user, pw, sql=None, stdin_data=None, timeout=3600):
+    cmd = psql + ["-h", "127.0.0.1", "-p", PG_PORT, "-U", user, "-d", dbname,
+           "-v", "ON_ERROR_STOP=1"]
+    if sql is not None:
+        cmd += ["-Atc", sql]
+    else:
+        cmd += ["--single-transaction"]
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin_data is not None else None,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_pg_env(pw))
+    if stdin_data is not None:
+        try:
+            shutil.copyfileobj(stdin_data, p.stdin, 1024 * 1024)
+        except (BrokenPipeError, ConnectionResetError):
+            # psql stopped early (SQL error). Keep its stderr as the real cause.
+            pass
+        finally:
+            try:
+                p.stdin.close()
+            except Exception:
+                pass
+    out = p.stdout.read()
+    err = p.stderr.read()
+    rc = p.wait()
+    return rc, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+
+def _wait_pg(attempts=30):
+    pg = _pg_tool("pg_isready")
+    if not pg:
+        return True
+    for _ in range(attempts):
+        try:
+            p = subprocess.run(pg + ["-h", "127.0.0.1", "-p", PG_PORT],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            if p.returncode == 0:
+                return True
+        except Exception:
+            pass
+        time.sleep(2)
+    return False
+
+
+def _ident(name, what):
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name or ""):
+        raise RuntimeError("bad %s name in config: %r" % (what, name))
+    return name
+
+
+def _sql_lit(s):
+    return "'" + (s or "").replace("'", "''") + "'"
+
+
+# ---------- build bundle ----------
+
+def build_symlink_manifest():
+    root = os.path.join(_media_root(), "upload")
+    items = []
+    if os.path.isdir(root):
+        for dirpath, dirnames, filenames in os.walk(root):
+            for name in filenames + dirnames:
+                p = os.path.join(dirpath, name)
+                if os.path.islink(p):
+                    try:
+                        items.append({"rel": os.path.relpath(p, root), "target": os.readlink(p)})
+                    except Exception:
+                        pass
+    return items
+
+
+def build_bundle(date, cfg, logfn):
+    work = os.path.join(WORK_ROOT, date)
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work, exist_ok=True)
+    key = get_key()
+    info = {"date": date, "created": int(time.time())}
+    files = {}
+
+    try:
+        with open(TD_CONFIG, "r", encoding="utf-8") as f:
+            cfg_text = f.read()
+    except Exception as e:
+        raise RuntimeError("cannot read Teldrive config: %s" % e)
+
+    db = parse_db_url(cfg_text) or {}
+    td_pass = db.get("password") or _read_id(STATE_PG_PASS)
+    if td_pass:
+        logfn("dumping teldrive database...")
+        raw = os.path.join(work, "teldrive.sql.gz")
+        dump_db("teldrive", "teldrive", td_pass, raw)
+        enc = os.path.join(work, "teldrive.sql.gz.enc")
+        encrypt_file(raw, enc, key)
+        os.remove(raw)
+        files["teldrive.sql.gz.enc"] = os.path.getsize(enc)
+        info["teldrive"] = True
+    else:
+        logfn("WARN no teldrive database password; skipping teldrive dump")
+        info["teldrive"] = False
+
+    imm_pw = _immich_password()
+    if imm_pw and cfg.get("immich", True):
+        logfn("dumping immich database...")
+        raw = os.path.join(work, "immich.sql.gz")
+        dump_db("immich", "postgres", imm_pw, raw)
+        enc = os.path.join(work, "immich.sql.gz.enc")
+        encrypt_file(raw, enc, key)
+        os.remove(raw)
+        files["immich.sql.gz.enc"] = os.path.getsize(enc)
+        info["immich"] = True
+    else:
+        logfn("immich database dump skipped (no password file or disabled)")
+        info["immich"] = False
+
+    cfg_items = {}
+    for name, path in (("config.toml", TD_CONFIG), ("accounts.json", TD_ACCOUNTS),
+                       ("rclone.conf", TD_RCONF)):
+        try:
+            with open(path, "rb") as f:
+                cfg_items[name] = f.read()
+        except Exception as e:
+            logfn("WARN cannot read %s: %s" % (name, e))
+    manifest = build_symlink_manifest()
+    info["symlinks"] = len(manifest)
+    cfg_items["symlinks.json"] = json.dumps(manifest).encode("utf-8")
+    cfg_items["info.json"] = json.dumps(info).encode("utf-8")
+
+    raw = os.path.join(work, "configs.tar.gz")
+    with tarfile.open(raw, "w:gz") as tf:
+        for name, data in cfg_items.items():
+            ti = tarfile.TarInfo(name=name)
+            ti.size = len(data)
+            ti.mtime = int(time.time())
+            ti.mode = 0o600
+            tf.addfile(ti, io.BytesIO(data))
+    enc = os.path.join(work, "configs.tar.gz.enc")
+    encrypt_file(raw, enc, key)
+    os.remove(raw)
+    files["configs.tar.gz.enc"] = os.path.getsize(enc)
+
+    bdir = os.path.join(BUNDLE_ROOT, date)
+    os.makedirs(bdir, exist_ok=True)
+    for n in list(files):
+        shutil.move(os.path.join(work, n), os.path.join(bdir, n))
+    with open(os.path.join(bdir, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump({"date": date, "files": files, "info": info}, f, indent=2)
+    shutil.rmtree(work, ignore_errors=True)
+    logfn("bundle built: %d file(s), %d symlink(s)" % (len(files), info["symlinks"]))
+    return bdir, files, info
+
+
+# ---------- upload destinations ----------
+
+def split_file(src, prefix, size):
+    parts = []
+    with open(src, "rb") as f:
+        i = 0
+        while True:
+            chunk = f.read(size)
+            if not chunk:
+                break
+            p = "%s.part%02d" % (prefix, i)
+            with open(p, "wb") as o:
+                o.write(chunk)
+            parts.append(p)
+            i += 1
+    return parts
+
+
+def upload_bot(date, bdir, files, logfn):
+    token, chat_id = load_bot_creds()
+    if not token or not chat_id:
+        logfn("WARN bot is not configured; cannot send the bundle to Telegram")
+        return None
+    part_root = os.path.join(WORK_ROOT, "parts-" + date)
+    shutil.rmtree(part_root, ignore_errors=True)
+    os.makedirs(part_root, exist_ok=True)
+    meta = []
+    msg_ids = []
+    try:
+        for name in sorted(files):
+            src = os.path.join(bdir, name)
+            sha = _sha256_file(src)
+            parts = split_file(src, os.path.join(part_root, name), BOT_PART_MAX)
+            logfn("uploading %s to Telegram (%d part(s))..." % (name, len(parts)))
+            for idx, p in enumerate(parts):
+                caption = "Teldrive backup %s: %s part %d/%d" % (date, name, idx + 1, len(parts))
+                res = bot_send_document(token, chat_id, p, caption)
+                if not res.get("file_id"):
+                    raise RuntimeError("Telegram did not return a file id for %s" % name)
+                meta.append({"name": name,
+                             "part": "%s.part%02d" % (name, idx),
+                             "file_id": res["file_id"],
+                             "size": os.path.getsize(p),
+                             "sha256": sha})
+                if res.get("message_id"):
+                    msg_ids.append(res["message_id"])
+        return {"parts": meta, "message_ids": msg_ids}
+    finally:
+        shutil.rmtree(part_root, ignore_errors=True)
+
+
+def upload_bootstrap_rclone(boot, remote, logfn):
+    rclone = TD_RCLONE if os.path.isfile(TD_RCLONE) else (shutil.which("rclone") or "rclone")
+    cmd = [rclone, "--config", TD_RCONF, "copyto", boot, "%s:backups/bootstrap.enc" % remote]
+    logfn("uploading encrypted bootstrap to %s ..." % remote)
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
+    if p.returncode != 0:
+        raise RuntimeError("rclone copyto bootstrap to %s failed: %s"
+                           % (remote, (p.stderr or b"").decode("utf-8", "replace").strip()[-200:]))
+    logfn("bootstrap uploaded to %s" % remote)
+
+def upload_rclone(date, bdir, remote, logfn):
+    rclone = TD_RCLONE if os.path.isfile(TD_RCLONE) else (shutil.which("rclone") or "rclone")
+    cmd = [rclone, "--config", TD_RCONF, "copy", bdir, "%s:backups/%s/" % (remote, date)]
+    logfn("uploading bundle to %s:backups/%s/ ..." % (remote, date))
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3600)
+    if p.returncode != 0:
+        raise RuntimeError("rclone copy to %s failed: %s"
+                           % (remote, (p.stderr or b"").decode("utf-8", "replace").strip()[-300:]))
+    logfn("uploaded bundle to %s:backups/%s/" % (remote, date))
+
+
+def export_drive_index(date, cfg_text, remote, files):
+    """Export only the selected account's backup path and access records."""
+    config = tomllib.loads(cfg_text)
+    schema = _ident(config.get("database", {}).get("schema", "teldrive"), "schema")
+    db = parse_db_url(cfg_text) or {}
+    if db.get("host") not in {"127.0.0.1", "localhost"}:
+        raise RuntimeError("The drive recovery index requires local Teldrive PostgreSQL.")
+    rconf = configparser.ConfigParser(interpolation=None)
+    rconf.read(TD_RCONF, encoding="utf-8")
+    if remote not in rconf or rconf[remote].get("type") != "teldrive":
+        return None
+    api_key = rconf[remote].get("api_key", "")
+    if not api_key:
+        raise RuntimeError("The selected drive has no Teldrive API key.")
+    # Match the rclone credential to its account without putting it into SQL.
+    key_hash = hashlib.sha256(api_key.encode()).hexdigest()
+    sql = f"""
+    WITH selected_key AS (
+        SELECT * FROM {schema}.api_keys
+        WHERE secret_hash = decode('{key_hash}', 'hex') AND revoked_at IS NULL
+          AND (expires_at IS NULL OR expires_at > now())
+    ), folders AS (
+        SELECT d.* FROM {schema}.files r
+        JOIN selected_key k ON k.user_id = r.user_id
+        JOIN {schema}.files d ON d.parent_id = r.id AND d.user_id = r.user_id
+        WHERE r.parent_id IS NULL AND r.name = 'backups' AND d.name = {_sql_lit(date)}
+          AND r.kind = 'folder' AND d.kind = 'folder'
+          AND r.status = 'active' AND d.status = 'active'
+    ), bundle AS (
+        SELECT f.* FROM {schema}.files f JOIN folders d ON f.parent_id = d.id AND f.user_id = d.user_id
+        WHERE f.kind = 'file' AND f.status = 'active'
+          AND f.name IN ({", ".join(_sql_lit(name) for name in files)})
+    ), index_files AS (
+        SELECT r.* FROM {schema}.files r WHERE r.id IN (SELECT parent_id FROM folders)
+        UNION ALL SELECT * FROM folders
+        UNION ALL SELECT * FROM bundle
+    ), parts AS (
+        SELECT p.* FROM {schema}.file_parts p JOIN bundle f ON f.id = p.file_id
+    ), latest_session AS (
+        SELECT s.* FROM {schema}.sessions s JOIN selected_key k USING (user_id)
+        WHERE s.revoked_at IS NULL ORDER BY s.created_at DESC LIMIT 1
+    )
+    SELECT json_build_object(
+        'users', (SELECT json_agg(u) FROM {schema}.users u JOIN selected_key k USING (user_id)),
+        'sessions', (SELECT json_agg(s) FROM latest_session s),
+        'api_keys', (SELECT json_agg(k) FROM selected_key k),
+        'bots', (SELECT json_agg(b) FROM {schema}.bots b JOIN selected_key k USING (user_id) WHERE b.enabled),
+        'channels', (SELECT json_agg(c) FROM {schema}.channels c JOIN selected_key k USING (user_id)
+                     WHERE c.channel_id IN (SELECT channel_id FROM parts)),
+        'files', (SELECT json_agg(f) FROM index_files f),
+        'file_parts', (SELECT json_agg(p) FROM parts p)
+    );
+    """
+    psql = _pg_tool("psql")
+    password = db.get("password") or _read_id(STATE_PG_PASS)
+    if not psql or not password:
+        raise RuntimeError("Teldrive PostgreSQL credentials are unavailable.")
+    rc, output, _ = _psql(psql, db["db"], db["user"], password, sql=sql)
+    if rc:
+        raise RuntimeError("Could not read the Teldrive backup index.")
+    rows = json.loads(output)
+    found = {row["name"]: row for row in rows["files"] or [] if row["kind"] == "file"}
+    part_ids = {row["file_id"] for row in rows["file_parts"] or []}
+    if (set(found) != set(files) or not rows["api_keys"]
+            or any(row["size"] != files[name] or row["id"] not in part_ids for name, row in found.items())):
+        raise RuntimeError("The small drive index does not cover every backup file.")
+    if not rows["sessions"] and not rows["bots"]:
+        raise RuntimeError("The backup drive has no saved Telegram session or storage bot.")
+    return {"version": DRIVE_INDEX_VERSION, "api_key": api_key,
+            "rows": {table: rows.get(table) or [] for table in DRIVE_INDEX_TABLES}}
+
+
+def write_bootstrap(date, key, cfg_text, bot_info, files, cfg, drive_indexes=None):
+    os.makedirs(BOOTSTRAP_ROOT, exist_ok=True)
+    token, chat_id = load_bot_creds()
+    parts = (bot_info or {}).get("parts", [])
+    boot = {
+        "format": FORMAT,
+        "date": date,
+        "created": int(time.time()),
+        "key": base64.b64encode(key).decode("ascii"),
+        "teldrive_config_toml": cfg_text,
+        "bot": {"token": token or "", "chat_id": chat_id or ""},
+        "parts": parts,
+        "files": files,
+        "destinations": cfg.get("destinations", []),
+    }
+    if drive_indexes:
+        boot["drive_indexes"] = drive_indexes
+    if drive_indexes and not _bootstrap_password():
+        raise RuntimeError("Set a bootstrap password before writing a drive recovery index.")
+    suffix = ".enc" if drive_indexes else ".json"
+    p = os.path.join(BOOTSTRAP_ROOT, "teldrive-bootstrap-%s%s" % (date, suffix))
+    fd = os.open(p + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    raw = json.dumps(boot, separators=(",", ":")).encode("utf-8")
+    with os.fdopen(fd, "wb") as f:
+        f.write(_encrypt_bytes(raw, _bootstrap_password()) if drive_indexes else raw)
+    os.replace(p + ".tmp", p)
+    try:
+        newest = os.path.join(BOOTSTRAP_ROOT, "latest" + suffix)
+        fd = os.open(newest + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as target, open(p, "rb") as source:
+            shutil.copyfileobj(source, target)
+        os.replace(newest + ".tmp", newest)
+    except Exception:
+        pass
+    names = sorted([n for n in os.listdir(BOOTSTRAP_ROOT) if n.startswith("teldrive-bootstrap-")])
+    for old in names[:-5]:
+        try:
+            os.remove(os.path.join(BOOTSTRAP_ROOT, old))
+        except Exception:
+            pass
+    return p
+
+
+def _bootstrap_password():
+    pw = os.environ.get("BOOTSTRAP_PASSWORD")
+    if pw:
+        return pw.strip() or None
+    return _read_id(os.path.join(TD_STATE, "bootstrap-pass.txt"))
+
+
+def _derive_key(password):
+    return hashlib.sha256((password or "").encode("utf-8")).digest()
+
+
+def _encrypt_bytes(data, password):
+    key = _derive_key(password)
+    nonce = os.urandom(16)
+    cipher = _xor_stream(data, key, nonce)
+    tag = hmac.new(key, MAGIC + nonce + cipher, hashlib.sha256).digest()
+    return MAGIC + nonce + tag + cipher
+
+
+def _decrypt_bytes(blob, password):
+    if len(blob) < 52 or blob[:4] != MAGIC:
+        raise ValueError("not an encrypted bootstrap")
+    key = _derive_key(password)
+    nonce = blob[4:20]
+    tag = blob[20:52]
+    cipher = blob[52:]
+    want = hmac.new(key, MAGIC + nonce + cipher, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, want):
+        raise ValueError("wrong password or corrupt online bootstrap")
+    return _xor_stream(cipher, key, nonce)
+
+
+def _psql_url(url, sql=None, stdin_data=None, timeout=120):
+    psql = _pg_tool("psql")
+    if not psql:
+        raise RuntimeError("psql not found")
+    cmd = psql + [url, "-v", "ON_ERROR_STOP=1"]
+    if sql is not None:
+        cmd += ["-Atc", sql]
+    else:
+        cmd += ["--single-transaction"]
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin_data is not None else None,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if stdin_data is not None:
+        try:
+            if isinstance(stdin_data, (bytes, bytearray)):
+                p.stdin.write(stdin_data)
+            else:
+                p.stdin.write(str(stdin_data).encode("utf-8"))
+        except Exception:
+            pass
+        finally:
+            try:
+                p.stdin.close()
+            except Exception:
+                pass
+    out = p.stdout.read()
+    err = p.stderr.read()
+    rc = p.wait(timeout=timeout)
+    return rc, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+
+def _online_table(url, logfn):
+    rc, out, err = _psql_url(url, sql="CREATE TABLE IF NOT EXISTS teldrive_bootstrap (id TEXT PRIMARY KEY, date TEXT NOT NULL, created BIGINT NOT NULL, payload TEXT NOT NULL);")
+    if rc != 0:
+        raise RuntimeError("cannot create online bootstrap table: %s" % err.strip()[-200:])
+
+
+def push_bootstrap_online(date, boot_path, cfg, logfn):
+    url = (cfg or {}).get("online_db_url") or os.environ.get("ONLINE_DB_URL")
+    if not url:
+        return False
+    pw = _bootstrap_password()
+    if not pw:
+        logfn("WARN online bootstrap skipped: no bootstrap password")
+        return False
+    try:
+        _online_table(url, logfn)
+    except Exception as e:
+        logfn("WARN online bootstrap table failed: %s" % e)
+        return False
+    try:
+        with open(boot_path, "rb") as f:
+            raw = f.read()
+        enc = raw if raw.startswith(MAGIC) else _encrypt_bytes(raw, pw)
+        payload = base64.b64encode(enc).decode("ascii")
+        created = int(time.time())
+        sql = ("INSERT INTO teldrive_bootstrap (id, date, created, payload) VALUES "
+               "('latest', %s, %d, %s) "
+               "ON CONFLICT (id) DO UPDATE SET date=EXCLUDED.date, created=EXCLUDED.created, payload=EXCLUDED.payload;")
+        rc, _, err = _psql_url(url, stdin_data=sql % (_sql_lit(date), created, _sql_lit(payload)))
+        if rc:
+            raise RuntimeError(err.strip()[-200:])
+        logfn("online bootstrap pushed")
+        return True
+    except Exception as e:
+        logfn("WARN online bootstrap push failed: %s" % e)
+        return False
+
+
+def pull_bootstrap_online(logfn):
+    url = None
+    try:
+        cfg = load_cfg()
+        url = cfg.get("online_db_url") or os.environ.get("ONLINE_DB_URL")
+    except Exception:
+        url = os.environ.get("ONLINE_DB_URL")
+    if not url:
+        raise RuntimeError("online_db_url is not configured")
+    pw = _bootstrap_password()
+    if not pw:
+        raise RuntimeError("bootstrap password is missing")
+    _online_table(url, logfn)
+    rc, out, err = _psql_url(url, sql="SELECT payload FROM teldrive_bootstrap WHERE id='latest'")
+    if rc != 0:
+        raise RuntimeError("online bootstrap read failed: %s" % err.strip()[-200:])
+    payload = out.strip()
+    if not payload:
+        raise RuntimeError("no online bootstrap row found")
+    try:
+        enc = base64.b64decode(payload)
+        _decrypt_bytes(enc, pw)
+    except Exception as e:
+        raise RuntimeError("online bootstrap decrypt failed: %s" % e)
+    p = os.path.join(TD_STATE, "online-bootstrap.enc")
+    fd = os.open(p + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(enc)
+    os.replace(p + ".tmp", p)
+    logfn("online bootstrap downloaded")
+    return p
+
+
+def rotate_local(keep, logfn):
+    try:
+        dates = sorted([d for d in os.listdir(BUNDLE_ROOT)
+                        if os.path.isdir(os.path.join(BUNDLE_ROOT, d))])
+    except Exception:
+        return
+    for d in dates[:-keep] if keep > 0 else dates:
+        shutil.rmtree(os.path.join(BUNDLE_ROOT, d), ignore_errors=True)
+        logfn("removed old local bundle %s" % d)
+
+
+# ---------- commands ----------
+
+def cmd_run(args):
+    cfg = load_cfg()
+    if args.dest is not None:
+        cfg["destinations"] = [d for d in args.dest if d]
+    date = args.date or time.strftime("%Y%m%d")
+    os.makedirs(TD_STATE, exist_ok=True)
+    os.makedirs(BUNDLE_ROOT, exist_ok=True)
+    lf = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception:
+        log("another backup or restore is running; skipping")
+        lf.close()
+        return 1
+    save_status(running=True, ok=None, message="backup running", last_run=time.time())
+    log("backup started for %s (destinations: %s)" % (date, ", ".join(cfg["destinations"]) or "none"))
+    try:
+        with open(TD_CONFIG, "r", encoding="utf-8") as f:
+            cfg_text = f.read()
+        bdir, files, info = build_bundle(date, cfg, log)
+        if any(d != "bot" for d in cfg["destinations"]) and not _bootstrap_password():
+            raise RuntimeError("Set a bootstrap password before backing up to a drive.")
+        bot_info = None
+        drive_indexes = {}
+        dest_errors = []
+        if "bot" in cfg["destinations"]:
+            try:
+                bot_info = upload_bot(date, bdir, files, log)
+            except Exception as e:
+                log("Telegram upload failed: %s" % e)
+                dest_errors.append("bot")
+        for d in cfg["destinations"]:
+            if d == "bot":
+                continue
+            try:
+                upload_rclone(date, bdir, d, log)
+                index = export_drive_index(date, cfg_text, d, files)
+                if index:
+                    index["hashes"] = {name: _sha256_file(os.path.join(bdir, name)) for name in files}
+                    drive_indexes[d] = index
+            except Exception as e:
+                log("destination %s failed: %s" % (d, e))
+                dest_errors.append(d)
+        if dest_errors:
+            raise RuntimeError("backup destination(s) failed: %s" % ", ".join(dest_errors))
+        boot = write_bootstrap(date, key=get_key(), cfg_text=cfg_text,
+                               bot_info=bot_info, files=files, cfg=cfg, drive_indexes=drive_indexes)
+        for d in cfg["destinations"]:
+            if d == "bot":
+                continue
+            try:
+                if boot.endswith(".enc"):
+                    upload_bootstrap_rclone(boot, d, log)
+            except Exception as e:
+                log("WARN bootstrap upload to %s failed: %s" % (d, e))
+        if "bot" in cfg["destinations"]:
+            try:
+                token, chat_id = load_bot_creds()
+                if token and chat_id:
+                    pw = _bootstrap_password()
+                    if boot.endswith(".enc"):
+                        res = bot_send_document(token, chat_id, boot,
+                                                "Teldrive backup %s: encrypted bootstrap file" % date)
+                    elif pw:
+                        src = boot
+                        dst = boot + ".enc"
+                        with open(src, "rb") as f:
+                            raw = f.read()
+                        enc = _encrypt_bytes(raw, pw)
+                        with open(dst, "wb") as f:
+                            f.write(enc)
+                        res = bot_send_document(token, chat_id, dst,
+                                               "Teldrive backup %s: bootstrap file (encrypted, password required)" % date)
+                        try:
+                            os.remove(dst)
+                        except Exception:
+                            pass
+                    else:
+                        res = bot_send_document(token, chat_id, boot,
+                                               "Teldrive backup %s: bootstrap file (keep this)" % date)
+                    if res.get("file_id"):
+                        log("bootstrap file sent to Telegram")
+            except Exception as e:
+                log("WARN bootstrap file send to Telegram failed: %s" % e)
+        try:
+            push_bootstrap_online(date, boot, cfg, log)
+        except Exception as e:
+            log("online bootstrap failed: %s" % e)
+        keep = int(cfg.get("keep") or 7)
+        st = load_status()
+        msgs = st.get("bot_messages") or {}
+        if bot_info:
+            msgs[date] = bot_info.get("message_ids", [])
+        token, chat_id = load_bot_creds()
+        if token and chat_id:
+            all_dates = sorted(msgs)
+            drop = all_dates[:-keep] if keep > 0 else all_dates
+            for d in drop:
+                for mid in msgs.get(d, []):
+                    bot_delete_message(token, chat_id, mid)
+                msgs.pop(d, None)
+        rotate_local(keep, log)
+        save_status(running=False, ok=True, message="backup done", last_run=time.time(),
+                    last_date=date, bootstrap=boot, bot_messages=msgs, files=files)
+        log("backup done. bootstrap file: %s" % boot)
+        return 0
+    except Exception as e:
+        log("backup FAILED: %s" % e)
+        save_status(running=False, ok=False, message="backup failed: %s" % e,
+                    last_run=time.time(), last_date=date)
+        return 2
+    finally:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+            lf.close()
+        except Exception:
+            pass
+
+
+def _stop_immich(logfn):
+    targets = set()
+    try:
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                cmd = open("/proc/%s/cmdline" % pid, "rb").read()
+            except Exception:
+                continue
+            if b"immich-server" not in cmd:
+                continue
+            try:
+                targets.add(os.getpgid(int(pid)))
+            except Exception:
+                targets.add(int(pid))
+    except Exception:
+        pass
+    for pgid in targets:
+        try:
+            os.killpg(pgid, 15)
+            logfn("stopped Immich process group %d" % pgid)
+        except Exception as e:
+            logfn("WARN could not stop Immich group %d: %s" % (pgid, e))
+    if targets:
+        time.sleep(3)
+
+
+def _kill_teldrive():
+    pid_file = os.path.join(TD_STATE, "teldrive.pid")
+    try:
+        with open(pid_file, "r", encoding="utf-8") as f:
+            pid = int(f.read().strip())
+        try:
+            cmd = open("/proc/%d/cmdline" % pid, "rb").read()
+        except Exception:
+            cmd = b""
+        if b"teldrive" not in cmd:
+            raise RuntimeError("pid file does not point at Teldrive")
+        os.kill(pid, 15)
+        time.sleep(2)
+    except Exception:
+        pass
+    try:
+        os.remove(pid_file)
+    except Exception:
+        pass
+
+
+class _FilteredDump:
+    """Stream a gzip SQL dump, dropping lines the server version cannot parse.
+
+    pg_dump 17+ writes 'SET transaction_timeout = 0;' but servers before 17
+    (for example 14) reject that parameter.
+    """
+
+    DROP_PREFIXES = (b"SET transaction_timeout = ",)
+
+    def __init__(self, gz):
+        self._f = gz
+
+    def read(self, size=-1):
+        out = bytearray()
+        while size < 0 or len(out) < size:
+            line = self._f.readline()
+            if not line:
+                break
+            if line.startswith(self.DROP_PREFIXES):
+                continue
+            out += line
+        return bytes(out)
+
+
+def _restore_config(src, dst):
+    tmp = dst + ".restore-tmp"
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copyfile(src, tmp)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, dst)
+
+
+def _restore_symlinks(items, logfn):
+    root = os.path.join(_media_root(), "upload")
+    os.makedirs(root, exist_ok=True)
+    created = 0
+    errors = 0
+    paths = []
+    for it in items:
+        rel = it.get("rel")
+        target = it.get("target")
+        if not rel or not target:
+            continue
+        p = os.path.normpath(os.path.join(root, rel))
+        if not p.startswith(root + os.sep):
+            continue
+        try:
+            if os.path.islink(p) or os.path.exists(p):
+                if os.path.islink(p) and os.readlink(p) == target:
+                    continue
+                os.remove(p)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            os.symlink(target, p)
+            created += 1
+            paths.append(p)
+            try:
+                os.chown(p, OWNER_UID, OWNER_UID, follow_symlinks=False)
+            except Exception:
+                pass
+        except Exception as e:
+            errors += 1
+            logfn("symlink error %s: %s" % (rel, e))
+    for i in range(0, len(paths), 200):
+        try:
+            subprocess.run(["chcon", "-h", "--reference", root] + paths[i:i + 200],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        except Exception:
+            pass
+    return created, errors
+
+
+def read_bootstrap_file(path):
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw.startswith(MAGIC):
+        password = _bootstrap_password()
+        if not password:
+            raise RuntimeError("The bootstrap password is required.")
+        raw = _decrypt_bytes(raw, password)
+    return json.loads(raw)
+
+
+def scratch_config(saved, db_url, port, work):
+    """Keep only configuration required to read existing Telegram parts."""
+    config = tomllib.loads(saved)
+    telegram = config.get("telegram", {})
+    security = config.get("security", {})
+    encryption = config.get("encryption", {})
+    lines = [
+        "[http]", f'address = "127.0.0.1:{port}"',
+        "[database]", f"url = {json.dumps(db_url)}", 'schema = "teldrive"',
+        "auto-migrate-legacy = false",
+        "[telegram]", 'backend = "remote"',
+        "app-id = %d" % int(telegram["app-id"]),
+        "app-hash = " + json.dumps(telegram["app-hash"]),
+        "[security]",
+        "signing-key = " + json.dumps(secrets.token_hex(32)),
+        "data-key = " + json.dumps(security["data-key"]),
+        "[jobs]", "run-workers = false",
+        "[encryption]", "active-key-version = %d" % int(encryption.get("active-key-version", 0)),
+        "[encryption.keys]",
+    ]
+    for version, key in encryption.get("keys", {}).items():
+        lines.append("%d = %s" % (int(version), json.dumps(key)))
+    path = os.path.join(work, "drive-recovery.toml")
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return path
+
+
+@contextlib.contextmanager
+def temporary_drive_remote(boot, index, work):
+    """Run a loopback-only Teldrive against a disposable PostgreSQL database."""
+    psql = _pg_tool("psql")
+    admin = _immich_password()
+    binary = os.environ.get("TD_TELDRIVE") or os.path.join(TD_HOME, "bin", "teldrive")
+    if not psql or not admin or not os.access(binary, os.X_OK):
+        raise RuntimeError("Start Immich in Homedroid and install Teldrive before restoring from a drive.")
+    if index.get("version") != DRIVE_INDEX_VERSION:
+        raise RuntimeError("Unsupported drive recovery index version.")
+    name = "td_recover_" + secrets.token_hex(8)
+    password = secrets.token_hex(32)
+    process = None
+    owns_role = False
+    owns_db = False
+
+    def sql(database, statement):
+        rc, _, _ = _psql(psql, database, "postgres", admin, sql=statement)
+        if rc:
+            raise RuntimeError("Could not prepare the isolated drive recovery database.")
+
+    try:
+        sql("postgres", f"CREATE ROLE {name} LOGIN PASSWORD {_sql_lit(password)}")
+        owns_role = True
+        sql("postgres", f"CREATE DATABASE {name} OWNER {name}")
+        owns_db = True
+        sql(name, "CREATE EXTENSION IF NOT EXISTS pgcrypto; CREATE EXTENSION IF NOT EXISTS pg_trgm;")
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        url = f"postgresql://{name}:{password}@127.0.0.1:{PG_PORT}/{name}?sslmode=disable"
+        conf = scratch_config(boot["teldrive_config_toml"], url, port, work)
+        base_url = f"http://127.0.0.1:{port}"
+        process = subprocess.Popen([binary, "run", "--config", conf], cwd=work,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(60):
+            if process.poll() is not None:
+                raise RuntimeError("The isolated Teldrive recovery server did not start.")
+            try:
+                with urllib.request.urlopen(base_url + "/health/ready", timeout=1) as response:
+                    if response.status == 200:
+                        break
+            except OSError:
+                time.sleep(1)
+        else:
+            raise RuntimeError("The isolated Teldrive recovery server did not become ready.")
+
+        payload = index.get("rows") or {}
+        statements = []
+        for table in DRIVE_INDEX_TABLES:
+            value = _sql_lit(json.dumps(payload.get(table, []), separators=(",", ":")))
+            statements.append(f"INSERT INTO teldrive.{table} SELECT * FROM json_populate_recordset(NULL::teldrive.{table}, {value}::json);")
+        rc, _, _ = _psql(psql, name, "postgres", admin, stdin_data=io.BytesIO("\n".join(statements).encode()))
+        if rc:
+            raise RuntimeError("The recovery index does not match this Teldrive version.")
+        api_key = index.get("api_key") or ""
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", api_key):
+            raise RuntimeError("The drive recovery API key is invalid.")
+        rconf = os.path.join(work, "drive-recovery.conf")
+        fd = os.open(rconf, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(f"[recovery]\ntype = teldrive\napi_host = {base_url}\napi_key = {api_key}\n")
+        yield rconf
+    finally:
+        if process and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        if owns_db:
+            sql("postgres", f"DROP DATABASE {name} WITH (FORCE)")
+        if owns_role:
+            sql("postgres", f"DROP ROLE {name}")
+
+
+def fetch_drive_bundle(boot, drive, date, work, names):
+    def fetch(conf, remote):
+        rclone = TD_RCLONE if os.path.isfile(TD_RCLONE) else shutil.which("rclone") or "rclone"
+        for name in names:
+            destination = os.path.join(work, name)
+            result = subprocess.run(
+                [rclone, "--config", conf, "copyto", f"{remote}:backups/{date}/{name}", destination],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600,
+            )
+            if result.returncode:
+                raise RuntimeError("Could not read the backup bundle. Check the drive’s Telegram session or choose another source.")
+            if index:
+                expected = (index.get("hashes") or {}).get(name)
+                if not expected or _sha256_file(destination) != expected:
+                    raise RuntimeError("The downloaded drive backup does not match the bootstrap.")
+
+    index = (boot.get("drive_indexes") or {}).get(drive)
+    if index:
+        with temporary_drive_remote(boot, index, work) as rconf:
+            fetch(rconf, "recovery")
+    else:
+        fetch(TD_RCONF, drive)
+
+
+def cmd_restore(args):
+    if getattr(args, "from_online", False):
+        args.src = pull_bootstrap_online(log)
+    if getattr(args, "from_drive", None):
+        remote = args.from_drive
+        tmp = os.path.join(TD_STATE, "drive-bootstrap.json")
+        rclone = TD_RCLONE if os.path.isfile(TD_RCLONE) else (shutil.which("rclone") or "rclone")
+        log("downloading bootstrap from %s ..." % remote)
+        for suffix in (".enc", ".json"):
+            cmd = [rclone, "--config", TD_RCONF, "copyto", "%s:backups/bootstrap%s" % (remote, suffix), tmp]
+            p = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+            if p.returncode == 0:
+                break
+        else:
+            raise RuntimeError("Could not download the bootstrap from the drive.")
+        os.chmod(tmp, 0o600)
+        args.src = tmp
+        log("bootstrap downloaded from %s" % remote)
+    if getattr(args, "uploaded", False):
+        if (os.path.dirname(os.path.abspath(args.src)) != os.path.abspath(TD_STATE)
+                or not re.fullmatch(r"uploaded-bootstrap-[A-Za-z0-9_]+\.json", os.path.basename(args.src))):
+            raise RuntimeError("The uploaded bootstrap path is invalid.")
+        try:
+            boot = read_bootstrap_file(args.src)
+        finally:
+            os.unlink(args.src)
+    else:
+        boot = read_bootstrap_file(args.src)
+    if boot.get("format") != FORMAT:
+        raise RuntimeError("this is not a Teldrive bootstrap file")
+    key = base64.b64decode(boot.get("key") or "")
+    if len(key) != 32:
+        raise RuntimeError("bootstrap file has no valid key")
+    date = boot.get("date") or time.strftime("%Y%m%d")
+    if not isinstance(date, str) or not re.fullmatch(r"[0-9]{8}", date):
+        raise RuntimeError("Backup date is invalid.")
+    work = os.path.join(WORK_ROOT, "restore-" + date)
+    os.makedirs(TD_STATE, exist_ok=True)
+    lf = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception:
+        log("another backup or restore is running; cannot restore now")
+        lf.close()
+        return 1
+    save_status(running=True, ok=None, message="restore running")
+    log("restore started from %s (backup date %s)" % (os.path.basename(args.src), date))
+    try:
+        shutil.rmtree(work, ignore_errors=True)
+        os.makedirs(work, exist_ok=True)
+        parts = boot.get("parts") or []
+        drive = args.bundle_drive or args.from_drive
+        if not drive and not parts:
+            drive = next(iter(boot.get("drive_indexes") or {}), None)
+        if drive and drive not in (boot.get("destinations") or []):
+            raise RuntimeError("This backup was not saved to the selected drive.")
+        if not drive and not parts:
+            raise RuntimeError("bootstrap file has no part list (backup was not sent to Telegram)")
+        token = (boot.get("bot") or {}).get("token") or ""
+        if not drive and not token:
+            raise RuntimeError("bootstrap file has no bot token")
+        grouped = {}
+        if drive:
+            grouped = {name: [] for name in (boot.get("files") or {})}
+        else:
+            for p in parts:
+                grouped.setdefault(p.get("name"), []).append(p)
+        expected = {"configs.tar.gz.enc", "teldrive.sql.gz.enc", "immich.sql.gz.enc"}
+        if not {"configs.tar.gz.enc", "teldrive.sql.gz.enc"} <= grouped.keys() or set(grouped) - expected:
+            raise RuntimeError("The bootstrap file has an invalid backup file list.")
+        if drive:
+            fetch_drive_bundle(boot, drive, date, work, grouped)
+        plain = {}
+        for name, plist in grouped.items():
+            def _part_number(p):
+                s = p.get("part") or ""
+                m = re.search(r"(\d+)\s*$", s)
+                return int(m.group(1)) if m else 0
+            plist.sort(key=_part_number)
+            enc = os.path.join(work, name)
+            if not drive:
+                with open(enc, "wb") as f:
+                    for p in plist:
+                        log("downloading %s..." % (p.get("part") or name))
+                        f.write(bot_get_file(token, p["file_id"]))
+            want = plist[0].get("sha256") if plist else None
+            if want and _sha256_file(enc) != want:
+                raise RuntimeError("checksum mismatch for %s" % name)
+            out = os.path.join(work, name[:-4] if name.endswith(".enc") else name + ".plain")
+            decrypt_file(enc, out, key)
+            os.remove(enc)
+            plain[name] = out
+            log("downloaded and decrypted %s" % name)
+
+        cfg_files = {}
+        for name, p in plain.items():
+            if name.startswith("configs.tar.gz"):
+                with tarfile.open(p, "r:gz") as tf:
+                    for m in tf.getmembers():
+                        if not m.isfile():
+                            continue
+                        nm = os.path.basename(m.name)
+                        data = tf.extractfile(m).read()
+                        fp = os.path.join(work, "cfg_" + nm)
+                        with open(fp, "wb") as f:
+                            f.write(data)
+                        cfg_files[nm] = fp
+        if "config.toml" not in cfg_files:
+            raise RuntimeError("config.toml missing in backup")
+        with open(cfg_files["config.toml"], "r", encoding="utf-8") as f:
+            cfg_text = f.read()
+        db = parse_db_url(cfg_text) or {}
+        if db.get("host") not in {"127.0.0.1", "localhost"} or db.get("port") not in {0, int(PG_PORT)}:
+            raise RuntimeError("This restore requires a backup configured for local PostgreSQL.")
+        if db.get("user") == "postgres" or db.get("db") in {"postgres", "immich", "template0", "template1"}:
+            raise RuntimeError("The backup points to a reserved PostgreSQL database or role.")
+
+        # Save a safety snapshot before overwriting anything.
+        try:
+            snap = os.path.join(BACKUP_ROOT, "pre-restore-%s-%s" % (date, time.strftime("%H%M%S")))
+            os.makedirs(snap, exist_ok=True)
+            for src in (TD_CONFIG, TD_ACCOUNTS, TD_RCONF):
+                if os.path.isfile(src):
+                    try:
+                        shutil.copy2(src, os.path.join(snap, os.path.basename(src)))
+                    except Exception:
+                        pass
+            try:
+                snap_cfg = open(TD_CONFIG, "r", encoding="utf-8").read()
+                snap_db = parse_db_url(snap_cfg)
+                if snap_db:
+                    snap_pw = snap_db.get("password") or _read_id(STATE_PG_PASS)
+                    if snap_pw:
+                        dump_db(snap_db.get("db") or "teldrive",
+                                snap_db.get("user") or "teldrive", snap_pw,
+                                os.path.join(snap, "teldrive.sql.gz"))
+            except Exception as e:
+                log("WARN teldrive snapshot dump failed: %s" % e)
+            log("pre-restore safety snapshot saved: %s" % snap)
+        except Exception as e:
+            log("WARN pre-restore safety snapshot failed: %s" % e)
+
+        if not _wait_pg():
+            raise RuntimeError("Start Immich in Homedroid and wait for PostgreSQL, then retry restore.")
+        psql = _pg_tool("psql")
+        if not psql:
+            raise RuntimeError("psql not found")
+        super_pw = _immich_password()
+        if not super_pw:
+            raise RuntimeError("postgres superuser password is missing (.state/immich_db_pass.txt)")
+        td_user = _ident(db.get("user") or "teldrive", "database user")
+        td_pw = db.get("password") or _read_id(STATE_PG_PASS)
+        if not td_pw:
+            raise RuntimeError("no teldrive database password in config")
+        td_db = _ident(db.get("db") or "teldrive", "database")
+        if args.with_immich:
+            if "immich.sql.gz.enc" not in plain:
+                raise RuntimeError("This backup does not contain an Immich database.")
+            rc, _, _ = _psql(psql, "immich", "postgres", super_pw, sql="SELECT 1;")
+            if rc:
+                raise RuntimeError("Install and start Immich in Homedroid before restoring its database.")
+
+        _kill_teldrive()
+
+        rc, out, err = _psql(psql, "postgres", "postgres", super_pw,
+                             sql="SELECT 1 FROM pg_roles WHERE rolname=%s" % _sql_lit(td_user))
+        if rc != 0:
+            raise RuntimeError("cannot reach Postgres as superuser: %s" % err.strip()[-200:])
+        if out.strip() != "1":
+            rc, out, err = _psql(psql, "postgres", "postgres", super_pw,
+                                 sql="CREATE ROLE %s LOGIN PASSWORD %s" % (td_user, _sql_lit(td_pw)))
+        else:
+            rc, out, err = _psql(psql, "postgres", "postgres", super_pw,
+                                 sql="ALTER ROLE %s PASSWORD %s" % (td_user, _sql_lit(td_pw)))
+        if rc != 0:
+            raise RuntimeError("cannot set teldrive role: %s" % err.strip()[-200:])
+        rc, out, err = _psql(psql, "postgres", "postgres", super_pw,
+                             sql="SELECT 1 FROM pg_database WHERE datname=%s" % _sql_lit(td_db))
+        if rc != 0:
+            raise RuntimeError("cannot check teldrive database: %s" % err.strip()[-200:])
+        if out.strip() != "1":
+            rc, out, err = _psql(psql, "postgres", "postgres", super_pw,
+                                 sql="CREATE DATABASE %s OWNER %s" % (td_db, td_user))
+            if rc != 0:
+                raise RuntimeError("cannot create teldrive database: %s" % err.strip()[-200:])
+        rc, out, err = _psql(psql, td_db, "postgres", super_pw,
+                             sql="CREATE EXTENSION IF NOT EXISTS pg_trgm; CREATE EXTENSION IF NOT EXISTS pgcrypto;")
+        if rc != 0:
+            log("WARN could not install extensions: %s" % err.strip()[-200:])
+
+        td_dump = None
+        for name, p in plain.items():
+            if name.startswith("teldrive.sql.gz"):
+                td_dump = p
+        if not td_dump:
+            raise RuntimeError("teldrive database dump missing in backup")
+        # The dump can hold objects owned by postgres (extensions, comments,
+        # owners). Only a superuser can recreate them, so restore as postgres.
+        # The teldrive role and its password are set above for the app.
+        log("restoring teldrive database %s..." % td_db)
+        with gzip.open(td_dump, "rb") as gz:
+            rc, out, err = _psql(psql, td_db, "postgres", super_pw, stdin_data=_FilteredDump(gz))
+        if rc != 0:
+            raise RuntimeError("teldrive restore failed: %s" % err.strip()[-400:])
+        log("teldrive database restored")
+
+        imm_dump = None
+        for name, p in plain.items():
+            if name.startswith("immich.sql.gz"):
+                imm_dump = p
+        if imm_dump and args.with_immich:
+            _stop_immich(log)
+            log("restoring immich database...")
+            with gzip.open(imm_dump, "rb") as gz:
+                rc, out, err = _psql(psql, "immich", "postgres", super_pw, stdin_data=_FilteredDump(gz))
+            if rc != 0:
+                raise RuntimeError("immich restore failed: %s" % err.strip()[-400:])
+            log("immich database restored")
+        elif imm_dump:
+            log("immich dump found; skipped (pass --with-immich to restore it)")
+
+        _restore_config(cfg_files["config.toml"], TD_CONFIG)
+        if "accounts.json" in cfg_files:
+            _restore_config(cfg_files["accounts.json"], TD_ACCOUNTS)
+        if "rclone.conf" in cfg_files:
+            _restore_config(cfg_files["rclone.conf"], TD_RCONF)
+        log("config files restored")
+
+        symlinks = []
+        if "symlinks.json" in cfg_files:
+            try:
+                with open(cfg_files["symlinks.json"], "r", encoding="utf-8") as f:
+                    symlinks = json.load(f) or []
+            except Exception as e:
+                log("WARN cannot read symlink manifest: %s" % e)
+        if symlinks:
+            log("restoring %d symlink(s)..." % len(symlinks))
+            created, errors = _restore_symlinks(symlinks, log)
+            log("symlinks restored: %d created, %d error(s)" % (created, errors))
+
+        save_status(running=False, ok=True, message="restore done", last_run=time.time(),
+                    last_date=date)
+        log("restore done. Teldrive will start again in about 1 minute.")
+        return 0
+    except Exception as e:
+        log("restore FAILED: %s" % e)
+        save_status(running=False, ok=False, message="restore failed: %s" % e,
+                    last_run=time.time(), last_date=date)
+        return 2
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        try:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+            lf.close()
+        except Exception:
+            pass
+
+
+def cmd_list(args):
+    dates = []
+    try:
+        dates = sorted([d for d in os.listdir(BUNDLE_ROOT)
+                        if os.path.isdir(os.path.join(BUNDLE_ROOT, d))])
+    except Exception:
+        pass
+    boots = []
+    try:
+        boots = sorted([n for n in os.listdir(BOOTSTRAP_ROOT)
+                        if n.startswith("teldrive-bootstrap-")])
+    except Exception:
+        pass
+    print(json.dumps({"bundles": dates, "bootstraps": boots}, indent=2))
+    return 0
+
+
+def cmd_status(args):
+    print(json.dumps({"config": load_cfg(), "status": load_status()}, indent=2))
+    return 0
+
+
+def prepare_local_database():
+    psql = _pg_tool("psql")
+    if not psql:
+        raise RuntimeError("The Homedroid PostgreSQL client is missing. Install and start Immich in Homedroid.")
+    super_pw = _immich_password()
+    if not super_pw:
+        raise RuntimeError("Start Immich in Homedroid and wait for PostgreSQL, then try again.")
+
+    def query(database, sql, user="postgres", password=super_pw):
+        result = subprocess.run(
+            psql + ["-X", "-w", "-h", "127.0.0.1", "-p", PG_PORT, "-U", user,
+             "-d", database, "-v", "ON_ERROR_STOP=1", "-At"],
+            input=sql, text=True, capture_output=True, timeout=15, env=_pg_env(password),
+        )
+        if result.returncode:
+            raise RuntimeError("Could not prepare local PostgreSQL. Check that Homedroid PostgreSQL is ready.")
+        return result.stdout.strip()
+
+    role = query("postgres", "SELECT 1 FROM pg_roles WHERE rolname='teldrive';")
+    owner = query("postgres", "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname='teldrive';")
+    password = _read_id(STATE_PG_PASS)
+    if (role and not password) or (owner and owner != "teldrive"):
+        raise RuntimeError("A Teldrive role or database already exists. Use Restore from backup.")
+    if not password:
+        password = secrets.token_hex(32)
+        os.makedirs(TD_STATE, mode=0o700, exist_ok=True)
+        fd = os.open(STATE_PG_PASS, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(password + "\n")
+    if not role:
+        query("postgres", "CREATE ROLE teldrive LOGIN PASSWORD " + _sql_lit(password) + ";")
+    query("postgres", "SELECT 1;", user="teldrive", password=password)
+    if not owner:
+        query("postgres", "CREATE DATABASE teldrive OWNER teldrive;")
+    if query("teldrive", "SELECT 1 FROM pg_namespace WHERE nspname='teldrive';"):
+        raise RuntimeError("The local Teldrive database already has a Teldrive schema. Use Restore from backup.")
+    query("teldrive", "CREATE EXTENSION IF NOT EXISTS pg_trgm; CREATE EXTENSION IF NOT EXISTS pgcrypto;")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Teldrive backup and restore engine")
+    sub = ap.add_subparsers(dest="cmd")
+    p_run = sub.add_parser("run")
+    p_run.add_argument("--date", default=None)
+    p_run.add_argument("--dest", action="append", default=None)
+    p_restore = sub.add_parser("restore")
+    source = p_restore.add_mutually_exclusive_group(required=True)
+    source.add_argument("--from", dest="src")
+    source.add_argument("--from-online", action="store_true")
+    source.add_argument("--from-drive", dest="from_drive")
+    p_restore.add_argument("--bundle-drive")
+    p_restore.add_argument("--uploaded", action="store_true", help=argparse.SUPPRESS)
+    p_restore.add_argument("--with-immich", action="store_true")
+    sub.add_parser("prepare-local")
+    sub.add_parser("list")
+    sub.add_parser("status")
+    args = ap.parse_args()
+    if args.cmd == "run":
+        return cmd_run(args)
+    if args.cmd == "restore":
+        return cmd_restore(args)
+    if args.cmd == "prepare-local":
+        try:
+            return prepare_local_database()
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            print(str(error) if isinstance(error, RuntimeError) else "Local database setup could not finish.", file=sys.stderr)
+            return 1
+    if args.cmd == "list":
+        return cmd_list(args)
+    if args.cmd == "status":
+        return cmd_status(args)
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as e:
+        log("error: %s" % e)
+        sys.exit(1)

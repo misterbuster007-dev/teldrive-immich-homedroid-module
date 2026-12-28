@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Shared Telegram helpers: credentials, send, poll, rate limit, fallback."""
-import os, json, time, ssl, subprocess, urllib.request, urllib.parse, urllib.error
+import os, json, re, time, ssl, subprocess, urllib.request, urllib.parse, urllib.error
 
 TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
 TD_STATE = os.environ.get("TD_STATE", os.path.join(TD_HOME, ".state"))
+TD_CONFIG = os.environ.get("TD_CONFIG", os.path.join(TD_HOME, ".teldrive", "config.toml"))
 CONF = os.path.join(TD_STATE, "telegram.conf")
 FALLBACK = os.path.join(TD_STATE, "telegram-fallback.log")
 RATE_FILE = os.path.join(TD_STATE, "alert-rate.json")
@@ -191,14 +192,16 @@ def main_menu():
         [{"text": "Status", "callback_data": "status"},
          {"text": "Logs", "callback_data": "logs"},
          {"text": "Drives", "callback_data": "mounts"}],
+        [{"text": "Backups", "callback_data": "backup"},
+         {"text": "Encryption", "callback_data": "enc"},
+         {"text": "Mover", "callback_data": "mover"}],
         [{"text": "Wizard", "callback_data": "wizard"},
          {"text": "Update", "callback_data": "update"},
          {"text": "Unlock", "callback_data": "unlock"}],
-        [{"text": "Mover", "callback_data": "mover"},
-         {"text": "Digest", "callback_data": "digest"},
-         {"text": "Restart", "callback_data": "restart"}],
-        [{"text": "Repair", "callback_data": "repair"},
+        [{"text": "Digest", "callback_data": "digest"},
+         {"text": "Repair", "callback_data": "repair"},
          {"text": "Validate", "callback_data": "validate"}],
+        [{"text": "Restart Immich", "callback_data": "restart"}],
     ]}
 
 
@@ -227,6 +230,81 @@ def accounts_menu():
 
 def back_main():
     return {"inline_keyboard": [[{"text": "Back", "callback_data": "menu"}]]}
+
+
+# Upload encryption setting in config.toml ([uploads] encryption-required).
+def _config_section_lines(path, section):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except Exception:
+        return []
+    out, inside = [], False
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("[") and s.endswith("]"):
+            inside = (s == "[" + section + "]")
+            continue
+        if inside:
+            out.append(s)
+    return out
+
+
+def config_has_encryption_key(path=TD_CONFIG):
+    return any(ln.startswith("keys") and "=" in ln
+               for ln in _config_section_lines(path, "encryption"))
+
+
+def read_upload_encryption(path=TD_CONFIG):
+    for ln in _config_section_lines(path, "uploads"):
+        if re.match(r"^encryption-required\s*=", ln):
+            return ln.split("=", 1)[1].split("#", 1)[0].strip().lower() == "true"
+    return False
+
+
+def set_upload_encryption(enabled, path=TD_CONFIG):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines(True)
+    except Exception as e:
+        return "Cannot read Teldrive config: %s" % e
+    new_line = "encryption-required = %s\n" % ("true" if enabled else "false")
+    sec_start, sec_end = None, len(lines)
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if s.startswith("[") and s.endswith("]"):
+            if sec_start is not None:
+                sec_end = i
+                break
+            if s == "[uploads]":
+                sec_start = i
+    if sec_start is None:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        if lines and lines[-1].strip() != "":
+            lines.append("\n")
+        lines.append("[uploads]\n")
+        lines.append(new_line)
+    else:
+        for i in range(sec_start + 1, sec_end):
+            if re.match(r"^\s*encryption-required\s*=", lines[i]):
+                lines[i] = new_line
+                break
+        else:
+            lines.insert(sec_start + 1, new_line)
+    tmp = path + ".tmp-enc"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("".join(lines))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception as e:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        return "Cannot write Teldrive config: %s" % e
+    return None
 
 
 WINDOW_FILE = os.path.join(TD_STATE, "wizard-open-until")

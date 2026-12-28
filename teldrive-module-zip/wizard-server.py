@@ -7,6 +7,7 @@ A wizard login protects the page and APIs.
 """
 import base64
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -15,6 +16,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -34,6 +37,8 @@ TD_STATE = os.environ.get("TD_STATE", TD_HOME + "/.state")
 CONFIG_FILE = os.environ.get("TD_CONFIG", TD_HOME + "/.teldrive/config.toml")
 TD_CONFIG = os.environ.get("TD_CONFIG", TD_HOME + "/.teldrive/config.toml")
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import telegram_common as tg
 ACCOUNTS_FILE = os.environ.get("TD_ACCOUNTS", os.path.join(HERE, "accounts.json"))
 STATE_DIR = TD_STATE
 TMP_CONF = os.path.join(STATE_DIR, "test-rclone.conf")
@@ -110,12 +115,13 @@ WINDOW_FILE = os.path.join(TD_STATE, "wizard-open-until")
 AUTH_ITERATIONS = 200000
 SESSION_TTL = 7 * 24 * 3600
 SESSIONS = {}  # token -> {"username": str, "expires": float}
+SETUP_LOCK = threading.Lock()
 
 
-def wizard_open():
+def wizard_open(local=False):
     # Open until the first-run config exists, then only inside the window
     # that /wizardlink sets in Telegram.
-    if not config_exists():
+    if local or not config_exists():
         return True
     try:
         return time.time() < float(open(WINDOW_FILE).read().strip())
@@ -1017,17 +1023,41 @@ def normalize_db_url(db_url):
     return scheme + user + ":" + pw + "@" + hostpart
 
 
+def handle_encryption_get():
+    return 200, {"ok": True, "enabled": tg.read_upload_encryption(CONFIG_FILE),
+                 "hasKey": tg.config_has_encryption_key(CONFIG_FILE)}
+
+
+def handle_encryption_save(body):
+    enabled = bool(body.get("enabled"))
+    if enabled and not tg.config_has_encryption_key(CONFIG_FILE):
+        return 400, {"ok": False, "error": "No encryption key in the Teldrive config. Restore your config keys first."}
+    err = tg.set_upload_encryption(enabled, CONFIG_FILE)
+    if err:
+        return 400, {"ok": False, "error": err}
+    restarted, msg = restart_teldrive()
+    text = "Saved. New uploads will be %s." % ("encrypted" if enabled else "stored without encryption")
+    if restarted:
+        text += " Teldrive restarted."
+    else:
+        text += " Teldrive did not restart: %s" % (msg or "start it again to apply")
+    return 200, {"ok": True, "enabled": enabled, "restarted": restarted, "message": text}
+
+
 def handle_first_run_setup(body):
     app_id = body.get("appId")
     app_hash = (body.get("appHash") or "").strip()
     db_url = (body.get("dbUrl") or "").strip()
-    if not app_id or not app_hash or not db_url:
-        return 400, {"ok": False, "error": "Telegram app ID, app hash, and database URL are required."}
+    db_mode = body.get("dbMode", "external")
+    if db_mode not in ("local", "external"):
+        return 400, {"ok": False, "error": "Choose a PostgreSQL database."}
+    if not app_id or not app_hash or (db_mode == "external" and not db_url):
+        return 400, {"ok": False, "error": "Enter the Telegram app ID and hash and the external database URL if selected."}
     try:
         db_url = normalize_db_url(db_url)
     except ValueError as e:
         return 400, {"ok": False, "error": str(e)}
-    if "default_query_exec_mode" not in db_url:
+    if db_mode == "external" and "default_query_exec_mode" not in db_url:
         sep = "&" if "?" in db_url else "?"
         db_url = db_url + sep + "sslmode=require&default_query_exec_mode=simple_protocol"
     try:
@@ -1035,11 +1065,32 @@ def handle_first_run_setup(body):
     except Exception:
         return 400, {"ok": False, "error": "App ID must be a number."}
     if os.path.exists(CONFIG_FILE):
-        return 400, {"ok": False, "error": "Config already exists. Delete it first for a fresh start."}
+        return 400, {"ok": False, "error": "Teldrive is already configured. Use Backups for recovery."}
+    if db_mode == "local":
+        engine = backup_engine_path()
+        if not engine:
+            return 400, {"ok": False, "error": "The local database setup helper is missing."}
+        try:
+            ready = subprocess.run(
+                [sys.executable, engine, "prepare-local"], capture_output=True, text=True,
+                timeout=120, env=dict(os.environ, TD_HOME=TD_HOME, TD_STATE=TD_STATE),
+            )
+            if ready.returncode:
+                message = ready.stderr.strip().splitlines()
+                return 400, {"ok": False, "error": message[-1] if message else "Local database setup failed."}
+            with open(os.path.join(TD_STATE, "pg_pass.txt"), encoding="utf-8") as handle:
+                password = urllib.parse.quote(handle.read().strip(), safe="")
+        except (OSError, subprocess.SubprocessError):
+            return 400, {"ok": False, "error": "Could not prepare local PostgreSQL. Check Homedroid and try again."}
+        db_url = "postgresql://teldrive:%s@127.0.0.1:5432/teldrive?sslmode=disable&default_query_exec_mode=simple_protocol" % password
     os.makedirs(os.path.dirname(CONFIG_FILE), mode=0o700, exist_ok=True)
     signing_key = secrets.token_hex(32)
     data_key = base64.b64encode(os.urandom(32)).decode("ascii")
     enc_key = base64.b64encode(os.urandom(32)).decode("ascii")
+    enc_req = body.get("encryptionRequired")
+    if enc_req is None:
+        enc_req = True
+    enc_req = bool(enc_req)
     config_text = """[http]
 address = "0.0.0.0:8090"
 
@@ -1065,13 +1116,28 @@ allowed-users = []
 [encryption]
 active-key-version = 1
 keys = { 1 = "%s" }
-""" % (db_url, app_id, app_hash, signing_key, data_key, enc_key)
+
+[uploads]
+encryption-required = %s
+""" % (db_url, app_id, app_hash, signing_key, data_key, enc_key,
+       "true" if enc_req else "false")
+    bot_token = (body.get("botToken") or "").strip()
+    chat_id = (body.get("chatId") or "").strip()
     tmp = CONFIG_FILE + ".tmp-first"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(config_text)
         os.chmod(tmp, 0o600)
         os.replace(tmp, CONFIG_FILE)
+        if bot_token and chat_id:
+            try:
+                os.makedirs(TD_STATE, mode=0o700, exist_ok=True)
+                conf = os.path.join(TD_STATE, "telegram.conf")
+                with open(conf, "w", encoding="utf-8") as f:
+                    f.write("bot_token=%s\nchat_id=%s\n" % (bot_token, chat_id))
+                os.chmod(conf, 0o600)
+            except Exception:
+                pass
     except Exception as e:
         try:
             os.remove(tmp)
@@ -1173,6 +1239,302 @@ def handle_telegram_save(body):
     except Exception as e:
         return 400, {"ok": False, "error": "Cannot write config: %s" % e}
     return 200, {"ok": True, "message": "Telegram config saved. Restart the bot or reboot."}
+
+# ---------- backups (backup-engine.py) ----------
+
+BACKUP_ENGINE_CANDIDATES = [
+    os.path.join(HERE, "backup-engine.py"),
+    os.path.join(TD_MODDIR, "backup-engine.py"),
+    "/data/adb/modules/teldrive-immich/backup-engine.py",
+]
+BACKUP_CONF = os.path.join(TD_STATE, "backup-config.json")
+BACKUP_STATUS = os.path.join(TD_STATE, "backup-status.json")
+BACKUP_BOOT_DIR = os.path.join(TD_HOME, "backups", "bootstrap")
+BACKUP_LOG_OUT = os.path.join(TD_STATE, "backup-output.log")
+BACKUP_JOB = {"proc": None, "kind": None}
+
+
+def backup_engine_path():
+    for c in BACKUP_ENGINE_CANDIDATES:
+        if os.path.isfile(c):
+            return c
+    return None
+
+
+def backup_cfg():
+    cfg = {"nightly": False, "hour": 3, "keep": 7, "destinations": ["bot"], "immich": True}
+    try:
+        with open(BACKUP_CONF, "r", encoding="utf-8") as f:
+            cfg.update(json.load(f) or {})
+    except Exception:
+        pass
+    if not isinstance(cfg.get("destinations"), list):
+        cfg["destinations"] = ["bot"]
+    return cfg
+
+
+def backup_status():
+    st = {"running": False, "ok": None, "message": "", "last_run": 0,
+          "last_date": "", "bootstrap": ""}
+    try:
+        with open(BACKUP_STATUS, "r", encoding="utf-8") as f:
+            st.update(json.load(f) or {})
+    except Exception:
+        pass
+    return st
+
+
+def backup_destinations():
+    dests = [{"id": "bot", "label": "Telegram bot chat (bootstrap file)"}]
+    try:
+        for a in load_accounts().get("accounts", []):
+            if a.get("rclone_remote"):
+                dests.append({"id": a["rclone_remote"],
+                              "label": "%s (%s)" % (a.get("label") or a.get("id") or a["rclone_remote"],
+                                                   a.get("role") or "account")})
+    except Exception:
+        pass
+    return dests
+
+
+def backup_bootstraps():
+    try:
+        return sorted([n for n in os.listdir(BACKUP_BOOT_DIR) if n.startswith("teldrive-bootstrap-")])
+    except Exception:
+        return []
+
+
+def handle_backup_get():
+    cfg = backup_cfg()
+    cfg.pop("bootstrap_password", None)
+    return 200, {
+        "ok": True,
+        "config": cfg,
+        "has_bootstrap_password": os.path.isfile(os.path.join(TD_STATE, "bootstrap-pass.txt")),
+        "status": backup_status(),
+        "destinations": backup_destinations(),
+        "bootstraps": backup_bootstraps(),
+        "engine": bool(backup_engine_path()),
+    }
+
+
+def handle_backup_save(body):
+    cfg = backup_cfg()
+    if "nightly" in body:
+        cfg["nightly"] = bool(body.get("nightly"))
+    if "immich" in body:
+        cfg["immich"] = bool(body.get("immich"))
+    if "online_db_url" in body:
+        cfg["online_db_url"] = str(body.get("online_db_url") or "").strip()
+    if "bootstrap_password" in body:
+        pw = str(body.get("bootstrap_password") or "").strip()
+        if pw:
+            try:
+                os.makedirs(TD_STATE, mode=0o700, exist_ok=True)
+                p = os.path.join(TD_STATE, "bootstrap-pass.txt")
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(pw)
+                os.chmod(p, 0o600)
+            except Exception as e:
+                return 400, {"ok": False, "error": "Cannot save bootstrap password: %s" % e}
+    if "hour" in body:
+        try:
+            h = int(body.get("hour"))
+            if h < 0 or h > 23:
+                raise ValueError
+            cfg["hour"] = h
+        except Exception:
+            return 400, {"ok": False, "error": "Hour must be 0 to 23."}
+    if "keep" in body:
+        try:
+            k = int(body.get("keep"))
+            if k < 1 or k > 60:
+                raise ValueError
+            cfg["keep"] = k
+        except Exception:
+            return 400, {"ok": False, "error": "Keep must be 1 to 60."}
+    if "destinations" in body:
+        allowed = {d["id"] for d in backup_destinations()}
+        dests = [str(d) for d in (body.get("destinations") or []) if str(d) in allowed]
+        if not dests:
+            return 400, {"ok": False, "error": "Pick at least one destination."}
+        cfg["destinations"] = dests
+        if "bot" in dests:
+            pw = str(body.get("bootstrap_password") or "").strip()
+            if not pw and not os.path.isfile(os.path.join(TD_STATE, "bootstrap-pass.txt")):
+                return 400, {"ok": False, "error": "Set a bootstrap password before backing up to the Telegram bot."}
+        if "online_db_url" in body and str(body.get("online_db_url") or "").strip():
+            pw = str(body.get("bootstrap_password") or "").strip()
+            if not pw and not os.path.isfile(os.path.join(TD_STATE, "bootstrap-pass.txt")):
+                return 400, {"ok": False, "error": "Set a bootstrap password for the online bootstrap."}
+    os.makedirs(TD_STATE, mode=0o700, exist_ok=True)
+    tmp = BACKUP_CONF + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, BACKUP_CONF)
+    return 200, {"ok": True, "config": cfg}
+
+
+def _spawn_backup(args, kind):
+    eng = backup_engine_path()
+    if not eng:
+        return 400, {"ok": False, "error": "backup-engine.py is not installed."}
+    proc = BACKUP_JOB.get("proc")
+    if proc is not None and proc.poll() is None:
+        return 200, {"ok": True, "running": True, "message": "A backup job is already running."}
+    env = dict(os.environ)
+    env["TD_HOME"] = TD_HOME
+    env["TD_STATE"] = TD_STATE
+    env["TD_CONFIG"] = CONFIG_FILE
+    env["TD_ACCOUNTS"] = ACCOUNTS_FILE
+    env["TD_RCONF"] = RCLONE_CONF
+    env["IMMICH_STORAGE"] = IMMICH_STORAGE
+    os.makedirs(TD_STATE, mode=0o700, exist_ok=True)
+    try:
+        logf = open(BACKUP_LOG_OUT, "w", encoding="utf-8")
+    except Exception as e:
+        return 400, {"ok": False, "error": "Cannot open log: %s" % e}
+    try:
+        p = subprocess.Popen([sys.executable, eng] + args, stdout=logf,
+                             stderr=subprocess.STDOUT, env=env)
+    except Exception as e:
+        logf.close()
+        return 400, {"ok": False, "error": "backup engine did not start: %s" % e}
+    logf.close()
+    BACKUP_JOB["proc"] = p
+    BACKUP_JOB["kind"] = kind
+    return 200, {"ok": True, "started": True, "kind": kind}
+
+
+def handle_backup_run():
+    return _spawn_backup(["run"], "run")
+
+
+BOOTSTRAP_MAGIC = b"TDB1"
+
+def _xor_stream_backup(data, key, nonce):
+    out = bytearray()
+    off = 0
+    total = len(data)
+    ch_size = 4 * 1024 * 1024
+    while off < total:
+        chunk = data[off:off + ch_size]
+        n = len(chunk)
+        ks = bytearray()
+        ctr = off // 32
+        while len(ks) < n:
+            ks += hashlib.sha256(key + nonce + ctr.to_bytes(8, "big")).digest()
+            ctr += 1
+        ks = bytes(ks[:n])
+        x = int.from_bytes(chunk, "big") ^ int.from_bytes(ks, "big")
+        out += x.to_bytes(n, "big")
+        off += n
+    return bytes(out)
+
+def _derive_bootstrap_key(password):
+    return hashlib.sha256((password or "").encode("utf-8")).digest()
+
+def decrypt_bootstrap_bytes(blob, password):
+    if len(blob) < 52 or blob[:4] != BOOTSTRAP_MAGIC:
+        raise ValueError("not an encrypted bootstrap")
+    key = _derive_bootstrap_key(password)
+    nonce = blob[4:20]
+    tag = blob[20:52]
+    cipher = blob[52:]
+    want = hmac.new(key, BOOTSTRAP_MAGIC + nonce + cipher, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, want):
+        raise ValueError("wrong password or corrupt bootstrap")
+    return _xor_stream_backup(cipher, key, nonce)
+
+def read_restore_bootstrap(body):
+    boot = body.get("bootstrap")
+    if isinstance(body.get("bootstrapEnc"), str):
+        try:
+            raw = base64.b64decode(body.get("bootstrapEnc"))
+        except Exception:
+            return 400, {"ok": False, "error": "Bad encrypted bootstrap data."}
+        pw = str(body.get("password") or "").strip()
+        try:
+            dec = decrypt_bootstrap_bytes(raw, pw)
+        except Exception as e:
+            return 400, {"ok": False, "error": str(e)}
+        try:
+            boot = json.loads(dec.decode("utf-8"))
+        except Exception:
+            return 400, {"ok": False, "error": "Decrypted file is not valid JSON."}
+    if not isinstance(boot, dict):
+        return 400, {"ok": False, "error": "Upload a bootstrap JSON file."}
+    if boot.get("format") != "teldrive-backup-bootstrap/1":
+        return 400, {"ok": False, "error": "Not a Teldrive bootstrap file."}
+    return 200, boot
+
+
+def handle_backup_inspect(body):
+    status, boot = read_restore_bootstrap(body)
+    if status != 200:
+        return status, boot
+    sources = []
+    if boot.get("parts"):
+        sources.append({"id": "bot", "label": "Telegram bot", "available": True})
+    configured = {d["id"]: d["label"] for d in backup_destinations()}
+    indexes = boot.get("drive_indexes") or {}
+    for drive in boot.get("destinations") or []:
+        if isinstance(drive, str) and drive != "bot":
+            sources.append({"id": drive, "label": configured.get(drive, drive),
+                            "available": drive in indexes or (drive in configured and config_exists())})
+    return 200, {"ok": True, "sources": sources,
+                 "hasImmich": "immich.sql.gz.enc" in (boot.get("files") or {})}
+
+
+def handle_backup_restore(body):
+    options = ["--with-immich"] if body.get("withImmich") else []
+    if body.get("fromDrive"):
+        remote = str(body.get("fromDrive") or "").strip()
+        if remote not in {d["id"] for d in backup_destinations()} or remote == "bot":
+            return 400, {"ok": False, "error": "Unknown drive."}
+        return _spawn_backup(["restore", "--from-drive", remote] + options, "restore")
+    if body.get("fromOnline"):
+        return _spawn_backup(["restore", "--from-online"] + options, "restore")
+    status, boot = read_restore_bootstrap(body)
+    if status != 200:
+        return status, boot
+    source = body.get("source", "bot")
+    if source != "bot":
+        allowed = {d["id"] for d in backup_destinations()}
+        indexes = boot.get("drive_indexes") or {}
+        if (not isinstance(source, str) or source not in (boot.get("destinations") or [])
+                or (source not in indexes and (not config_exists() or source not in allowed))):
+            return 400, {"ok": False, "error": "Connect the saved backup drive before restoring from it."}
+        options += ["--bundle-drive", source]
+    elif not boot.get("parts"):
+        return 400, {"ok": False, "error": "This bootstrap file has no backup parts."}
+    os.makedirs(TD_STATE, mode=0o700, exist_ok=True)
+    fd, path = tempfile.mkstemp(prefix="uploaded-bootstrap-", suffix=".json", dir=TD_STATE)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(boot, f)
+    code, result = _spawn_backup(["restore", "--from", path, "--uploaded"] + options, "restore")
+    if not result.get("started"):
+        os.unlink(path)
+    return code, result
+
+
+def handle_backup_job_status():
+    st = backup_status()
+    proc = BACKUP_JOB.get("proc")
+    running = proc is not None and proc.poll() is None
+    if proc is None and st.get("running"):
+        running = True
+    out = ""
+    try:
+        with open(BACKUP_LOG_OUT, "r", encoding="utf-8", errors="replace") as f:
+            out = f.read()
+    except Exception:
+        out = ""
+    if len(out) > 8000:
+        out = out[-8000:]
+    return 200, {"running": running, "status": st, "output": out}
+
 
 def handle_unlock_cred_save(body):
     """Save unlock credential (pattern/pin/password) to TD_STATE for auto-unlock."""
@@ -1565,8 +1927,8 @@ def handle_auth_status(session):
     }
 
 
-def handle_auth_setup(body):
-    if os.path.isfile(AUTH_FILE) or _read_auth() is not None:
+def handle_auth_setup(body, reset=False):
+    if not reset and (os.path.isfile(AUTH_FILE) or _read_auth() is not None):
         return 400, {"ok": False, "error": "Wizard login already exists. Log in instead."}, {}
     username = (body.get("username") or "").strip()
     password = body.get("password") or ""
@@ -1578,6 +1940,8 @@ def handle_auth_setup(body):
         _write_auth(username, password)
     except Exception as e:
         return 400, {"ok": False, "error": "Cannot save wizard login: %s" % e}, {}
+    if reset:
+        SESSIONS.clear()
     token = _new_session(username)
     return 200, {"ok": True, "username": username}, _cookie_header(token)
 
@@ -1720,7 +2084,9 @@ class Handler(BaseHTTPRequestHandler):
     def _body(self):
         try:
             n = int(self.headers.get("Content-Length") or 0)
-            if n <= 0 or n > 100000:
+            path = self.path.split("?", 1)[0]
+            limit = 8 * 1024 * 1024 if path in ("/api/backup/inspect", "/api/backup/restore") else 100000
+            if n <= 0 or n > limit:
                 return {}
             return json.loads(self.rfile.read(n).decode("utf-8"))
         except Exception:
@@ -1729,13 +2095,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         try:
-            if not wizard_open():
+            if not wizard_open(self._local_wizard()):
                 return self._send(403, "Wizard is closed. Send /wizardlink in Telegram to open it for 30 min.", "text/plain; charset=utf-8")
             if path in ("/", "/index.html", "/wizard.html"):
                 with open(os.path.join(HERE, "wizard.html"), "rb") as f:
                     return self._send(200, f.read(), "text/html; charset=utf-8")
             if path == "/api/auth/status":
                 code, payload = handle_auth_status(self._session())
+                payload["localReset"] = self._local_wizard()
                 return self._send(code, payload)
             if path.startswith("/api/"):
                 sess = self._session()
@@ -1762,6 +2129,29 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/telegram":
                 code, payload = handle_telegram_get()
                 return self._send(code, payload)
+            if path == "/api/backup":
+                code, payload = handle_backup_get()
+                return self._send(code, payload)
+            if path == "/api/encryption":
+                code, payload = handle_encryption_get()
+                return self._send(code, payload)
+            if path == "/api/backup/status":
+                code, payload = handle_backup_job_status()
+                return self._send(code, payload)
+            if path == "/api/backup/bootstrap":
+                qs = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+                date = (qs.get("date") or [""])[0]
+                name = "teldrive-bootstrap-%s" % date if re.fullmatch(r"[0-9]{8}", date) else "latest"
+                candidates = [os.path.join(BACKUP_BOOT_DIR, name + extension) for extension in (".json", ".enc")]
+                src = max((candidate for candidate in candidates if os.path.isfile(candidate)),
+                          key=os.path.getmtime, default=None)
+                if not src:
+                    return self._send(404, {"ok": False, "error": "No bootstrap file yet. Run a backup first."})
+                with open(src, "rb") as f:
+                    data = f.read()
+                extension = os.path.splitext(src)[1]
+                return self._send(200, data, "application/octet-stream", headers={
+                    "Content-Disposition": 'attachment; filename="teldrive-bootstrap%s"' % extension})
             if path == "/api/binaries":
                 return self._send(200, binary_status())
             if path == "/api/unlock-page":
@@ -1780,14 +2170,25 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self._send(500, {"ok": False, "error": "server error: " + str(e)})
 
+    def _local_wizard(self):
+        host = self.headers.get("Host", "").partition(":")[0]
+        return self.client_address[0] == "127.0.0.1" and host == "127.0.0.1"
+
     def do_POST(self):
         path = self.path.split("?")[0]
         try:
-            if not wizard_open():
+            if not wizard_open(self._local_wizard()):
                 return self._send(403, "Wizard is closed. Send /wizardlink in Telegram to open it for 30 min.", "text/plain; charset=utf-8")
             body = self._body()
             if path == "/api/auth/setup":
-                code, payload, hdrs = handle_auth_setup(body)
+                with SETUP_LOCK:
+                    code, payload, hdrs = handle_auth_setup(body)
+                return self._send(code, payload, headers=hdrs)
+            if path == "/api/auth/reset":
+                if not self._local_wizard() or self.headers.get_content_type() != "application/json":
+                    return self._send(403, {"ok": False, "error": "Reset is available only at 127.0.0.1 on the phone."})
+                with SETUP_LOCK:
+                    code, payload, hdrs = handle_auth_setup(body, reset=True)
                 return self._send(code, payload, headers=hdrs)
             if path == "/api/auth/login":
                 code, payload, hdrs = handle_auth_login(body)
@@ -1821,13 +2222,24 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/supabase/restore":
                 code, payload = handle_supabase_restore(body)
             elif path == "/api/first-run":
-                code, payload = handle_first_run_setup(body)
+                with SETUP_LOCK:
+                    code, payload = handle_first_run_setup(body)
             elif path == "/api/logout":
                 code, payload = handle_logout()
             elif path == "/api/install-binary":
                 code, payload = handle_install_binary(body)
             elif path == "/api/telegram":
                 code, payload = handle_telegram_save(body)
+            elif path == "/api/encryption":
+                code, payload = handle_encryption_save(body)
+            elif path == "/api/backup/config":
+                code, payload = handle_backup_save(body)
+            elif path == "/api/backup/run":
+                code, payload = handle_backup_run()
+            elif path == "/api/backup/restore":
+                code, payload = handle_backup_restore(body)
+            elif path == "/api/backup/inspect":
+                code, payload = handle_backup_inspect(body)
             elif path == "/api/unlock-cred":
                 code, payload = handle_unlock_cred_save(body)
             elif path == "/api/unlock-cred/clear":

@@ -9,6 +9,8 @@ import os, sys, time, json, subprocess, base64, hashlib, hmac
 
 TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
 TD_STATE = os.environ.get("TD_STATE", os.path.join(TD_HOME, ".state"))
+TD_CONFIG = os.environ.get("TD_CONFIG", os.path.join(TD_HOME, ".teldrive", "config.toml"))
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import telegram_common as tg
 
@@ -18,6 +20,8 @@ SUP_LOG = "/data/adb/modules/teldrive-immich/supervisor.log"
 WATCH_LOG = os.path.join(TD_HOME, "media-watch.log")
 MOVER_LOG = os.path.join(TD_HOME, "immich-teldrive-mover.log")
 MOVER_SIZES_FILE = os.path.join(TD_STATE, "mover-sizes.json")
+BACKUP_SIZES_FILE = os.path.join(TD_STATE, "mover-backup-sizes.json")
+BACKUP_STAMP_FILE = os.path.join(TD_HOME, ".immich-teldrive-backup.stamp")
 CONFIRM_FILE = os.path.join(TD_STATE, "pending-confirm.json")
 
 RESTART_TIMES_FILE = os.path.join(TD_STATE, "restart-times.json")
@@ -506,6 +510,8 @@ def help_text():
         "/digest - send digest now",
         "/sendlog - send log files",
         "/wizard - open wizard link for 30 min",
+        "/backup - backup status and controls",
+        "/encryption - turn new upload encryption on/off",
         "/restart - restart Immich (confirm)",
         "/repair - run repair (confirm)",
         "/update - check latest version",
@@ -896,7 +902,7 @@ def mover_text():
     # Backup accounts: show size and last copy result per split.
     _backup_sizes = {}
     try:
-        _bs = json.load(open(os.path.join(TD_STATE, "mover-backup-sizes.json")))
+        _bs = json.load(open(BACKUP_SIZES_FILE))
         if isinstance(_bs.get("bytes"), dict):
             _backup_sizes = _bs["bytes"]
     except Exception:
@@ -934,7 +940,75 @@ def mover_text():
                 lines.append("Backup %s (%s): no copy logged yet" % (label, remote))
     except Exception:
         pass
+    # Last backup run timestamp.
+    try:
+        stamp = float(open(BACKUP_STAMP_FILE).read().strip())
+        lines.append("Last backup started: %s" % time.strftime("%Y-%m-%d %H:%M", time.localtime(stamp)))
+    except Exception:
+        pass
     return "\n".join(lines)
+
+
+
+def mover_menu():
+    return {"inline_keyboard": [
+        [{"text": "Refresh sizes", "callback_data": "refresh_sizes"}],
+        [{"text": "Back", "callback_data": "menu"}],
+    ]}
+
+
+def _refresh_sizes():
+    try:
+        p = os.path.join(TD_HOME, "accounts.json")
+        if not os.path.isfile(p):
+            p = "/data/adb/modules/teldrive-immich/accounts.json"
+        dacc = json.load(open(p))
+    except Exception:
+        return "Could not read accounts.json"
+    rclone_bin = os.environ.get("TD_RCLONE") or os.path.join(TD_HOME, "bin", "rclone")
+    conf = os.environ.get("TD_RCONF") or os.path.join(TD_HOME, "etc", "rclone.conf")
+    split_bytes = {}
+    split_remotes = []
+    backup_remotes = []
+    for a in dacc.get("accounts", []):
+        rem = a.get("rclone_remote")
+        if not rem:
+            continue
+        if a.get("role") == "split":
+            mount = a.get("mount") or rem
+            split_remotes.append((mount, rem))
+        elif a.get("role") == "backup":
+            backup_remotes.append(rem)
+    for mount, remote in split_remotes:
+        try:
+            out = subprocess.check_output(
+                [rclone_bin, "--config", conf, "size", "--json", remote + ":"],
+                stderr=subprocess.DEVNULL, timeout=120)
+            split_bytes[mount] = int(json.loads(out).get("bytes") or 0)
+        except Exception:
+            split_bytes[mount] = 0
+    try:
+        os.makedirs(TD_STATE, exist_ok=True)
+        with open(MOVER_SIZES_FILE, "w") as f:
+            json.dump({"ts": time.time(), "bytes": split_bytes}, f)
+    except Exception:
+        pass
+    backup_bytes = {}
+    for remote in backup_remotes:
+        try:
+            out = subprocess.check_output(
+                [rclone_bin, "--config", conf, "size", "--json", remote + ":"],
+                stderr=subprocess.DEVNULL, timeout=120)
+            backup_bytes[remote] = int(json.loads(out).get("bytes") or 0)
+        except Exception:
+            backup_bytes[remote] = 0
+    try:
+        os.makedirs(TD_STATE, exist_ok=True)
+        with open(BACKUP_SIZES_FILE, "w") as f:
+            json.dump({"ts": time.time(), "bytes": backup_bytes}, f)
+    except Exception:
+        pass
+    return "Sizes refreshed."
 
 
 def _local_version():
@@ -1228,6 +1302,205 @@ def maybe_send_digest():
         pass
 
 
+# ---------- backups ----------
+BACKUP_CONF = os.path.join(TD_STATE, "backup-config.json")
+BACKUP_STATUS = os.path.join(TD_STATE, "backup-status.json")
+BACKUP_LATEST = os.path.join(TD_HOME, "backups", "bootstrap", "latest.json")
+
+
+def bk_engine():
+    for c in (os.path.join("/data/adb/modules/teldrive-immich", "backup-engine.py"),
+              os.path.join(TD_HOME, "backup-engine.py")):
+        if os.path.isfile(c):
+            return c
+    return None
+
+
+def bk_load_cfg():
+    cfg = {"nightly": False, "hour": 3, "keep": 7, "destinations": ["bot"], "immich": True}
+    try:
+        cfg.update(json.load(open(BACKUP_CONF)) or {})
+    except Exception:
+        pass
+    if not isinstance(cfg.get("destinations"), list):
+        cfg["destinations"] = ["bot"]
+    return cfg
+
+
+def bk_save_cfg(cfg):
+    os.makedirs(TD_STATE, exist_ok=True)
+    tmp = BACKUP_CONF + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, BACKUP_CONF)
+
+
+def bk_status():
+    st = {"running": False, "ok": None, "message": "", "last_run": 0,
+          "last_date": "", "bootstrap": ""}
+    try:
+        st.update(json.load(open(BACKUP_STATUS)) or {})
+    except Exception:
+        pass
+    return st
+
+
+def bk_destinations():
+    dests = [("bot", "Telegram bot chat (bootstrap)")]
+    try:
+        d = json.load(open(os.path.join(TD_HOME, "accounts.json")))
+        for a in d.get("accounts", []):
+            if a.get("role") == "backup" and a.get("rclone_remote"):
+                dests.append((a["rclone_remote"],
+                              "%s (backup account)" % (a.get("label") or a.get("id") or a["rclone_remote"])))
+    except Exception:
+        pass
+    return dests
+
+
+def enc_enabled():
+    return tg.read_upload_encryption(TD_CONFIG)
+
+
+def enc_has_key():
+    return tg.config_has_encryption_key(TD_CONFIG)
+
+
+def enc_set(enabled):
+    return tg.set_upload_encryption(enabled, TD_CONFIG)
+
+
+def enc_restart_teldrive():
+    # Stop Teldrive; the supervisor starts it again in about 1 minute.
+    try:
+        pid = int(open(os.path.join(TD_STATE, "teldrive.pid")).read().strip())
+        cmd = open("/proc/%d/cmdline" % pid, "rb").read()
+        if b"teldrive" not in cmd:
+            return "Teldrive pid file is not Teldrive."
+        os.kill(pid, 15)
+        return None
+    except Exception as e:
+        return "Could not stop Teldrive: %s" % e
+
+
+def enc_text():
+    on = enc_enabled()
+    return ("New upload encryption: %s\n"
+            "When ON, new uploads are encrypted in Telegram. Old files are not changed.\n"
+            "Changing this restarts Teldrive (about 1 minute)." % ("ON" if on else "OFF"))
+
+
+def enc_menu():
+    on = enc_enabled()
+    return {"inline_keyboard": [
+        [{"text": "Turn " + ("OFF" if on else "ON"), "callback_data": "enc_toggle"}],
+        [{"text": "Back", "callback_data": "menu"}],
+    ]}
+
+
+def backup_text():
+    cfg = bk_load_cfg()
+    st = bk_status()
+    lines = ["Backups: %s" % (("ON (nightly at %02d:00)" % int(cfg.get("hour", 3)))
+                              if cfg.get("nightly") else "OFF")]
+    lines.append("Destinations: " + (", ".join(cfg.get("destinations") or []) or "none"))
+    lines.append("Keep: %d" % int(cfg.get("keep", 7)))
+    lines.append("Immich database: " + ("yes" if cfg.get("immich", True) else "no"))
+    if st.get("last_run"):
+        lines.append("Last run: %s - %s" % (
+            time.strftime("%Y-%m-%d %H:%M", time.localtime(st["last_run"])),
+            st.get("message", "")))
+    else:
+        lines.append("No backup yet.")
+    if st.get("running"):
+        lines.append("A backup job is running now.")
+    return "\n".join(lines)
+
+
+def backup_menu():
+    cfg = bk_load_cfg()
+    rows = []
+    rows.append([{"text": "Turn nightly " + ("OFF" if cfg.get("nightly") else "ON"),
+                  "callback_data": "bkp_nightly"}])
+    rows.append([{"text": "Back up now", "callback_data": "bkp_run"},
+                 {"text": "Refresh", "callback_data": "backup"}])
+    for did, label in bk_destinations():
+        on = did in (cfg.get("destinations") or [])
+        rows.append([{"text": ("%s %s" % ("[x]" if on else "[ ]", label)),
+                      "callback_data": "bkp_dest:" + did}])
+    h = int(cfg.get("hour", 3))
+    rows.append([{"text": "Hour -1", "callback_data": "bkp_hour:-1"},
+                 {"text": "%02d:00" % h, "callback_data": "backup"},
+                 {"text": "Hour +1", "callback_data": "bkp_hour:1"}])
+    rows.append([{"text": "Restore latest (confirm)", "callback_data": "bkp_restore"}])
+    rows.append([{"text": "Back", "callback_data": "menu"}])
+    return {"inline_keyboard": rows}
+
+
+def bk_start(kind="run", extra=None):
+    eng = bk_engine()
+    if not eng:
+        return "backup-engine.py not installed."
+    st = bk_status()
+    if st.get("running"):
+        return "A backup or restore is already running."
+    try:
+        lf = open(os.path.join(TD_STATE, "backup-output.log"), "w")
+        subprocess.Popen([sys.executable, eng, kind] + (extra or []),
+                         stdout=lf, stderr=subprocess.STDOUT)
+        lf.close()
+        return None
+    except Exception as e:
+        return "Backup did not start: %s" % e
+
+
+def bk_toggle_nightly():
+    cfg = bk_load_cfg()
+    cfg["nightly"] = not cfg.get("nightly")
+    bk_save_cfg(cfg)
+
+
+def bk_toggle_dest(did):
+    cfg = bk_load_cfg()
+    allowed = [d[0] for d in bk_destinations()]
+    if did not in allowed:
+        return
+    ds = cfg.get("destinations") or []
+    if did in ds:
+        if len(ds) == 1:
+            return
+        ds.remove(did)
+    else:
+        ds.append(did)
+    cfg["destinations"] = ds
+    bk_save_cfg(cfg)
+
+
+def bk_adjust_hour(delta):
+    cfg = bk_load_cfg()
+    cfg["hour"] = (int(cfg.get("hour", 3)) + delta) % 24
+    bk_save_cfg(cfg)
+
+
+def bk_maybe_nightly():
+    cfg = bk_load_cfg()
+    if not cfg.get("nightly"):
+        return
+    now = time.localtime()
+    if now.tm_hour != int(cfg.get("hour", 3)):
+        return
+    st = bk_status()
+    today = time.strftime("%Y%m%d")
+    if st.get("last_date") == today or st.get("running"):
+        return
+    err = bk_start("run")
+    if err:
+        log("nightly backup not started: %s" % err)
+    else:
+        log("nightly backup started")
+
+
 def handle_command(chat_id, text, message_id):
     text = (text or "").strip()
     cmd = text.split()[0].lower() if text else ""
@@ -1268,7 +1541,29 @@ def handle_command(chat_id, text, message_id):
         return
 
     if cmd == "/mover":
-        tg.send_message(mover_text(), reply_markup=tg.back_main())
+        tg.send_message(mover_text(), reply_markup=mover_menu())
+        return
+
+    if cmd == "/backup":
+        tg.send_message(backup_text(), reply_markup=backup_menu())
+        return
+
+    if cmd == "/backuprestore":
+        c = load_confirm()
+        if c and c.get("action") == "bkp_restore":
+            clear_confirm()
+            paths = [BACKUP_LATEST, os.path.splitext(BACKUP_LATEST)[0] + ".enc"]
+            bootstrap = max((path for path in paths if os.path.isfile(path)),
+                            key=os.path.getmtime, default=None)
+            if not bootstrap:
+                tg.send_message("No bootstrap file on the phone.", reply_markup=tg.back_main())
+                return
+            err = bk_start("restore", ["--from", bootstrap])
+            tg.send_message(err or "Restore started. Teldrive restarts in about 1 minute.",
+                            reply_markup=tg.back_main())
+            return
+        set_confirm("bkp_restore")
+        tg.send_message("Reply /backuprestore again within 60s to restore the latest backup. This overwrites the database.")
         return
 
     if cmd == "/digesttime":
@@ -1328,6 +1623,10 @@ def handle_command(chat_id, text, message_id):
             for f in (p, p + ".old"):
                 if os.path.isfile(f):
                     tg.send_document(f, caption=os.path.basename(f))
+        return
+
+    if cmd == "/encryption":
+        tg.send_message(enc_text(), reply_markup=enc_menu())
         return
 
     if cmd == "/validate":
@@ -1444,7 +1743,10 @@ def handle_callback(chat_id, cb):
                                    [{"text": "Back", "callback_data": "menu"}]]}
         show(mid, note + ": " + url, kb)
     elif data == "mover":
-        show(mid, mover_text(), tg.back_main())
+        show(mid, mover_text(), mover_menu())
+    elif data == "refresh_sizes":
+        tg.send_message(_refresh_sizes())
+        show(mid, mover_text(), mover_menu())
     elif data == "update":
         msg, kb = update_reply(True)
         show(mid, msg, kb or tg.back_main())
@@ -1469,6 +1771,41 @@ def handle_callback(chat_id, cb):
             show(mid, "Digest time set to %02d:00\nPick an hour:" % h, digesttime_menu())
         except Exception as e:
             show(mid, "Could not save digest time: %s" % e, digesttime_menu())
+    elif data == "enc":
+        show(mid, enc_text(), enc_menu())
+    elif data == "enc_toggle":
+        want = not enc_enabled()
+        if want and not enc_has_key():
+            show(mid, "No encryption key in the Teldrive config. Restore your config keys first.\n\n" + enc_text(), enc_menu())
+        else:
+            err = enc_set(want)
+            if err:
+                show(mid, err + "\n\n" + enc_text(), enc_menu())
+            else:
+                rerr = enc_restart_teldrive()
+                note = "Saved. New uploads will be %s." % ("encrypted" if want else "stored without encryption")
+                note += " Teldrive is restarting (about 1 minute)." if not rerr else " " + rerr
+                show(mid, note + "\n\n" + enc_text(), enc_menu())
+    elif data == "backup":
+        show(mid, backup_text(), backup_menu())
+    elif data == "bkp_nightly":
+        bk_toggle_nightly()
+        show(mid, backup_text(), backup_menu())
+    elif data == "bkp_run":
+        err = bk_start("run")
+        show(mid, (err or "Backup started.") + "\n\n" + backup_text(), backup_menu())
+    elif data.startswith("bkp_dest:"):
+        bk_toggle_dest(data.split(":", 1)[1])
+        show(mid, backup_text(), backup_menu())
+    elif data.startswith("bkp_hour:"):
+        try:
+            bk_adjust_hour(int(data.split(":", 1)[1]))
+        except Exception:
+            pass
+        show(mid, backup_text(), backup_menu())
+    elif data == "bkp_restore":
+        set_confirm("bkp_restore")
+        tg.send_message("Reply /backuprestore again within 60s to restore the latest backup. This overwrites the database.")
     elif data == "menu":
         show(mid, "Menu", tg.main_menu())
     elif data == "digest":
@@ -1580,6 +1917,7 @@ def main():
             _poll_to = 5 if (not _startup_sent) else 20
             updates = tg.get_updates(token, offset=offset, timeout=_poll_to)
             maybe_send_digest()
+            bk_maybe_nightly()
             # Check mount health every 5 minutes.
             if time.time() - last_mount_check > 300:
                 last_mount_check = time.time()

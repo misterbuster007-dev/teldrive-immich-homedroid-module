@@ -10,9 +10,9 @@ and for releases are in `ENVIRONMENT.md`.
   accounts with rclone, and moves Immich photos there. Code is in
   `teldrive-module-zip/`.
 - Teldrive keeps its file index in a Postgres database. It now runs on the
-  phone (Termux Postgres on 127.0.0.1:5433); Supabase is kept only as a
-  backup copy. File chunks stay in Telegram. The index is needed to see
-  files: without it the Telegram channel is only chunks.
+  phone in Homedroid Postgres (127.0.0.1:5432, database teldrive); Supabase
+  is kept only as a backup copy. File chunks stay in Telegram. The index is
+  needed to see files: without it the Telegram channel is only chunks.
 - Roles: split accounts (`teldrive-a`, `teldrive-b`) store files and are
   mounted into Immich storage. The backup account (`teldrive-c`) gets a copy
   of all split files; it is not mounted on the phone.
@@ -82,10 +82,69 @@ this command:
 - Python, node: run in WSL. Build: `python3 build_zip.py` in WSL.
 - Releases: see `ENVIRONMENT.md` (GitHub token from `git credential fill`,
   never print it; bump `module.prop` version; upload asset; check digest).
-- Latest release in this session: v0.2.61.
+- Release source is v0.2.64. The clean Magisk restore used the test ZIP
+  prepared before the version bump.
+
+## Backups (backup-engine.py, wizard "3b. Backups", bot "Backups")
+
+- Local setup and restore use Homedroid PostgreSQL. Install and start
+  Immich in Homedroid first so its PostgreSQL image and server are ready.
+  The module uses PostgreSQL tools from that image when available.
+- `backup-engine.py` builds one dated bundle: encrypted `teldrive.sql.gz.enc`,
+  encrypted `immich.sql.gz.enc`, encrypted `configs.tar.gz.enc` (config.toml,
+  accounts.json, rclone.conf, symlinks.json, info.json).
+- Destinations are chosen in the wizard or bot: `bot` (Telegram bot chat,
+  parts <= 15 MiB) and/or a backup rclone remote (e.g. `teldrive-c`).
+- After each run it writes a small bootstrap file:
+  `/data/adb/teldrive-immich/backups/bootstrap/teldrive-bootstrap-<date>.json`
+  (and `latest.json`). It holds the Teldrive config keys, the backup key and
+  the Telegram file ids. Keep it outside the phone. Never print its contents.
+- Wizard: backup settings (nightly on/off, hour, keep, destinations, Immich
+  on/off), "Back up now", "Download bootstrap file", and "Restore from a
+  bootstrap file" (upload the JSON; optional Immich DB restore).
+- Bot: `/backup` menu (nightly on/off, hour -1/+1, destination toggles,
+  "Back up now", "Restore latest" with `/backuprestore` confirm). The bot
+  loop starts the nightly run at the chosen hour if last_date != today.
+- Restore needs the bootstrap file: it downloads parts through the Telegram
+  bot API, decrypts, sets the teldrive role and creates/extensions if missing,
+  restores the teldrive DB as the `postgres` superuser (dumps hold postgres
+  owned objects), writes config files, restores Immich links, and stops
+  Teldrive so the supervisor restarts it. Immich DB restore is optional
+  (`--with-immich`). Restore drops `SET transaction_timeout` lines because
+  pg_dump 18 writes them but the phone server is 14.
+- Restore was tested to a scratch DB (teldrive + immich, 20261227 bundle):
+  rc=0, 40 tables / 9038 symlinks, teldrive role can read, live DB untouched.
+  The clean Magisk reinstall restored 39,783 active Teldrive file records
+  and 9,054 Immich assets through the wizard using Homedroid PostgreSQL 14.
+  Both split mounts were readable as the Immich UID. Fresh KernelSU
+  installation and empty-device Telegram sign-in are still unverified.
+
+## Daily database backup (pg_backup.sh)
+
+- Local-only dumps to `/data/adb/teldrive-immich/backups/pg/` (no upload).
+  The installed v0.2.62 supervisor has a phone-only daily schedule. The PC
+  supervisor now also runs the helper daily when installed, recording the
+  date after a successful exit so failures can retry.
+- Immich database: always dumped if `immich_db_pass.txt` exists (port 5432,
+  Homedroid Postgres).
+- Teldrive database: dumped only if `pg_pass.txt` exists (port 5432, teldrive role).
+  This file exists only when Teldrive uses a local Postgres (Termux or Homedroid).
+  Supabase users do not have this file, so no Teldrive dump is made. They rely
+  on Supabase as their backup.
+
+## Backup roles
+
+- Phone local Postgres = main index and config.
+- Supabase or any online Postgres = off-phone copy of the bootstrap (and a small index copy if needed). Small traffic only.
+- Teldrive drives = bulk files.
+- Telegram bot = optional bootstrap copy.
 
 ## Hard rules
 
+- STOP AND ASK before any design choice, any choice not discussed with the
+  user, any live phone change, any file copy to the phone, and any restart.
+  If a step takes more than a few minutes, stop and report. Do not work
+  silently for 30+ minutes. The user checks progress often.
 - Never print secrets: keys, tokens, passwords, `config.toml` values,
   `accounts.json` keys, rclone config keys. Redact before showing config.
 - Do not delete the PC VFS cache, do not stop rclone mounts/upload, do not
@@ -136,11 +195,12 @@ this command:
   or `teldrive-b` where the target exists. All 9,062 symlinks fixed;
   verification: 0 stale targets. Leftover old empty dirs still exist.
 - Immich integrity report showed Missing Files 9050, Checksum Mismatch 6419
-  (because links were unreadable/pointing wrong).
+  (because links were unreadable/pointing wrong). Checksum mismatch is now 0;
+  missing-file reports dropped to 0 after the re-check.
 
 ## Reboot and unlock
 
-- After a phone reboot, Termux Postgres lives in credential-encrypted
+- After a phone reboot, Homedroid Postgres lives in credential-encrypted
   storage. The phone must be unlocked once before Postgres, Teldrive, the
   rclone mounts, and the PC drives (T:, U:, V:) work. The supervisor
   retries Postgres every 60 seconds, so they come up about one minute after
