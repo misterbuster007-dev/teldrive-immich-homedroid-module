@@ -90,12 +90,42 @@
   </section>
 
   <div id="app" class="hidden">
+  <form id="driveReauth" class="hidden">
+    <h3>Sign in to the backup drive</h3>
+    <p id="driveReauthHint"></p>
+    <label id="driveReauthPhone" class="field">Telegram phone number
+      <input id="drivePhone" type="tel" autocomplete="tel" />
+    </label>
+    <label id="driveReauthCode" class="field">Telegram login code
+      <input id="driveCode" inputmode="numeric" autocomplete="one-time-code" />
+    </label>
+    <label id="driveReauthPassword" class="field">Telegram two-step password
+      <input id="drivePassword" type="password" autocomplete="off" />
+    </label>
+    <button id="driveReauthSubmit" type="submit">Continue</button>
+    <button id="driveReauthCancel" type="button">Cancel restore</button>
+    <p id="driveReauthResult" role="status"></p>
+  </form>
   <h1>Teldrive setup wizard</h1>
   <p class="sub">Web page on the phone and Tailscale. Login required. Secrets are not shown here.</p>
   <div class="row">
     <span id="who" class="pill"></span>
     <button id="logoutBtn">Log out</button>
   </div>
+  <details id="remoteAccess" class="hidden">
+    <summary>Remote wizard access</summary>
+    <p>Allow another device to open this wizard. A wizard login is still required.</p>
+    <div class="row">
+      <label><input id="accessTailscale" type="checkbox" checked /> Tailscale</label>
+      <label><input id="accessWifi" type="checkbox" /> Local Wi-Fi</label>
+      <label>Duration in minutes <input id="accessMinutes" type="number" min="1" value="30" /></label>
+    </div>
+    <div class="row">
+      <button id="accessOpen">Allow remote access</button>
+      <button id="accessClose">Close remote wizard access</button>
+    </div>
+    <p id="accessStatus" role="status"></p>
+  </details>
 
   <section id="firstRunSection" class="hidden">
     <h2>First run setup</h2>
@@ -143,9 +173,29 @@
     <div id="frMsg" class="msg"></div>
     </div>
     <div id="frRestoreBox" class="hidden">
-      <label class="field">Bootstrap file
-        <input id="frBootFile" type="file" accept=".json,.enc,application/json" />
+      <label class="field">Get the recovery file from
+        <select id="frBootstrapSource">
+          <option value="bot">Telegram bot</option>
+          <option value="saved">Saved on this phone</option>
+          <option value="upload" selected>Upload a file</option>
+          <option value="online">Online PostgreSQL</option>
+        </select>
       </label>
+      <div id="frBootstrapUpload">
+        <label class="field">Bootstrap file <input id="frBootFile" type="file" accept=".json,.enc,application/json" /></label>
+      </div>
+      <div id="frBootstrapSaved" class="hidden">
+        <label class="field">Backup date <select id="frBootDate"><option value="">Latest</option></select></label>
+        <a id="frSavedDownload" href="/api/backup/bootstrap">Download selected recovery file</a>
+      </div>
+      <div id="frBootstrapBot" class="hidden">
+        <p>Use the saved bot settings, or enter the token and chat ID for your backup bot.</p>
+        <label class="field">Bot token <input id="frBotRestoreToken" type="password" autocomplete="off" /></label>
+        <label class="field">Backup chat ID <input id="frBotRestoreChat" inputmode="numeric" /></label>
+      </div>
+      <div id="frBootstrapOnline" class="hidden">
+        <label class="field">Online PostgreSQL URL <input id="frRestoreOnlineUrl" type="password" autocomplete="off" /></label>
+      </div>
       <label class="field">Bootstrap password (if encrypted)
         <input id="frBootPw" type="password" autocomplete="off" />
       </label>
@@ -155,6 +205,9 @@
       </label>
       <label id="frRestoreImmichField" class="hidden">
         <input id="frRestoreImmich" type="checkbox" /> Restore the Immich database. Install and start Immich in Homedroid first.
+      </label>
+      <label id="frRestoreGeneratedField" class="hidden">
+        <input id="frRestoreGenerated" type="checkbox" /> Download saved thumbnails and generated videos
       </label>
       <div class="row">
         <button id="frRestoreBtn" class="primary" disabled>Restore now</button>
@@ -175,7 +228,7 @@
     <div id="accountRows"></div>
     <div class="row">
       <button id="addAcc">Add account</button>
-      <button id="saveLayout" class="primary">Save layout</button>
+      <button id="saveLayout" class="primary">Save storage draft</button>
       <button id="refresh">Refresh</button>
     </div>
     <p class="warn"><b>split</b>: stores files. Each new file goes to the split account with the least data. All split accounts are mounted for Immich. <b>backup</b>: gets a full copy of every file. It is not mounted. You need at least one split account (1 to 10 accounts in total). Type the Telegram username (without @) and save. The wizard adds it to Teldrive's allowed users and restarts Teldrive (about 1 minute).</p>
@@ -202,6 +255,7 @@
         <button id="sendCode" class="primary">Send Telegram code</button>
       </div>
       <p class="warn">Use the phone number of the selected Telegram account in full form, with the country code. Telegram sends the login code to your Telegram app.</p>
+      <label><input id="loginSessionOnly" type="checkbox" /> Sign in without creating an rclone connection</label>
     </div>
     <div id="codeStep" class="hidden">
       <div class="row">
@@ -242,12 +296,19 @@
     <h2>3. Backups (database, keys, files)</h2>
     <p class="warn">A backup saves the Teldrive database (file index, Telegram sessions, API keys), the Immich database (optional), the config files and the list of Immich file links. Files stay in Telegram. The encrypted backup goes to the destinations you pick. <b>The small bootstrap file is the only file you must keep outside the phone.</b> It unlocks the backup.</p>
     <div id="bkpState" class="msg"></div>
+    <div id="bkpMediaState" class="msg hidden"></div>
+    <ul id="bkpResults" class="hidden"></ul>
     <div class="row">
       <label><input id="bkpNightly" type="checkbox" /> Nightly backup</label>
       <label>Hour <input id="bkpHour" type="number" min="0" max="23" value="3" /></label>
-      <label>Keep <input id="bkpKeep" type="number" min="1" max="60" value="7" /></label>
       <label><input id="bkpImmich" type="checkbox" checked /> Include Immich database</label>
     </div>
+    <details>
+      <summary>Advanced backup settings</summary>
+      <label>Keep local copies <input id="bkpKeep" type="number" min="0" max="60" value="0" /></label>
+      <p>Zero removes local bundles after an off-phone recovery copy has been verified.</p>
+      <label><input id="bkpGenerated" type="checkbox" /> Also copy thumbnails and generated videos to backup drives</label>
+    </details>
     <div id="bkpDests" class="row"></div>
     <div class="row">
       <label>Online Postgres URL (optional) <input id="bkpOnlineUrl" type="text" placeholder="postgres://user:pass@host:5432/db" style="width:100%" /></label>
@@ -264,26 +325,8 @@
     <div id="bkpMsg" class="msg"></div>
     <pre id="bkpOut" class="hidden"></pre>
     <div class="box">
-      <h3>Saved bootstrap files on phone</h3>
-      <ul id="bkpBootList"><li>None yet.</li></ul>
-    </div>
-    <div class="box">
-      <h3>Restore from a bootstrap file (new device or recovery)</h3>
-      <p class="warn">Use this on a clean install. Select the bootstrap JSON file you kept outside the phone. The wizard downloads the backup from the Telegram bot chat, restores the databases and config, and fixes the Immich links. Restart the phone or module after restore.</p>
-      <div class="row">
-        <input id="bkpBootFile" type="file" accept=".json,.enc,application/json" />
-        <label>Bootstrap password (only if the file is encrypted) <input id="bkpRestorePw" type="password" autocomplete="off" /></label>
-        <label><input id="bkpWithImmich" type="checkbox" /> Also restore the Immich database (stop Immich first)</label>
-      </div>
-      <div class="row">
-        <button id="bkpRestore" class="secondary">Restore from bootstrap file</button>
-        <button id="bkpRestoreOnline" class="secondary">Restore from online bootstrap</button>
-      </div>
-      <div class="row">
-        <label>Drive remote <select id="bkpDriveSel"></select></label>
-        <button id="bkpRestoreDrive" class="secondary">Restore from drive</button>
-      </div>
-    <div id="bkpRestoreMsg" class="msg"></div>
+      <button id="bkpOpenRestore">Open restore</button>
+      <div id="bkpRestoreHost"></div>
     </div>
   </section>
 
@@ -350,6 +393,7 @@ const $ = (id) => document.getElementById(id);
 let status = null;
 let localAccounts = [];   // {id, label, role, telegram_username, mount, rclone_remote}
 let rowsDirty = false;
+const accountChecks = new Map();
 function blankRow(role) {
   return { id: "", label: "", role, telegram_username: "", mount: "", rclone_remote: "" };
 }
@@ -399,7 +443,8 @@ function renderRows() {
       '<span class="tag">Account ' + letter + '</span>' +
       '<select class="role" data-i="' + i + '">' +
         '<option value="split"' + (a.role === "split" ? " selected" : "") + '>split (stores files)</option>' +
-        '<option value="backup"' + (a.role === "backup" ? " selected" : "") + '>backup (full copy)</option>' +
+        '<option value="backup"' + (a.role === "backup" ? " selected" : "") +
+          (localAccounts.length === 1 ? " disabled" : "") + '>backup (full copy)</option>' +
       '</select>' +
       '<input class="short" type="text" data-i="' + i + '" value="' + esc(a.telegram_username) + '" placeholder="@username (optional)">';
     if (localAccounts.length > 1) {
@@ -408,6 +453,40 @@ function renderRows() {
     html += '</div>';
     row.innerHTML = html;
     box.appendChild(row);
+    if (a.id) {
+      const actions = document.createElement("div");
+      actions.className = "row";
+      const check = document.createElement("button");
+      check.textContent = "Test connection";
+      const repair = document.createElement("button");
+      repair.textContent = "Repair connection";
+      const message = document.createElement("span");
+      message.textContent = accountChecks.get(a.id) || "Connection unchecked";
+      check.onclick = async () => {
+        check.disabled = true;
+        try {
+          const result = await api("/api/check-connection", {accountId: a.id});
+          message.textContent = result.ok ? "Drive ready" : result.error || "Connection failed";
+          accountChecks.set(a.id, message.textContent);
+        } finally {
+          check.disabled = false;
+        }
+      };
+      repair.onclick = () => {
+        $("accountSel").value = a.id;
+        $("realAccount").value = a.id;
+        render();
+        if (status.user && status.user.accountId === a.id) {
+          $("runReal").click();
+        } else {
+          $("loginSessionOnly").checked = false;
+          $("loginCard").scrollIntoView();
+          showMsg($("loginMsg"), "Sign in to this Telegram account to repair its connection.");
+        }
+      };
+      actions.append(check, repair, message);
+      row.appendChild(actions);
+    }
   });
   box.querySelectorAll("input.short").forEach((el) => {
     el.oninput = () => { rowsDirty = true; localAccounts[+el.dataset.i].telegram_username = el.value.trim().replace(/^@+/, ""); };
@@ -416,7 +495,12 @@ function renderRows() {
     el.onchange = () => { rowsDirty = true; localAccounts[+el.dataset.i].role = el.value; };
   });
   box.querySelectorAll("button[data-del]").forEach((el) => {
-    el.onclick = () => { rowsDirty = true; localAccounts.splice(+el.dataset.del, 1); renderRows(); };
+    el.onclick = () => {
+      rowsDirty = true;
+      localAccounts.splice(+el.dataset.del, 1);
+      if (localAccounts.length === 1) localAccounts[0].role = "split";
+      renderRows();
+    };
   });
 }
 
@@ -447,7 +531,7 @@ $("saveLayout").onclick = async () => {
   if (!r.ok) return showMsg($("layoutMsg"), r.error || "Save failed.", "bad");
   rowsDirty = false;
   await refresh(true);
-  let text = "Layout saved: " + r.layoutLabel + ".";
+  let text = r.staged ? "Storage draft saved. Your active layout stays in use." : "Initial storage layout saved.";
   if (r.added && r.added.length) text += " Added to Teldrive allowed users: " + r.added.join(", ") + ".";
   if (r.added && r.added.length) text += r.restarted ? " Teldrive restarted." : " Warning: Teldrive did not restart.";
   if (r.warning) text += " " + r.warning;
@@ -475,7 +559,7 @@ function render() {
   const up = !!status.teldriveUp;
   $("tdState").textContent = up ? "Teldrive is running" : "Teldrive is not reachable";
   $("tdState").className = "pill " + (up ? "ok" : "bad");
-  $("layoutState").textContent = "Layout: " + (status.layoutLabel || "Custom");
+  $("layoutState").textContent = status.layoutPending ? "Draft saved" : "Layout: " + (status.layoutLabel || "Custom");
   $("layoutState").className = "pill";
 
   const accts = status.accounts || [];
@@ -558,7 +642,10 @@ async function runApply(plan) {
       out.classList.toggle("hidden", !s.output);
       out.textContent = s.output || "";
       if (!s.running) {
-        if (s.ok) showMsg($("applyMsg"), plan ? "Preview done. No files changed." : "Storage change applied.", "ok");
+        if (s.ok) {
+          showMsg($("applyMsg"), plan ? "Preview done. No files changed." : "Storage change applied.", "ok");
+          if (!plan) await refresh(true);
+        }
         else showMsg($("applyMsg"), "Failed. See output above.", "bad");
         return;
       }
@@ -572,7 +659,7 @@ async function runApply(plan) {
 }
 $("planApply").onclick = () => runApply(true);
 $("runApply").onclick = () => {
-  if (!confirm("Move or copy files and fix Immich links now? This can take a long time.")) return;
+  if (!confirm("Apply this storage draft and update Immich links? This can take a long time.")) return;
   runApply(false);
 };
 
@@ -594,7 +681,7 @@ $("sendCode").onclick = async () => {
   if (!phone.startsWith("+")) return showMsg($("loginMsg"), "Enter the number with + and country code.", "bad");
   $("sendCode").disabled = true;
   showMsg($("loginMsg"), "Asking Telegram for a code...");
-  const r = await api("/api/login/start", { accountId, phoneNumber: phone });
+  const r = await api("/api/login/start", { accountId, phoneNumber: phone, sessionOnly: $("loginSessionOnly").checked });
   $("sendCode").disabled = false;
   if (!r.ok) return showMsg($("loginMsg"), r.error || "Start failed.", "bad");
   await refresh();
@@ -612,6 +699,7 @@ $("verifyCode").onclick = async () => {
   if (r.needPassword) return showMsg($("loginMsg"), "Password needed. Enter the two-step password.", "ok");
   let text = "Logged in as " + (r.user && r.user.username ? r.user.username : "Telegram user") + ".";
   if (r.autoRemote) text += " Remote " + r.autoRemote + " created and tested.";
+  else if (r.preservedRemote) text += " Existing rclone connection kept.";
   else if (r.autoRemoteError) text += " Remote not created: " + r.autoRemoteError + ". Open Advanced and diagnostics at the bottom to repair it.";
   showMsg($("loginMsg"), text, r.autoRemoteError ? "bad" : "ok");
 };
@@ -626,6 +714,7 @@ $("verifyPw").onclick = async () => {
   await refresh();
   let text = "Logged in as " + (r.user && r.user.username ? r.user.username : "Telegram user") + ".";
   if (r.autoRemote) text += " Remote " + r.autoRemote + " created and tested.";
+  else if (r.preservedRemote) text += " Existing rclone connection kept.";
   else if (r.autoRemoteError) text += " Remote not created: " + r.autoRemoteError + ". Open Advanced and diagnostics at the bottom to repair it.";
   showMsg($("loginMsg"), text, r.autoRemoteError ? "bad" : "ok");
 };
@@ -659,7 +748,8 @@ async function loadBackups() {
   const cfg = r.config || {};
   $("bkpNightly").checked = !!cfg.nightly;
   $("bkpHour").value = cfg.hour != null ? cfg.hour : 3;
-  $("bkpKeep").value = cfg.keep != null ? cfg.keep : 7;
+  $("bkpKeep").value = cfg.keep ?? 0;
+  $("bkpGenerated").checked = !!cfg.copy_generated;
   $("bkpImmich").checked = cfg.immich !== false;
   $("bkpOnlineUrl").value = cfg.online_db_url || "";
   const sel = cfg.destinations || ["bot"];
@@ -675,22 +765,20 @@ async function loadBackups() {
     lab.appendChild(document.createTextNode(" " + d.label));
     box.appendChild(lab);
   });
-  const driveSel = $("bkpDriveSel");
-  if (driveSel) {
-    driveSel.innerHTML = "";
-    (r.destinations || []).filter((d) => d.id !== "bot").forEach((d) => {
-      const o = document.createElement("option");
-      o.value = d.id;
-      o.textContent = d.label;
-      driveSel.appendChild(o);
-    });
-  }
-  const bootList = $("bkpBootList");
-  if (bootList) {
-    const boots = r.bootstraps || [];
-    bootList.innerHTML = boots.length ? boots.map((b) => "<li>" + b + "</li>").join("") : "<li>None yet.</li>";
-  }
   const st = r.status || {};
+  const mediaState = $("bkpMediaState");
+  mediaState.classList.toggle("hidden", !r.lastMediaCopy);
+  mediaState.textContent = r.lastMediaCopy
+    ? "Last local media copy: " + new Date(r.lastMediaCopy * 1000).toLocaleString()
+    : "";
+  const results = $("bkpResults");
+  results.replaceChildren();
+  for (const [destination, message] of Object.entries(st.destination_results || {})) {
+    const item = document.createElement("li");
+    item.textContent = destination + ": " + message;
+    results.appendChild(item);
+  }
+  results.classList.toggle("hidden", !results.children.length);
   if (st.last_run) {
     const when = new Date(st.last_run * 1000).toLocaleString();
     showMsg($("bkpState"), "Last backup: " + when + " - " + (st.message || ""), st.ok === false ? "bad" : (st.ok ? "ok" : ""));
@@ -704,7 +792,8 @@ function bkpCollect() {
   return {
     nightly: $("bkpNightly").checked,
     hour: parseInt($("bkpHour").value, 10) || 0,
-    keep: parseInt($("bkpKeep").value, 10) || 7,
+    keep: Number($("bkpKeep").value),
+    copy_generated: $("bkpGenerated").checked,
     immich: $("bkpImmich").checked,
     destinations: dests,
     online_db_url: $("bkpOnlineUrl").value.trim(),
@@ -725,6 +814,47 @@ $("bkpSave").onclick = async () => {
   showMsg($("bkpMsg"), "Backup settings saved.", "ok");
   loadBackups();
 };
+let reauthStep = null;
+function displayDriveLogin(challenge, anchor) {
+  const form = $("driveReauth");
+  form.classList.toggle("hidden", !challenge);
+  if (!challenge) {
+    reauthStep = null;
+    $("drivePhone").value = "";
+    $("driveCode").value = "";
+    $("drivePassword").value = "";
+    return;
+  }
+  if (anchor.nextElementSibling !== form) anchor.after(form);
+  reauthStep = challenge.step;
+  $("driveReauthHint").textContent = "Sign in with the Telegram account for " + challenge.drive + ". The existing rclone key will be kept.";
+  $("driveReauthPhone").classList.toggle("hidden", reauthStep !== "phone");
+  $("driveReauthCode").classList.toggle("hidden", reauthStep !== "code");
+  $("driveReauthPassword").classList.toggle("hidden", reauthStep !== "password");
+  $("driveReauthSubmit").textContent = reauthStep === "phone" ? "Send Telegram code" : "Continue";
+}
+
+$("driveReauth").onsubmit = async event => {
+  event.preventDefault();
+  if (!reauthStep) return;
+  const input = $( { phone: "drivePhone", code: "driveCode", password: "drivePassword" }[reauthStep]);
+  const action = reauthStep === "phone" ? "start" : reauthStep;
+  const value = input.value;
+  if (!value) return;
+  $("driveReauthSubmit").disabled = true;
+  try {
+    const result = await api("/api/backup/reauth", { action, value });
+    $("driveReauthResult").textContent = result.error || (result.step === "complete" ? "Signed in. Retrying the backup drive…" : "");
+  } finally {
+    input.value = "";
+    $("driveReauthSubmit").disabled = false;
+  }
+};
+$("driveReauthCancel").onclick = async () => {
+  const result = await api("/api/backup/reauth", { action: "cancel" });
+  if (result.error) $("driveReauthResult").textContent = result.error;
+};
+
 async function bkpPoll() {
   const s = await api("/api/backup/status").catch(() => ({ error: "Could not read the backup status." }));
   if (s.error) {
@@ -767,49 +897,6 @@ $("bkpDownload").onclick = async () => {
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   showMsg($("bkpMsg"), "Saved teldrive-bootstrap.json. Keep it private and outside the phone.", "ok");
 };
-$("bkpRestore").onclick = async () => {
-  const f = $("bkpBootFile").files && $("bkpBootFile").files[0];
-  if (!f) return showMsg($("bkpRestoreMsg"), "Select the bootstrap file first.", "bad");
-  if (!confirm("Restore databases and config from this backup now? This overwrites the current database.")) return;
-  const text = await f.text();
-  let boot = null;
-  try { boot = JSON.parse(text); } catch (e) { boot = null; }
-  let body;
-  if (boot) {
-    body = { bootstrap: boot, withImmich: $("bkpWithImmich").checked };
-  } else {
-    const pw = $("bkpRestorePw").value;
-    if (!pw) return showMsg($("bkpRestoreMsg"), "Enter the bootstrap password for this file.", "bad");
-    const buf = await f.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    let b64 = "";
-    for (let i = 0; i < bytes.length; i++) b64 += String.fromCharCode(bytes[i]);
-    b64 = btoa(b64);
-    body = { bootstrapEnc: b64, password: pw, withImmich: $("bkpWithImmich").checked };
-  }
-  const r = await api("/api/backup/restore", body);
-  if (!r.ok && !r.started) return showMsg($("bkpRestoreMsg"), r.error || "Failed.", "bad");
-  showMsg($("bkpRestoreMsg"), "Restore running. Keep this page open...");
-  bkpPoll();
-};
-$("bkpRestoreOnline").onclick = async () => {
-  if (!confirm("Restore databases and config from the online bootstrap now? This overwrites the current database.")) return;
-  const r = await api("/api/backup/restore", { fromOnline: true, withImmich: $("bkpWithImmich").checked });
-  if (!r.ok && !r.started) return showMsg($("bkpRestoreMsg"), r.error || "Failed.", "bad");
-  showMsg($("bkpRestoreMsg"), "Restore running. Keep this page open...");
-  bkpPoll();
-};
-
-$("bkpRestoreDrive").onclick = async () => {
-  const remote = $("bkpDriveSel").value;
-  if (!remote) return showMsg($("bkpRestoreMsg"), "Pick a drive.", "bad");
-  if (!confirm("Restore from " + remote + " now? This overwrites the current database.")) return;
-  const r = await api("/api/backup/restore", { fromDrive: remote, withImmich: $("bkpWithImmich").checked });
-  if (!r.ok && !r.started) return showMsg($("bkpRestoreMsg"), r.error || "Failed.", "bad");
-  showMsg($("bkpRestoreMsg"), "Restore running. Keep this page open...");
-  bkpPoll();
-};
-
 async function loadEncryption() {
   const r = await api("/api/encryption");
   if (!r.ok) {
@@ -863,7 +950,16 @@ function frToggleMode(mode) {
   if (newBtn) newBtn.classList.toggle("hidden", frMode !== "new");
 }
 $("frModeNew").onclick = () => frToggleMode("new");
-$("frModeRestore").onclick = () => frToggleMode("restore");
+$("frModeRestore").onclick = () => {
+  $("frModeButtons").after($("frRestoreBox"));
+  frToggleMode("restore");
+  openRestoreSources();
+};
+$("bkpOpenRestore").onclick = () => {
+  $("bkpRestoreHost").append($("frRestoreBox"));
+  $("frRestoreBox").classList.remove("hidden");
+  openRestoreSources();
+};
 
 let checkedBootstrap = null;
 function clearCheckedBootstrap() {
@@ -872,28 +968,64 @@ function clearCheckedBootstrap() {
   $("frRestoreSourceField").classList.add("hidden");
   $("frRestoreImmichField").classList.add("hidden");
   $("frRestoreImmich").checked = false;
+  $("frRestoreGeneratedField").classList.add("hidden");
+  $("frRestoreGenerated").checked = false;
 }
 $("frBootFile").onchange = clearCheckedBootstrap;
 $("frBootPw").oninput = clearCheckedBootstrap;
+function showBootstrapSource() {
+  clearCheckedBootstrap();
+  const source = $("frBootstrapSource").value;
+  for (const [name, id] of Object.entries({
+    upload: "frBootstrapUpload", saved: "frBootstrapSaved", bot: "frBootstrapBot", online: "frBootstrapOnline"
+  })) $(id).classList.toggle("hidden", name !== source);
+}
+async function openRestoreSources() {
+  const backup = await api("/api/backup");
+  const dates = new Set((backup.bootstraps || []).map(name => /^teldrive-bootstrap-([0-9]{8})\.(?:json|enc)$/.exec(name)?.[1]).filter(Boolean));
+  const select = $("frBootDate");
+  select.replaceChildren(new Option("Latest", ""));
+  for (const date of [...dates].sort().reverse()) select.add(new Option(date, date));
+  $("frBootstrapSource").value = backup.botConfigured ? "bot" : "upload";
+  showBootstrapSource();
+}
+$("frBootstrapSource").onchange = showBootstrapSource;
+$("frBootDate").onchange = () => {
+  $("frSavedDownload").href = "/api/backup/bootstrap?date=" + encodeURIComponent($("frBootDate").value);
+  clearCheckedBootstrap();
+};
+$("frBotRestoreToken").oninput = clearCheckedBootstrap;
+$("frBotRestoreChat").oninput = clearCheckedBootstrap;
+$("frRestoreOnlineUrl").oninput = clearCheckedBootstrap;
 $("frInspectBoot").onclick = async () => {
   clearCheckedBootstrap();
-  const f = $("frBootFile").files && $("frBootFile").files[0];
-  if (!f) return showMsg($("frRestoreMsg"), "Select the bootstrap file first.", "bad");
-  const text = await f.text();
-  let boot = null;
-  try { boot = JSON.parse(text); } catch (e) { boot = null; }
   let body;
-  if (boot) {
-    body = { bootstrap: boot };
+  const source = $("frBootstrapSource").value;
+  const password = $("frBootPw").value;
+  if (source !== "upload") {
+    if (!password) return showMsg($("frRestoreMsg"), "Enter the bootstrap password.", "bad");
+    const request = { source, date: $("frBootDate").value, botToken: $("frBotRestoreToken").value,
+                      chatId: $("frBotRestoreChat").value, onlineUrl: $("frRestoreOnlineUrl").value };
+    const downloaded = await api("/api/backup/source", request);
+    if (!downloaded.ok) return showMsg($("frRestoreMsg"), downloaded.error || "Could not load the recovery file.", "bad");
+    $("frBotRestoreToken").value = "";
+    $("frRestoreOnlineUrl").value = "";
+    body = { bootstrapEnc: downloaded.bootstrapEnc, password };
   } else {
-    const pw = $("frBootPw").value;
-    if (!pw) return showMsg($("frRestoreMsg"), "Enter the bootstrap password for this file.", "bad");
-    const buf = await f.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    let b64 = "";
-    for (let i = 0; i < bytes.length; i++) b64 += String.fromCharCode(bytes[i]);
-    b64 = btoa(b64);
-    body = { bootstrapEnc: b64, password: pw };
+    const file = $("frBootFile").files[0];
+    if (!file) return showMsg($("frRestoreMsg"), "Select the bootstrap file first.", "bad");
+    let boot = null;
+    try { boot = JSON.parse(await file.text()); } catch {}
+    if (boot) body = { bootstrap: boot };
+    else {
+      if (!password) return showMsg($("frRestoreMsg"), "Enter the bootstrap password.", "bad");
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let raw = "";
+      for (let offset = 0; offset < bytes.length; offset += 16384) {
+        raw += String.fromCharCode(...bytes.subarray(offset, offset + 16384));
+      }
+      body = { bootstrapEnc: btoa(raw), password };
+    }
   }
   const result = await api("/api/backup/inspect", body);
   if (!result.ok) return showMsg($("frRestoreMsg"), result.error || "Could not read the backup.", "bad");
@@ -909,6 +1041,7 @@ $("frInspectBoot").onclick = async () => {
   if (available) select.value = available.id;
   $("frRestoreSourceField").classList.remove("hidden");
   $("frRestoreImmichField").classList.toggle("hidden", !result.hasImmich);
+  $("frRestoreGeneratedField").classList.toggle("hidden", !result.hasImmich || !result.hasGenerated);
   $("frRestoreBtn").disabled = !available;
   showMsg($("frRestoreMsg"), available ? "Choose where to get the backup bundle." : "No recorded backup source is connected.");
 };
@@ -916,7 +1049,8 @@ $("frRestoreBtn").onclick = async () => {
   if (!checkedBootstrap || !confirm("Restore this backup? This can overwrite existing databases and settings.")) return;
   $("frRestoreBtn").disabled = true;
   const r = await api("/api/backup/restore", {
-    ...checkedBootstrap, source: $("frRestoreSrc").value, withImmich: $("frRestoreImmich").checked
+    ...checkedBootstrap, source: $("frRestoreSrc").value, withImmich: $("frRestoreImmich").checked,
+    withGenerated: $("frRestoreGenerated").checked
   });
   if (!r.started) {
     $("frRestoreBtn").disabled = false;
@@ -925,6 +1059,7 @@ $("frRestoreBtn").onclick = async () => {
   showMsg($("frRestoreMsg"), "Restore running...");
   async function pollRestore() {
     const job = await api("/api/backup/status");
+    displayDriveLogin(job.running && job.status?.reauth, $("frRestoreMsg"));
     if (job.running) return setTimeout(pollRestore, 2000);
     const restore = job.status || {};
     showMsg($("frRestoreMsg"), job.error || restore.message || "Restore stopped.", restore.ok ? "ok" : "bad");
@@ -937,6 +1072,19 @@ $("frRestoreBtn").onclick = async () => {
 // Wizard login (first-use setup, login screen, session cookie)
 let appTimer = null;
 let resettingPassword = false;
+function showAccess(result) {
+  const until = Math.max(result.until || 0, result.botUntil || 0);
+  $("accessStatus").textContent = result.error || (until
+    ? "Open until " + new Date(until * 1000).toLocaleString()
+    : "Remote access is closed.");
+}
+$("accessOpen").onclick = async () => {
+  const networks = [];
+  if ($("accessTailscale").checked) networks.push("tailscale");
+  if ($("accessWifi").checked) networks.push("wifi");
+  showAccess(await api("/api/access", { networks, minutes: Number($("accessMinutes").value) }));
+};
+$("accessClose").onclick = async () => showAccess(await api("/api/access", { close: true }));
 function stopAppTimer() {
   if (appTimer) { clearInterval(appTimer); appTimer = null; }
 }
@@ -949,8 +1097,17 @@ async function initAuth() {
   $("authSetup").classList.toggle("hidden", !setup);
   $("authLogin").classList.toggle("hidden", setup || authed);
   $("authResetBtn").classList.toggle("hidden", !a.localReset);
+  $("remoteAccess").classList.toggle("hidden", !a.localReset || !authed);
   $("authSetupBtn").textContent = "Create login";
   if (authed) {
+    if (a.localReset) {
+      const access = await api("/api/access");
+      if (access.networks?.length) {
+        $("accessTailscale").checked = access.networks.includes("tailscale");
+        $("accessWifi").checked = access.networks.includes("wifi");
+      }
+      showAccess(access);
+    }
     $("who").textContent = "Logged in as " + (a.username || "");
     await refresh(true);
     $("app").classList.toggle("hidden", !status || !!status.error);

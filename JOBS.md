@@ -10,8 +10,8 @@ Status: [ ] todo, [~] doing, [x] done. One job per line.
 - [x] Bot has an "Encryption" menu button and `/encryption` command.
 - [x] Deploy changed wizard/bot files to the phone (including refactored shared helpers).
 - [x] Turn encryption ON in live phone config and restart Teldrive.
-- [ ] Test one new upload: `encryption=true`, file opens.
-- [ ] After testing, plan the wipe and re-upload of the existing unencrypted test media. Confirm the original files are available and agree on the exact wipe scope before deleting anything.
+- [x] Verify recent uploads: four files from the live mover log reported `encryption=true` in Teldrive and all four opened through their Immich upload links.
+- [ ] After testing, plan the wipe and encrypted re-upload of the existing test media. A read-only count found 39,763 unencrypted and 28 encrypted active file records. Verify the originals and agree on which split and backup drives, Telegram data and local records are in scope before deleting anything. Verify removal of the old Telegram file chunks as well as removal from the database index.
 - [x] Clarify the encryption switch in the main wizard. Show whether new uploads are encrypted and explain that existing files keep their current state.
 
 ## Group 2 - Backup and restore
@@ -22,7 +22,13 @@ Status: [ ] todo, [~] doing, [x] done. One job per line.
 - [ ] Restore sources list: Telegram bot parts + any drive (rclone copy).
 - [x] Drive restore: export a small per-drive index into the encrypted bootstrap and use it in a temporary Teldrive server with a disposable Homedroid PostgreSQL database.
 - [x] Real Telegram bot and drive recovery test. Both restored 40 Teldrive tables into disposable Homedroid databases. Drive: 41,497 file records. Bot: 41,517. Both had 39,783 active file records, matching the live count. The drive fetch used only the small bootstrap index. No temporary database or role remained.
-- [ ] Reauthenticate expired Telegram sessions from the recovery wizard and retry the selected drive.
+- [~] Restore the bot token and chat ID from the encrypted bootstrap. The original credentials were recovered into the clean phone and accepted by Telegram. The automatic restore change is in the PC source.
+- [ ] Restore persistent module settings alongside the databases: backup schedule, destinations, retention, online store settings, backup key and bootstrap password, and the bot's daily summary time. Keep the wizard login created on the new device so restore does not replace it.
+- [x] Preserve local originals and other non-regenerable Immich data. The clean restore recovered 2 Immich users. On the Xiaomi, sample originals, thumbnails and encoded videos passed both local and Telegram Drive C copy-and-restore tests with real rclone and SELinux labeling. Generated files were skipped when the option was off. The temporary Drive C test folder was removed.
+- [ ] Keep old process IDs, lock files, pending confirmations, caches and wizard browser sessions out of a restore. Reuse valid Telegram drive sessions, and prompt for sign-in when they expire. Keep phone unlock PINs out of the bundle and retain the separate encrypted unlock option.
+- [~] Let the on-phone wizard enable remote access without a bot for Tailscale, local Wi-Fi, or both. The isolated wizard suite covered configurable duration, network settings and closing access. On the Xiaomi, Homedroid's Tailscale forwarder was classified as remote and received HTTP 403 for password reset. Verify access from a device on local Wi-Fi too.
+- [x] Reauthenticate the Telegram account for the selected recovery drive. In the real Drive C test, a disposable recovery database had no saved sessions or bots. The user signed in, the account matched the index, and the unchanged rclone API key downloaded and verified every bundle file.
+- [~] Separate Telegram session sign-in from rclone API key provisioning. The regular PC wizard now keeps existing rclone connections and offers session-only sign-in. Test the live flow with a disposable account before release.
 - [~] Restore source choice in wizard: file or online bootstrap. Drive restore pending.
 - [x] Pre-restore safety snapshot.
 - [x] Fix upload failure marking backup OK / empty bootstrap.
@@ -40,21 +46,23 @@ Status: [ ] todo, [~] doing, [x] done. One job per line.
 ## Group 3 - Other open jobs
 
 - [ ] Face recognition: 3,315 failed jobs (no ML service on phone).
+  After the backup and restore release tests, test the Immich v3.2.4 ARM64 machine-learning image as a separate Homedroid service on the Xiaomi. The phone reports Immich v3.2.4 and ARM64, has no machine-learning image and has no listener on port 3003. Keep the service reachable locally, confirm Immich can call it, and verify face detection and grouping on a small sample. The PC over Tailscale is a fallback.
 - [x] WhatsApp upload: no module code writes `teldrive-c:WhatsApp`; growth is from manual rclone copy or size polling.
 - [ ] Termux Postgres removal (deferred).
-- [ ] Release packaging, version bump in `module.prop`.
+- [x] Candidate v0.2.65 (version code 67) passed the clean isolated Magisk install and the live reboot check. Immich, Teldrive, rclone mounts, and the wizard were available after unlock.
 - [x] Clean untracked test scripts in PC project root.
 - [ ] Update `AGENTS.md` / docs at the end.
 
 ## Agreed wizard, bot, and storage work
 
 - [ ] Reconcile the PC package with phone v0.2.62. Preserve the SELinux link fix and include the backup engine in the release source.
+- [x] Verify thumbnail regeneration after the live SELinux repair. The user confirmed that manually refreshing a restored photo's thumbnail works. The repair verified labels on 9,042 upload links and 8,689 parent folders. The restore source applies the destination upload label explicitly and reports labeling failures.
 - [x] Carry over the phone-only daily PostgreSQL dump schedule in the PC supervisor. Record success after the helper finishes and retry failures.
 - [~] Allow wizard password reset on the phone at 127.0.0.1. Loopback reset and session invalidation passed the local test. Bot Open/Close controls are pending.
 - [x] Hide wizard content while checking login and setup status. Show only New Teldrive setup and Restore from backup on a fresh install.
 - [~] Offer local Homedroid PostgreSQL with a separate Teldrive database, or an external PostgreSQL URL. PC setup wiring added. Fresh-device verification pending.
 - [ ] Keep at least one storage account, including single-account setups. Show account readiness after Telegram login and rclone verification. Put connection test and repair on the account row.
-- [ ] Keep the active layout until Apply. Preview and Apply must use the same proposed layout and show any blockers.
+- [~] Keep the active layout until Apply. The isolated wizard suite verified draft save, Preview and rejection of an outdated preview. On the Xiaomi, Apply migrated two dummy files through a temporary rclone mount and kept both sources. Verify the complete wizard and supervisor flow before release.
 - [ ] Split Backups into Back up and Restore. Show schedule, retention, destinations, and results per destination.
 - [ ] Offer saved bot access first for restore. On a fresh phone, offer Telegram sign-in or bot token and backup chat ID. Pin the latest encrypted bootstrap in the backup chat.
 - [ ] Offer local saved bootstraps by date, manual upload, and configured online PostgreSQL. Unlock the bootstrap before listing its recorded bundle sources.
@@ -62,13 +70,14 @@ Status: [ ] todo, [~] doing, [x] done. One job per line.
 - [ ] Restore Immich links separately. For an optional Immich database restore, verify Immich is installed and PostgreSQL is ready before changing either database.
 - [ ] Offer an automatic encrypted bootstrap copy in online PostgreSQL, a separate destination for the full bundle, and an optional media copy outside Telegram.
 - [ ] Polish wizard labels, instructions, and layout. Move bot settings to Backups and split diagnostics from phone unlock tools.
-- [ ] Keep Status, Backups, Wizard access, Update, and Unlock phone on the bot home screen. Move occasional actions to Tools. Keep Back up now and confirmed Restore latest, with a link to the full restore wizard.
-- [ ] Verify remote upload before removing the phone copy. Check that mounts respond, guard cleanup against incomplete link scans, and show the last successful media copy.
+- [x] Keep Status, Backups, Wizard access, Update, and Unlock phone on the bot home screen. Tools pages return to Tools. Keep Back up now and confirmed Restore latest, with a link to the restore wizard. Verified the installed menu definitions after restarting the bot on the Xiaomi.
+- [x] Keep the unlock HTML download in the wizard and leave its key out of restore. The Xiaomi's pre-reinstall and current unlock keys differed. Download a fresh HTML file after a clean reinstall.
+- [x] Verify remote upload before removing the phone copy. On the Xiaomi, two dummy files were uploaded and linked through a real rclone mount, and a conflicting destination left the local original intact. An incomplete cleanup scan deleted nothing. Only a dummy orphan seen in two scans was deleted. The wizard suite verified that it exposes the last successful local media-copy timestamp.
 - [x] Pass isolated WSL PostgreSQL 14.25 smoke tests for local setup, encrypted bootstrap inspection, bot and configured-drive fixtures, Immich readiness, database and symlink restore, and the default upload encryption setting.
-- [~] Verify on a fresh Homedroid install. The bundled PostgreSQL 14 client runs inside the Homedroid image. Setup and restore now prefer it instead of Termux. Verify bot and drive recovery with real accounts, including a drive without an existing Teldrive index.
+- [~] Verify on a fresh Homedroid install. Setup and restore prefer the PostgreSQL 14 client in the Homedroid image. The current recovery code downloaded and decrypted all three real Drive C bundle files using only its saved index in a disposable database, both with the saved session and after a new Telegram sign-in. Test the final package install and wizard flow before publishing.
 - [ ] Release to GitHub main after verification. Existing v0.2.61 through v0.2.63 tags all point to the same commit, with different ZIP digests. Create the next tag from the verified release commit.
 - [x] Verify the encrypted recovery copy outside the phone. Move the old local data aside, uninstall and reboot, reinstall, and restore via the fresh wizard. Keep the rollback data pending cleanup. Both split drives mounted, and Immich's UID could read a sample from each. Immich used /data and the image upload folder contained zero real files.
-- [ ] Improve PostgreSQL readiness diagnostics on existing Homedroid devices. The clean test found stale locks in both the fresh data directory and the retained image's socket directory, with a PID reused by another process. Verify graceful shutdown before reboot. Offer a narrow repair only when neither the PID nor the socket belongs to a running PostgreSQL server.
+- [~] Improve PostgreSQL readiness diagnostics on existing Homedroid devices. Setup and restore now distinguish a listening PostgreSQL socket from possible stale startup files associated with a reused PID. The isolated test passed. Verify graceful shutdown on the phone and keep any lock repair restricted to a confirmed stopped server.
 - [ ] Run the install, reboot, mounts, restore and uninstall test on KernelSU. The Magisk test passed. Test additional root managers separately before listing them as supported.
 
 ## Notes

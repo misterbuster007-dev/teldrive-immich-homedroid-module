@@ -7,10 +7,10 @@ It is safe to run again: a run that has nothing to do makes no changes.
 Rules:
 - A symlink in upload/ that points to a current "split" mount is left alone.
 - A symlink that points to a mount of an account that is no longer a split
-  is re-pointed to a current split account (the one with the fewest bytes).
-  Its file is copied or moved to that account first:
+  is re-pointed to a current split account selected consistently for the file.
+  Its file is copied to that account first:
     * old account is now a backup -> copy (it keeps the file as a backup)
-    * old account is gone and reachable -> move (copy then delete)
+    * old account is gone and reachable -> copy, keeping the source
     * old account is gone and not reachable -> copy from a backup account
 - Every current backup account gets a full copy of every split account.
 
@@ -23,11 +23,16 @@ Env overrides:
                accounts.prev.json next to TD_ACCOUNTS)
   IMMICH_STORAGE, TD_HOME, TD_RCLONE, TD_RCONF
 """
+import fcntl
+from contextlib import ExitStack
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import time
+
+from rclone_mount import verify_mounted_file
 
 TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
 
@@ -60,6 +65,7 @@ UPLOAD = os.path.join(STORAGE, "upload")
 REMOTE_PATH = "immich/upload"
 
 PLAN = "--plan" in sys.argv[1:]
+COMMIT = os.environ.get("TD_LAYOUT_COMMIT")
 _reachable = {}
 
 
@@ -104,27 +110,15 @@ def remote_ok(remote):
     return _reachable[remote]
 
 
-def remote_bytes(remote):
-    p = rclone(["size", "--json", remote + ":" + REMOTE_PATH], timeout=300)
-    try:
-        return int(json.loads(p.stdout).get("bytes") or 0)
-    except Exception:
-        return 0
-
-
 def remote_path_exists(remote, path):
     """True if `remote:path` exists (file or directory)."""
-    parent = os.path.dirname(path.rstrip("/"))
-    name = os.path.basename(path.rstrip("/"))
-    if parent:
-        p = rclone(["lsd", remote + ":" + parent], timeout=60)
-        if p.returncode == 0:
-            for line in p.stdout.splitlines():
-                parts = line.split()
-                if parts and parts[-1] == name:
-                    return True
-    p = rclone(["ls", remote + ":" + path], timeout=60)
-    return p.returncode == 0
+    result = rclone(["lsjson", "--stat", remote + ":" + path], timeout=30)
+    if result.returncode:
+        return False
+    try:
+        return isinstance(json.loads(result.stdout), dict)
+    except ValueError:
+        return False
 
 
 def rejigger_links():
@@ -159,16 +153,25 @@ def set_link(link_path, target_abs):
     if PLAN:
         return True
     try:
+        if COMMIT:
+            mount = os.path.join(STORAGE, os.path.relpath(target_abs, STORAGE).split(os.sep, 1)[0])
+            verify_mounted_file(RCLONE, mount, target_abs)
         rel = os.path.relpath(target_abs, os.path.dirname(link_path))
         tmp = link_path + ".teldrive-new-link"
         if os.path.lexists(tmp):
             os.remove(tmp)
+        owner = os.lstat(link_path)
         os.symlink(rel, tmp)
-        os.replace(tmp, link_path)
         try:
-            os.chown(link_path, 10276, 10276, follow_symlinks=False)
-        except Exception:
-            pass
+            os.chown(tmp, owner.st_uid, owner.st_gid, follow_symlinks=False)
+            if os.path.exists("/system/bin/getprop"):
+                context = subprocess.check_output(["ls", "-dZ", UPLOAD], text=True, timeout=5)
+                label = next(token for token in context.split() if token.startswith("u:object_r:"))
+                subprocess.run(["chcon", "-h", label, tmp], check=True, timeout=5)
+            os.replace(tmp, link_path)
+        finally:
+            if os.path.islink(tmp):
+                os.unlink(tmp)
         return True
     except Exception as e:
         log("cannot update link %s: %s" % (link_path, e))
@@ -176,6 +179,11 @@ def set_link(link_path, target_abs):
 
 
 def main():
+    if COMMIT:
+        with open(ACCOUNTS, "rb") as proposal:
+            if hashlib.sha256(proposal.read()).hexdigest() != os.environ["TD_LAYOUT_FINGERPRINT"]:
+                log("The storage draft changed. Preview it again.")
+                return 1
     data = load(ACCOUNTS)
     if not data.get("accounts"):
         log("accounts file missing or empty: %s" % ACCOUNTS)
@@ -185,34 +193,37 @@ def main():
     accounts = data.get("accounts", [])
     splits = [a for a in accounts if a.get("role") == "split" and a.get("mount") and a.get("rclone_remote")]
     backups = [a for a in accounts if a.get("role") == "backup" and a.get("rclone_remote")]
-    new_ids = {a.get("id") for a in accounts}
     split_mounts = {a["mount"]: a for a in splits}
 
     old_splits = [a for a in prev.get("accounts", [])
                   if a.get("role") == "split" and a.get("mount") and a.get("rclone_remote")]
     old_by_mount = {a["mount"]: a for a in old_splits}
-    old_backup_ids = {a.get("id") for a in prev.get("accounts", []) if a.get("role") == "backup"}
 
     if not splits:
         log("no split accounts; nothing to do")
         return 1
+    unavailable = [a["id"] for a in splits + backups if not remote_ok(a["rclone_remote"])]
+    if unavailable:
+        log("BLOCKED: sign in and check the connection for account(s) " + ", ".join(unavailable))
+        return 1
+    if COMMIT and not PLAN:
+        expected = {os.path.join(STORAGE, a["mount"]) for a in splits}
+        for _ in range(90):
+            with open("/proc/mounts", encoding="utf-8") as mounts:
+                ready = {fields[1].replace("\\040", " ") for fields in map(str.split, mounts)
+                         if len(fields) >= 3 and fields[2] == "fuse.rclone"}
+            if expected <= ready:
+                break
+            time.sleep(2)
+        else:
+            log("BLOCKED: the proposed storage mounts did not start.")
+            return 1
 
     # Snapshot of symlinks before changes.
     links = list(rejigger_links())
     todo = [(p, m, rel) for (p, m, rel) in links if m not in split_mounts]
     log("links=%d, need re-point=%d, splits=%s, backups=%s"
         % (len(links), len(todo), [a["id"] for a in splits], [a["id"] for a in backups]))
-
-    # Byte counts for balancing, loaded only if work is needed.
-    bytes_by_id = {}
-
-    def target_split(exclude_remote=None):
-        if not bytes_by_id:
-            for a in splits:
-                if a["rclone_remote"] != exclude_remote:
-                    bytes_by_id[a["id"]] = remote_bytes(a["rclone_remote"]) if remote_ok(a["rclone_remote"]) else 0
-        cand = [a for a in splits if a["rclone_remote"] != exclude_remote] or splits
-        return min(cand, key=lambda a: bytes_by_id.get(a["id"], 0))
 
     failed = 0
     moved = 0
@@ -228,76 +239,59 @@ def main():
         if new_same and new_same[0].get("mount") != mount:
             new_acct = new_same[0]
             target_abs = os.path.join(STORAGE, new_acct["mount"], REMOTE_PATH, rel)
-            if set_link(link_path, target_abs):
+            if not remote_ok(new_acct["rclone_remote"]):
+                log("BLOCKED renamed mount %s: destination is unavailable" % new_acct["mount"])
+                failed += 1
+            elif set_link(link_path, target_abs):
                 moved += 1
                 log("renamed mount %s -> %s for %s" % (mount, new_acct["mount"], rel))
             else:
                 failed += 1
             continue
-        target = target_split(exclude_remote=old_remote)
+        candidates = sorted(splits, key=lambda a: a["id"])
+        targets = [a for a in candidates if a["rclone_remote"] != old_remote] or candidates
+        # A file keeps the same destination across preview, apply and retries.
+        index = int.from_bytes(hashlib.sha256(os.fsencode(rel)).digest()[:8], "big")
+        target = targets[index % len(targets)]
         t_remote = target["rclone_remote"]
 
-        # Where does the file come from, and do we delete it there?
+        # Preserve the source until the destination and new layout are verified.
         src = None
-        delete_src = False
-        already_on_target = False
-
-        if old.get("id") in old_backup_ids and target.get("id") in old_backup_ids:
-            # Target was a backup before, so it already has every file.
-            src = None
-            already_on_target = True
-        elif old.get("id") in new_ids and old.get("role") == "split":
-            # Account changed split -> backup: it keeps the file.
+        if remote_ok(old_remote) and remote_path_exists(old_remote, REMOTE_PATH + "/" + rel):
             src = old_remote
-            already_on_target = (target.get("id") in old_backup_ids)
-        elif remote_ok(old_remote):
-            # Account is gone (removed) but still reachable: move the file.
-            src = old_remote
-            delete_src = True
-            already_on_target = (target.get("id") in old_backup_ids)
         else:
-            # Account is gone and not reachable: restore from a backup.
             for b in backups:
-                if remote_ok(b["rclone_remote"]):
+                if remote_ok(b["rclone_remote"]) and remote_path_exists(
+                        b["rclone_remote"], REMOTE_PATH + "/" + rel):
                     src = b["rclone_remote"]
                     break
-            if not src:
-                log("FAILED %s: source %s not reachable and no backup reachable" % (rel, old_remote))
-                failed += 1
-                continue
-            already_on_target = (target.get("id") in old_backup_ids)
+        if not src or not remote_ok(t_remote):
+            log("BLOCKED %s: no readable source or destination is unavailable" % rel)
+            failed += 1
+            continue
 
-        src_path = "%s:%s/%s" % (src, REMOTE_PATH, rel) if src else None
+        src_path = "%s:%s/%s" % (src, REMOTE_PATH, rel)
         dst_path = "%s:%s/%s" % (t_remote, REMOTE_PATH, rel)
 
         if PLAN:
-            how = "already there" if already_on_target else ("move from " + src if delete_src else "copy from " + src)
-            log("%s -> %s (%s) via %s" % (rel, target["id"], how, mount))
+            log("%s -> %s (verify or copy from %s) via %s" % (rel, target["id"], src, mount))
             continue
 
-        if not already_on_target and src:
-            if not remote_path_exists(src, REMOTE_PATH + "/" + rel):
-                log("nothing to copy for %s (source missing); re-pointing only" % rel)
-                already_on_target = True
-            else:
-                if delete_src:
-                    p = rclone(["moveto", src_path, dst_path])
-                else:
-                    p = rclone(["copyto", src_path, dst_path])
-                if p.returncode != 0:
-                    log("FAILED %s: %s -> %s (%s)" % (rel, src, t_remote, (p.stderr or "").strip()[-200:]))
-                    failed += 1
-                    continue
+        if src_path != dst_path:
+            p = rclone(["copyto", src_path, dst_path, "--immutable", "--checksum"])
+            if p.returncode:
+                log("FAILED copy %s from %s to %s" % (rel, src, t_remote))
+                failed += 1
+                continue
+        if not remote_path_exists(t_remote, REMOTE_PATH + "/" + rel):
+            log("FAILED verifying destination for %s" % rel)
+            failed += 1
+            continue
 
-        try:
-            size = os.path.getsize(link_path)
-        except Exception:
-            size = 0
         target_abs = os.path.join(STORAGE, target["mount"], REMOTE_PATH, rel)
         if not set_link(link_path, target_abs):
             failed += 1
             continue
-        bytes_by_id[target["id"]] = bytes_by_id.get(target["id"], 0) + size
         moved += 1
         log("moved %s from %s to %s" % (rel, mount, target["id"]))
 
@@ -311,6 +305,8 @@ def main():
         for s in splits:
             s_remote = s["rclone_remote"]
             if not remote_ok(s_remote):
+                log("BLOCKED backup copy %s -> %s: source is unavailable" % (s["id"], b["id"]))
+                failed += 1
                 continue
             if not remote_path_exists(s_remote, REMOTE_PATH):
                 log("backup copy %s -> %s: source empty, skipped" % (s["id"], b["id"]))
@@ -319,7 +315,7 @@ def main():
                 log("backup copy %s -> %s" % (s["id"], b["id"]))
                 continue
             p = rclone(["copy", s_remote + ":" + REMOTE_PATH, b_remote + ":" + REMOTE_PATH,
-                        "--timeout", "10m", "--contimeout", "1m"])
+                        "--immutable", "--checksum", "--timeout", "10m", "--contimeout", "1m"])
             if p.returncode != 0:
                 log("FAILED backup copy %s -> %s: %s" % (s["id"], b["id"], (p.stderr or "").strip()[-200:]))
                 failed += 1
@@ -327,8 +323,32 @@ def main():
                 log("backup copy %s -> %s done" % (s["id"], b["id"]))
 
     log("done: re-pointed=%d failed=%d" % (moved, failed))
+    if COMMIT and not PLAN and not failed:
+        os.replace(ACCOUNTS, COMMIT)
+        os.unlink(ACCOUNTS + ".applying")
     return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    state = os.environ.get("TD_STATE", os.path.join(TD_HOME, ".state"))
+    os.makedirs(state, exist_ok=True)
+    with open(os.path.join(state, "storage-layout.lock"), "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("A storage change or cleanup is already running.")
+            sys.exit(1)
+        if COMMIT and not PLAN:
+            jobs = (os.path.join(TD_HOME, ".immich-teldrive-mover.lockfile"),
+                    os.path.join(TD_HOME, ".immich-teldrive-backup.lockfile"),
+                    os.path.join(state, "backup-engine.lock"))
+            with ExitStack() as locks:
+                try:
+                    for path in jobs:
+                        handle = locks.enter_context(open(path, "a"))
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    log("A mover, backup, or restore job is active. Retry after it completes.")
+                    sys.exit(1)
+                sys.exit(main())
+        sys.exit(main())

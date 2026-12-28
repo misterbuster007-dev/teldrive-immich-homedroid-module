@@ -10,15 +10,130 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
+import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
+import time
 import tomllib
+from unittest.mock import Mock, patch
 
 
 MODULE = Path(__file__).resolve().parents[1] / "teldrive-module-zip"
+sys.path.insert(0, str(MODULE))
+
+
+def check_media_round_trip(engine, root):
+    mover = runpy.run_path(str(MODULE / "immich-teldrive-mover.py"))
+    source = root / "storage"
+    restored = root / "restored-media"
+    remote_root = root / "media-remote"
+    folders = {"upload": "original.jpg", "profile": "avatar.jpg",
+               "thumbs": "preview.webp", "encoded-video": "video.mp4"}
+    for folder, filename in folders.items():
+        (source / folder).mkdir(exist_ok=True)
+        (restored / folder).mkdir(parents=True)
+        (source / folder / filename).write_bytes(folder.encode())
+        (source / folder / ".immich").touch()
+    (source / "upload" / "already-on-drive.jpg").symlink_to("original.jpg")
+    (restored / "profile" / "avatar.jpg").write_bytes(b"existing avatar")
+    config = root / ".state" / "backup-config.json"
+    manifest = root / ".state" / "immich-media-copies.json"
+
+    def local_copy(argv, **kwargs):
+        assert argv[3] == "copy"
+        def path(value):
+            return remote_root / value.split(":", 1)[1] if ":" in value else Path(value)
+
+        src, dst = map(path, argv[4:6])
+        for item in src.rglob("*"):
+            if item.is_file() and not item.is_symlink() and item.name != ".immich":
+                target = dst / item.relative_to(src)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(item, target)
+        return subprocess.CompletedProcess(argv, 0)
+
+    restore_media = engine["restore_immich_media"]
+    with patch.object(subprocess, "run", side_effect=local_copy), \
+            patch("urllib.request.urlopen", side_effect=lambda *args, **kwargs: io.BytesIO(b"ready")), \
+            patch.dict(restore_media.__globals__, {"_media_root": lambda: str(restored)}):
+        config.write_text(json.dumps({"copy_generated": True}))
+        mover["copy_immich_media"]([("archive", "archive")])
+        copies = json.loads(manifest.read_text())
+        assert set(copies["archive"]) == folders.keys()
+        restore_media(copies, "archive", False)
+        assert (restored / "upload" / "original.jpg").read_bytes() == b"upload"
+        assert (restored / "profile" / "avatar.jpg").read_bytes() == b"existing avatar"
+        assert not list((restored / "thumbs").iterdir())
+        assert not list((restored / "encoded-video").iterdir())
+        assert not (restored / "upload" / "already-on-drive.jpg").exists()
+        restore_media(copies, "archive", True)
+        assert (restored / "thumbs" / "preview.webp").read_bytes() == b"thumbs"
+        assert (restored / "encoded-video" / "video.mp4").read_bytes() == b"encoded-video"
+        assert not (restored / "thumbs" / ".immich").exists()
+    config.unlink()
+    manifest.unlink()
+
+
+def check_recovery_login(engine, directory):
+    endpoint = str(directory / "auth.sock")
+    handler = engine["wait_for_drive_login"]
+    namespace = handler.__globals__
+    original = namespace["recovery_http"]
+    responses = []
+    calls = []
+
+    def telegram(_url, path, body=None, token=None):
+        calls.append(path)
+        if path.endswith("/start"):
+            return 201, {"flowId": "fixture-flow"}
+        if path.endswith("/verify-code"):
+            return 202, {}
+        if path.endswith("/verify-password"):
+            return 200, {"accessToken": body["password"]}
+        return 200, {"userId": 42 if token == "right-account" else 99}
+
+    def serve():
+        try:
+            handler(endpoint, "http://127.0.0.1:12345", 42, "archive")
+            responses.append("ok")
+        except Exception as error:
+            responses.append(error)
+
+    def send(action, value):
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(4)
+            client.connect(endpoint)
+            client.sendall(json.dumps({"action": action, "value": value}).encode() + b"\n")
+            with client.makefile("rb") as stream:
+                return json.loads(stream.readline())
+
+    namespace["recovery_http"] = telegram
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        for _ in range(50):
+            if Path(endpoint).exists():
+                break
+            time.sleep(0.02)
+        assert send("start", "+12345678901")["step"] == "code"
+        assert send("code", "12345")["step"] == "password"
+        wrong = send("password", "wrong-account")
+        assert not wrong["ok"] and wrong["step"] == "phone"
+        assert send("start", "+12345678901")["ok"]
+        assert send("code", "12345")["ok"]
+        assert send("password", "right-account")["step"] == "complete"
+        thread.join(timeout=5)
+        assert responses == ["ok"] and not Path(endpoint).exists()
+        assert "/v1/api-keys" not in calls
+    finally:
+        if thread.is_alive() and Path(endpoint).exists():
+            send("cancel", "")
+            thread.join(timeout=5)
+        namespace["recovery_http"] = original
 
 
 def main():
@@ -47,6 +162,7 @@ def main():
         state.mkdir()
         (state / "immich_db_pass.txt").write_text("disposable")
         storage = root / "storage"
+        (storage / "upload").mkdir(parents=True)
         os.environ.update(TD_HOME=str(root), TD_STATE=str(state), TD_CONFIG=str(config),
                           TD_ACCOUNTS=str(root / "accounts.json"), TD_STORAGE=str(storage))
         wizard = runpy.run_path(str(MODULE / "wizard-server.py"))
@@ -88,9 +204,69 @@ def main():
             assert code == 200 and request("/api/status")[0] == 401
             cookie = reset_cookie
             assert request("/api/status")[0] == 200
+            assert request("/api/access", {"minutes": 45, "networks": ["wifi"]})[0] == 200
+            assert wizard["wizard_open"](network="wifi") and not wizard["wizard_open"](network="tailscale")
+            assert request("/api/access", {"minutes": 15, "networks": ["wifi", "tailscale"]})[0] == 200
+            assert wizard["wizard_open"](network="wifi") and wizard["wizard_open"](network="tailscale")
+            assert not wizard["wizard_open"]()
+            assert wizard["remote_network"]("100.94.0.2", "100.94.0.3") == "tailscale"
+            assert wizard["remote_network"]("8.8.8.8", "100.94.0.3") is None
+            assert request("/api/access", {"close": True})[0] == 200
+            assert not wizard["wizard_open"](network="wifi")
             print("Fresh wizard login, loopback reset, and local PostgreSQL setup passed.")
 
+            settings = wizard["handle_first_run_setup"].__globals__
+            initial = request("/api/layout", {"accounts": [{"id": "a", "role": "split"}]})[1]
+            assert initial["ok"] and not initial["staged"], initial
+            active_layout = json.loads((root / "accounts.json").read_text())
+            active_id = active_layout["accounts"][0]["id"]
+            original_check = settings["handle_precheck"]
+            original_rclone = settings["rclone_bin"]
+            fake_rclone = root / "rclone"
+            fake_rclone.write_text("#!/bin/sh\nexit 0\n")
+            fake_rclone.chmod(0o700)
+            settings["handle_precheck"] = lambda: (200, {"ok": True})
+            settings["rclone_bin"] = lambda: str(fake_rclone)
+            draft = {"accounts": [{"id": active_id, "role": "split"}, {"id": "test-backup", "role": "backup"}]}
+            assert request("/api/layout", draft)[1]["staged"]
+            assert json.loads((root / "accounts.json").read_text()) == active_layout
+            assert request("/api/check-connection", {"accountId": "test-backup"})[1]["ok"]
+            assert request("/api/apply-layout", {"plan": False})[0] == 409
+            assert request("/api/apply-layout", {"plan": True})[1]["started"]
+            for _ in range(100):
+                result = request("/api/apply-status")[1]
+                if not result["running"]:
+                    break
+                time.sleep(0.05)
+            assert result["ok"], result
+            assert json.loads((root / "accounts.json").read_text()) == active_layout
+            draft["accounts"][1]["id"] = "other-backup"
+            assert request("/api/layout", draft)[1]["staged"]
+            assert request("/api/apply-layout", {"plan": False})[0] == 409
+            (state / "layout-pending.json").unlink()
+            settings["handle_precheck"] = original_check
+            settings["rclone_bin"] = original_rclone
+            print("Storage draft, account connection check, and stale preview rejection passed.")
+
             engine = runpy.run_path(str(MODULE / "backup-engine.py"))
+            pg_image = root / "images" / "immich-postgres"
+            pg_socket = pg_image / "run" / "postgresql" / ".s.PGSQL.5432"
+            pg_data = root / "appdata" / "immich" / "postgres"
+            pg_data.mkdir(parents=True)
+            pg_socket.parent.mkdir(parents=True)
+            (pg_data / "postmaster.pid").write_text(str(os.getpid()))
+            pg_socket.with_suffix(".5432.lock").write_text(str(os.getpid()))
+            assert "postmaster.pid, .s.PGSQL.5432.lock" in engine["homedroid_pg_startup_error"](str(pg_image))
+            with socket.socket(socket.AF_UNIX) as fixture_socket:
+                fixture_socket.bind(str(pg_socket))
+                fixture_socket.listen(1)
+                assert "socket responds" in engine["homedroid_pg_startup_error"](str(pg_image))
+            print("PostgreSQL diagnosis distinguishes a reused PID from a listening socket.")
+            check_media_round_trip(engine, root)
+            assert request("/api/backup")[1]["lastMediaCopy"] > 0
+            print("Local media backup and restore, with optional thumbnails and videos, passed with simulated rclone.")
+            check_recovery_login(engine, root)
+            print("Isolated Telegram sign-in rejected the wrong account and kept the existing API key.")
             restore = engine["cmd_restore"]
             restore_env = restore.__globals__
             restore_env["_kill_teldrive"] = lambda: None
@@ -138,7 +314,9 @@ def main():
             archive = io.BytesIO()
             with tarfile.open(fileobj=archive, mode="w:gz") as tar:
                 links = json.dumps([{"rel": "test.jpg", "target": "../teldrive-a/immich/upload/test.jpg"}])
-                for name, content in {"config.toml": config_contents, "symlinks.json": links.encode()}.items():
+                preferences = json.dumps({"nightly": True, "hour": 7, "keep": 0, "destinations": ["bot", "archive"]})
+                for name, content in {"config.toml": config_contents, "symlinks.json": links.encode(),
+                                      "backup-preferences.json": preferences.encode()}.items():
                     member = tarfile.TarInfo(name)
                     member.size = len(content)
                     tar.addfile(member, io.BytesIO(content))
@@ -182,7 +360,7 @@ def main():
             boot = {
                 "format": engine["FORMAT"], "key": base64.b64encode(key).decode(),
                 "date": date, "files": files, "destinations": ["bot", "archive"],
-                "parts": parts, "bot": {"token": "fixture"},
+                "parts": parts, "bot": {"token": "123456:fixture_only", "chat_id": "987654321", "digest_hour": 6},
             }
             boot_file = bundle.parent / "bootstrap.json"
             boot_file.write_text(json.dumps(boot))
@@ -213,11 +391,24 @@ def main():
             sql("postgres", "DROP DATABASE teldrive;")
             sql("postgres", "DROP ROLE teldrive;")
             sql("postgres", "CREATE DATABASE immich;")
+            with patch.dict(restore_env, {"dump_db": Mock(side_effect=OSError("fixture disk full"))}):
+                assert restore(args) != 0
+            assert not sql("postgres", "SELECT 1 FROM pg_database WHERE datname='teldrive';")
             assert restore(args) == 0
             assert sql("teldrive", "SELECT id FROM restored_fixture;") == "42"
             assert sql("immich", "SELECT id FROM restored_fixture;") == "42"
+            snapshots = list((root / "backups").glob("pre-restore-*/immich.sql.gz"))
+            assert len(snapshots) == 1 and gzip.decompress(snapshots[0].read_bytes())
             assert config.read_bytes() == config_contents
             assert (storage / "upload" / "test.jpg").is_symlink()
+            bot_settings = state / "telegram.conf"
+            assert bot_settings.stat().st_mode & 0o777 == 0o600
+            assert engine["load_bot_creds"]() == ("123456:fixture_only", "987654321")
+            assert engine["load_bot_settings"]()["digest_hour"] == "6"
+            assert engine["load_cfg"]()["hour"] == 7 and engine["load_cfg"]()["keep"] == 0
+            assert engine["get_key"]() == key
+            assert (state / "bootstrap-pass.txt").read_text() == "test-bootstrap-password"
+            assert request("/api/status")[0] == 200
             sql("teldrive", "DROP TABLE restored_fixture;")
             args.src, args.from_drive, args.with_immich = None, "archive", False
             assert restore(args) == 0
@@ -252,9 +443,11 @@ def main():
             )
             server_fixture.chmod(0o700)
             os.environ["TD_TELDRIVE"] = str(server_fixture)
+            bot_settings.unlink()
             args.src, args.from_drive, args.bundle_drive = saved, None, "archive"
             assert restore(args) == 0
             assert sql("teldrive", "SELECT id FROM restored_fixture;") == "42"
+            assert engine["load_bot_creds"]() == ("123456:fixture_only", "987654321")
             assert not sql("postgres", "SELECT 1 FROM pg_database WHERE datname LIKE 'td_recover_%';")
             assert not sql("postgres", "SELECT 1 FROM pg_roles WHERE rolname LIKE 'td_recover_%';")
             print("Bot and indexed-drive fixtures restored with no existing Teldrive index.")

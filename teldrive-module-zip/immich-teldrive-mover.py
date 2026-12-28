@@ -8,12 +8,13 @@ library and the rclone binary, so no bash is needed.
 import fcntl
 import json
 import os
-import shutil
-import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
+
+from rclone_mount import verify_mounted_file
 
 TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
 def _read_state_media_root():
@@ -47,31 +48,62 @@ BKSTAMP = os.path.join(TD_HOME, ".immich-teldrive-backup.stamp")
 BACKUP_LOG = os.path.join(TD_HOME, "immich-teldrive-backup.log")
 TD_STATE = os.environ.get("TD_STATE", os.path.join(TD_HOME, ".state"))
 BACKUP_SIZES_FILE = os.path.join(TD_STATE, "mover-backup-sizes.json")
+MEDIA_COPY_FILE = os.path.join(TD_STATE, "immich-media-copies.json")
 BACKUP_EVERY = int(os.environ.get("TD_BACKUP_SECONDS", "300"))
 OWNER = 10276
 SIZE_CACHE_FILE = os.path.join(TD_STATE, "mover-sizes.json")
 SIZE_CACHE_TTL = 300
-FILE_TIMEOUT = 45
+MOVE_JOURNAL = os.path.join(TD_STATE, "pending-moves.json")
 
 
-class _FuseTimeout(Exception):
-    pass
-
-
-def _alarm_handler(signum, frame):
-    raise _FuseTimeout("rclone mount operation timed out")
-
-
-class _timeout:
-    def __init__(self, secs):
-        self.secs = secs
-
-    def __enter__(self):
-        signal.setitimer(signal.ITIMER_REAL, self.secs)
-
-    def __exit__(self, *a):
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        return False
+def copy_immich_media(backups):
+    """Keep local originals and optionally generated media on backup drives."""
+    try:
+        with open(os.path.join(TD_STATE, "backup-config.json"), encoding="utf-8") as handle:
+            cfg = json.load(handle)
+    except (OSError, ValueError):
+        cfg = {}
+    folders = ["upload", "library", "profile"]
+    if cfg.get("copy_generated") is True:
+        folders += ["thumbs", "encoded-video"]
+    sources = {}
+    for folder in folders:
+        source = os.path.join(STORAGE, folder)
+        if not os.path.isdir(source):
+            continue
+        pending = [source]
+        while pending:
+            path = pending.pop()
+            with os.scandir(path) as entries:
+                children = list(entries)
+            if any(item.name != ".immich" and item.is_file(follow_symlinks=False) for item in children):
+                sources[folder] = source
+                break
+            pending.extend(item.path for item in children if item.is_dir(follow_symlinks=False))
+    results = {}
+    for _, remote in backups:
+        copied = {}
+        for folder, source in sources.items():
+            result = subprocess.run(
+                [RCLONE, "--config", RCONF, "copy", source, f"{remote}:immich-local/{folder}",
+                 "--exclude", ".immich", "--timeout", "10m", "--contimeout", "1m"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            if result.returncode == 0:
+                copied[folder] = int(time.time())
+            with open(BACKUP_LOG, "a", encoding="utf-8") as handle:
+                handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} local media copy {folder} to {remote}: exit {result.returncode}\n")
+        if copied:
+            results[remote] = copied
+    temp = MEDIA_COPY_FILE + ".tmp"
+    with open(temp, "w", encoding="utf-8") as handle:
+        json.dump(results, handle)
+    os.replace(temp, MEDIA_COPY_FILE)
+    if results:
+        stamp = os.path.join(TD_STATE, "immich-media-last-copy")
+        with open(stamp + ".tmp", "w", encoding="utf-8") as handle:
+            handle.write(str(max(ts for folders in results.values() for ts in folders.values())))
+        os.replace(stamp + ".tmp", stamp)
 
 
 def _fix_symlink_label(path, ref_dir):
@@ -92,8 +124,38 @@ def _fix_symlink_label(path, ref_dir):
         if ctx:
             subprocess.check_call(["chcon", "-h", ctx, path],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
     except Exception:
         pass
+    return False
+
+
+def _file_version(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def move_verified(src, relative, mount, remote, original):
+    """Keep the original until rclone committed it and Immich can reach its mount."""
+    remote_path = f"{remote}:immich/upload/{relative}"
+    runner = [RCLONE, "--config", RCONF]
+    subprocess.run(runner + ["copyto", "--immutable", "--checksum", src, remote_path],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
+    output = subprocess.check_output(runner + ["lsjson", "--stat", remote_path],
+                                     stderr=subprocess.DEVNULL, timeout=25)
+    if json.loads(output).get("Size") != original.st_size:
+        raise OSError("Remote file size did not match")
+    destination = os.path.join(STORAGE, mount, "immich", "upload", relative)
+    verify_mounted_file(RCLONE, os.path.join(STORAGE, mount), destination, original.st_size)
+    parent = os.path.dirname(src)
+    with tempfile.TemporaryDirectory(prefix=".teldrive-link-", dir=parent) as temp:
+        staged = os.path.join(temp, "link")
+        os.symlink(os.path.relpath(destination, parent), staged)
+        os.chown(staged, OWNER, OWNER, follow_symlinks=False)
+        if not _fix_symlink_label(staged, parent):
+            raise OSError("Could not apply the Immich file link security label")
+        if _file_version(os.stat(src, follow_symlinks=False)) != _file_version(original):
+            raise OSError("Local original changed during upload")
+        os.replace(staged, src)
 
 
 def log(msg):
@@ -154,10 +216,6 @@ def scan_pending():
 
 def main():
     rotate(LOG)
-    try:
-        signal.signal(signal.SIGALRM, _alarm_handler)
-    except Exception:
-        pass
     if not os.path.isfile(ACCOUNTS):
         log("accounts file missing; skipping")
         return 0
@@ -242,71 +300,48 @@ def main():
                 except Exception:
                     pass
 
-        consec_timeouts = 0
-        for src, size in pending:
-            # Size-stability check: skip files still being written.
-            try:
-                st2 = os.stat(src, follow_symlinks=False)
-                if st2.st_size != size:
-                    log("SKIP %s (size changed during scan)" % os.path.relpath(src, UPLOAD))
-                    continue
-            except Exception:
-                continue
-            rel = os.path.relpath(src, UPLOAD)
-            best = min(active, key=lambda s: bytes_by_mount.get(s[1], 0))
-            acc_id, mount, remote = best
-            dst = os.path.join(STORAGE, mount, "immich", "upload", rel)
-            dirpart = os.path.dirname(rel)
-            up = 1 if dirpart in ("", ".") else dirpart.count("/") + 2
-            link_target = ("../" * up) + mount + "/immich/upload/" + rel
-            ok = False
-            timed_out = False
-            for attempt in (1, 2, 3):
-                try:
-                    with _timeout(FILE_TIMEOUT):
-                        os.makedirs(os.path.dirname(dst), exist_ok=True)
-                        shutil.move(src, dst)
-                except _FuseTimeout:
-                    timed_out = True
-                    log("TIMEOUT %s (rclone mount not responding)" % rel)
-                    break
-                except Exception:
-                    time.sleep(attempt * 10)
-                    continue
-                try:
-                    os.symlink(link_target, src)
-                    try:
-                        os.chown(src, OWNER, OWNER, follow_symlinks=False)
-                    except Exception:
-                        pass
-                    _fix_symlink_label(src, UPLOAD)
-                    log("moved %s to %s" % (rel, remote))
-                    bytes_by_mount[mount] = bytes_by_mount.get(mount, 0) + size
-                    ok = True
-                    break
-                except Exception:
-                    try:
-                        with _timeout(FILE_TIMEOUT):
-                            shutil.move(dst, src)
-                    except Exception as _mb:
-                        log("CRITICAL: file may be lost: %s (move-back failed: %s)" % (rel, _mb))
-                    time.sleep(attempt * 10)
+        try:
+            with open(MOVE_JOURNAL, encoding="utf-8") as handle:
+                journal = json.load(handle)
+        except (OSError, ValueError):
+            journal = {}
 
-            if ok:
-                consec_timeouts = 0
+        def save_journal():
+            os.makedirs(TD_STATE, exist_ok=True)
+            with open(MOVE_JOURNAL + ".tmp", "w", encoding="utf-8") as handle:
+                json.dump(journal, handle)
+            os.replace(MOVE_JOURNAL + ".tmp", MOVE_JOURNAL)
+
+        stalled = set()
+        for src, size in pending:
+            rel = os.path.relpath(src, UPLOAD)
+            try:
+                original = os.stat(src, follow_symlinks=False)
+                if not stat.S_ISREG(original.st_mode) or original.st_size != size:
+                    continue
+                choices = [account for account in active if account[1] not in stalled]
+                recorded = journal.get(rel)
+                if recorded:
+                    choices = [account for account in choices if list(account[1:]) == recorded]
+                if not choices:
+                    continue
+                _, mount, remote = min(choices, key=lambda account: bytes_by_mount.get(account[1], 0))
+                if not recorded:
+                    journal[rel] = [mount, remote]
+                    save_journal()
                 try:
-                    os.makedirs(TD_STATE, exist_ok=True)
-                    with open(SIZE_CACHE_FILE, "w") as _sf:
-                        json.dump({"ts": time.time(), "bytes": bytes_by_mount}, _sf)
-                except Exception:
-                    pass
-            elif timed_out:
-                consec_timeouts += 1
-                if consec_timeouts >= 3:
-                    log("mount unresponsive; aborting this pass")
-                    break
-            else:
-                log("FAILED %s (will retry next pass)" % rel)
+                    move_verified(src, rel, mount, remote, original)
+                except subprocess.TimeoutExpired:
+                    stalled.add(mount)
+                    raise
+                journal.pop(rel, None)
+                save_journal()
+                log("moved %s to %s" % (rel, remote))
+                bytes_by_mount[mount] = bytes_by_mount.get(mount, 0) + size
+                with open(SIZE_CACHE_FILE, "w", encoding="utf-8") as handle:
+                    json.dump({"ts": time.time(), "bytes": bytes_by_mount}, handle)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                log("Local original kept; will retry %s." % rel)
     finally:
         try:
             if lock_fh is not None:
@@ -405,6 +440,7 @@ def main():
                                             time.strftime("%a %b %d %H:%M:%S %Y"), sremote, bremote, p.returncode))
                             except Exception:
                                 pass
+                    copy_immich_media(backups)
                     # Measure backup remote sizes for the bot display.
                     try:
                         bs = {}

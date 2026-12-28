@@ -22,108 +22,140 @@ fi
 
 if [ ! -f "$ACCOUNTS" ]; then exit 0; fi
 
-# Need at least one active split mount before sweeping.
-ACTIVE=$("$PY" - "$ACCOUNTS" "$STORAGE" <<'PY'
-import json, sys
-try:
-    d = json.load(open(sys.argv[1]))
-except Exception:
-    sys.exit(0)
-storage = sys.argv[2].rstrip("/")
-mounts = open("/proc/mounts").read()
-for a in d.get("accounts", []):
-    if a.get("role") == "split" and a.get("mount"):
-        mp = storage + "/" + a["mount"]
-        if (" " + mp + " fuse.rclone ") in mounts:
-            print("1"); break
-PY
-)
-[ "$ACTIVE" = "1" ] || exit 0
-touch "$STAMP"
-
+export SW_HOME="$TD_HOME" SW_STATE="${TD_STATE:-$TD_HOME/.state}" SW_STAMP="$STAMP"
 export SW_STORAGE="$STORAGE" SW_ACCOUNTS="$ACCOUNTS" SW_RCLONE="$RCLONE" SW_CONF="$RCONF" SW_LOG="$LOG" SW_MAX_AGE="$MAX_AGE"
 "$PY" - <<'PY'
-import calendar, json, os, subprocess, time
-UPLOAD = os.environ["SW_STORAGE"] + "/upload"
-LOG = os.environ["SW_LOG"]
-RCLONE = os.environ["SW_RCLONE"]
-CONF = os.environ["SW_CONF"]
-MAX_AGE = int(os.environ["SW_MAX_AGE"])
+import contextlib
+from datetime import datetime
+import fcntl
+import json
+import os
+from pathlib import Path, PurePosixPath
+import subprocess
+import time
 
-try:
-    data = json.load(open(os.environ["SW_ACCOUNTS"]))
-except Exception as e:
-    print("sweep: cannot read accounts:", e); raise SystemExit(0)
+home = Path(os.environ["SW_HOME"])
+state = Path(os.environ["SW_STATE"])
+storage = Path(os.environ["SW_STORAGE"])
+upload = storage / "upload"
+accounts = Path(os.environ["SW_ACCOUNTS"])
+log = Path(os.environ["SW_LOG"])
+candidate_file = state / "orphan-candidates.json"
+layout = json.loads(accounts.read_text()).get("accounts") or []
+splits = {row["rclone_remote"]: row["mount"] for row in layout
+          if row.get("role") == "split" and row.get("mount") and row.get("rclone_remote")}
+backups = {row["rclone_remote"] for row in layout if row.get("role") == "backup" and row.get("rclone_remote")}
+snapshot = {"splits": splits, "backups": sorted(backups), "storage": str(storage)}
+mounts = {row[1] for line in Path("/proc/mounts").read_text().splitlines()
+          if len(row := line.split()) > 2 and row[2] == "fuse.rclone"}
+mounts = {mount.replace("\\040", " ") for mount in mounts}
 
-splits = []   # (id, mount, remote)
-backups = []  # (id, remote)
-for a in data.get("accounts", []):
-    rem = a.get("rclone_remote")
-    if not rem:
-        continue
-    if a.get("role") == "split" and a.get("mount"):
-        splits.append((a.get("id", ""), a["mount"], rem))
-    elif a.get("role") == "backup":
-        backups.append((a.get("id", ""), rem))
-if not splits:
+if not splits or any(str(storage / mount) not in mounts for mount in splits.values()):
+    print("sweep: waiting for every split mount")
     raise SystemExit(0)
 
-ref = {}  # account id -> set of relative paths under immich/upload
-mount_to_id = {}
-for acc_id, mount, _ in splits:
-    ref[acc_id] = set()
-    mount_to_id[mount] = acc_id
+def paused():
+    return any((state / flag).exists() for flag in (
+        "repair-in-progress", "wizard-restart-in-progress", "layout-pending.json", "layout-pending.json.applying"
+    ))
 
-for root, dirs, files in os.walk(UPLOAD):
-    for f in files:
-        p = os.path.join(root, f)
-        if not os.path.islink(p):
-            continue
-        tgt = os.readlink(p)
-        if not os.path.isabs(tgt):
-            tgt = os.path.normpath(os.path.join(root, tgt))
-        for mount, acc_id in mount_to_id.items():
-            marker = "/" + mount + "/immich/upload/"
-            if marker in tgt:
-                ref[acc_id].add(tgt.split(marker, 1)[1])
-                break
-
-all_ref = set()
-for s in ref.values():
-    all_ref |= s
-
-deleted = 0
-
-def sweep_remote(remote, keep):
-    global deleted
+with contextlib.ExitStack() as locks:
     try:
-        out = subprocess.check_output(
-            [RCLONE, "--config", CONF, "lsjson", "-R", "--files-only", remote + ":immich/upload"],
-            stderr=subprocess.DEVNULL, timeout=300)
-        items = json.loads(out)
-    except Exception as e:
-        print("sweep: listing failed for", remote, e); return
-    now = time.time()
-    for it in items:
-        path = it.get("Path", "")
-        if not path or path in keep:
-            continue
+        for path in (home / ".immich-teldrive-mover.lockfile", home / ".immich-teldrive-backup.lockfile",
+                     state / "backup-engine.lock", state / "storage-layout.lock"):
+            handle = locks.enter_context(path.open("a"))
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("sweep: another storage job is active")
+        raise SystemExit(0)
+    if paused():
+        raise SystemExit(0)
+
+    refs = {remote: set() for remote in splits}
+    pending = set()
+    prefixes = {remote: str(storage / mount / "immich" / "upload") + "/"
+                for remote, mount in splits.items()}
+    todo = [upload]
+    try:
+        while todo:
+            directory = todo.pop()
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        target = os.path.normpath(os.path.join(directory, os.readlink(entry.path)))
+                        for remote, prefix in prefixes.items():
+                            if target.startswith(prefix):
+                                refs[remote].add(target[len(prefix):])
+                                break
+                        else:
+                            raise ValueError("unexpected file link target")
+                    elif entry.is_dir(follow_symlinks=False):
+                        todo.append(Path(entry.path))
+                    elif entry.is_file(follow_symlinks=False):
+                        pending.add(str(Path(entry.path).relative_to(upload)))
+    except (OSError, ValueError):
+        print("sweep: file-link scan incomplete; no files deleted")
+        raise SystemExit(0)
+
+    all_refs = set().union(*refs.values())
+    if not all_refs:
+        print("sweep: no verified file links; no files deleted")
+        raise SystemExit(0)
+    try:
+        old = json.loads(candidate_file.read_text())
+        previous = old["candidates"] if old["layout"] == snapshot else {}
+    except (OSError, ValueError, KeyError, TypeError):
+        previous = {}
+    runner = [os.environ["SW_RCLONE"], "--config", os.environ["SW_CONF"]]
+    state_candidates = {}
+    cutoff = time.time() - int(os.environ["SW_MAX_AGE"])
+    for remote in sorted(set(splits) | backups):
+        keep = (all_refs if remote in backups else refs[remote]) | pending
         try:
-            ts = calendar.timegm(time.strptime(it.get("ModTime", "")[:19], "%Y-%m-%dT%H:%M:%S"))
-        except Exception:
-            ts = now - MAX_AGE - 1
-        if now - ts < MAX_AGE:
-            continue
-        subprocess.run([RCLONE, "--config", CONF, "deletefile", remote + ":immich/upload/" + path],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
-        with open(LOG, "a") as lf:
-            lf.write(time.strftime("%a %b %d %H:%M:%S %Y") + " orphan-deleted " + remote + " " + path + "\n")
-        deleted += 1
-
-for acc_id, mount, remote in splits:
-    sweep_remote(remote, ref.get(acc_id, set()))
-for acc_id, remote in backups:
-    sweep_remote(remote, all_ref)
-
-print("sweep complete, deleted", deleted)
+            output = subprocess.check_output(runner + ["lsjson", "-R", "--files-only", remote + ":immich/upload"],
+                                             stderr=subprocess.DEVNULL, timeout=300)
+            items = json.loads(output)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            print("sweep: a drive listing failed; no files deleted")
+            raise SystemExit(0)
+        candidates = {}
+        for item in items:
+            path = item.get("Path", "")
+            timestamp = item.get("ModTime", "")
+            if not path or path in keep or path.startswith("/") or ".." in PurePosixPath(path).parts:
+                continue
+            try:
+                modified = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+                if modified.tzinfo is None:
+                    continue
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if modified.timestamp() < cutoff:
+                candidates[path] = [timestamp, item.get("Size"), item.get("ID")]
+        state_candidates[remote] = candidates
+    if paused() or json.loads(accounts.read_text()).get("accounts") != layout:
+        print("sweep: layout changed; no files deleted")
+        raise SystemExit(0)
+    deleted = 0
+    with log.open("a") as report:
+        for remote, candidates in state_candidates.items():
+            for path, version in list(candidates.items()):
+                if previous.get(remote, {}).get(path) != version:
+                    continue
+                try:
+                    result = subprocess.run(runner + ["deletefile", remote + ":immich/upload/" + path],
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+                except subprocess.TimeoutExpired:
+                    report.write(f"sweep delete timed out on {remote}\n")
+                    continue
+                if result.returncode:
+                    report.write(f"sweep delete failed on {remote}\n")
+                else:
+                    candidates.pop(path)
+                    deleted += 1
+        report.write(f"sweep complete: {deleted} deleted; {sum(map(len, state_candidates.values()))} candidates\n")
+    temporary = candidate_file.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"layout": snapshot, "candidates": state_candidates}))
+    temporary.replace(candidate_file)
+    Path(os.environ["SW_STAMP"]).touch()
 PY

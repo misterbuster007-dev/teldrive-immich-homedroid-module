@@ -1,25 +1,30 @@
-import os, zipfile, stat
-SRC = "/mnt/c/Users/Richard/Downloads/Telegram_cloud_Project/teldrive-module-zip"
-OUT = "/mnt/c/Users/Richard/Downloads/Telegram_cloud_Project/teldrive-immich-homedroid-module.zip"
-try: os.remove(OUT)
-except FileNotFoundError: pass
-with zipfile.ZipFile(OUT, "w", zipfile.ZIP_DEFLATED) as z:
-    for root, dirs, files in os.walk(SRC):
-        dirs[:] = [d for d in dirs if d != "__pycache__"]
-        rel_root = os.path.relpath(root, SRC)
-        if rel_root != ".":
-            arc = rel_root.replace(os.sep, "/") + "/"
-            zi = zipfile.ZipInfo(arc); zi.compress_type = zipfile.ZIP_DEFLATED
-            zi.external_attr = (stat.S_IMODE(os.stat(root).st_mode) | 0o040000) << 16
-            z.writestr(zi, "")
-        for fn in files:
-            if fn.endswith(".pyc"): continue
-            full = os.path.join(root, fn)
-            arc = os.path.relpath(full, SRC).replace(os.sep, "/")
-            zi = zipfile.ZipInfo(arc); zi.compress_type = zipfile.ZIP_DEFLATED
-            st = os.stat(full)
-            zi.external_attr = (stat.S_IMODE(st.st_mode) | 0o100000) << 16
-            zi.date_time = (2026, 12, 25, 0, 0, 0)
-            with open(full, "rb") as f: data = f.read()
-            z.writestr(zi, data)
-print("done")
+import argparse
+import os
+from pathlib import Path
+import stat
+import tempfile
+import zipfile
+
+PROJECT = Path(__file__).resolve().parent
+SRC = PROJECT / "teldrive-module-zip"
+parser = argparse.ArgumentParser(description="Build the Homedroid module ZIP.")
+parser.add_argument("--output", type=Path, default=PROJECT / "teldrive-immich-homedroid-module.zip")
+args = parser.parse_args()
+with tempfile.NamedTemporaryFile(dir=args.output.parent, suffix=".zip", delete=False) as staging:
+    temporary_zip = Path(staging.name)
+try:
+    with zipfile.ZipFile(temporary_zip, "w", zipfile.ZIP_DEFLATED) as archive:
+        for root, dirs, files in os.walk(SRC):
+            dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+            for name in sorted(files):
+                if name.endswith(".pyc"):
+                    continue
+                source = Path(root) / name
+                entry = zipfile.ZipInfo(source.relative_to(SRC).as_posix(), (2026, 12, 25, 0, 0, 0))
+                entry.compress_type = zipfile.ZIP_DEFLATED
+                entry.external_attr = (stat.S_IMODE(source.stat().st_mode) | stat.S_IFREG) << 16
+                archive.writestr(entry, source.read_bytes())
+    temporary_zip.replace(args.output)
+finally:
+    temporary_zip.unlink(missing_ok=True)
+print(args.output)

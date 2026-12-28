@@ -811,7 +811,7 @@ def set_digest_hour(h):
 def digest_menu():
     return {"inline_keyboard": [
         [{"text": "Digest time", "callback_data": "digesttime"}],
-        [{"text": "Back", "callback_data": "menu"}],
+        [{"text": "Back to Tools", "callback_data": "tools"}],
     ]}
 
 
@@ -881,6 +881,9 @@ def mover_text():
              "Timeouts: %d" % timeouts]
     if last:
         lines.append("Last move: %s" % last[:120])
+    media_copy = tg.last_media_copy(TD_STATE)
+    if media_copy:
+        lines.append("Last local media copy: " + time.strftime("%Y-%m-%d %H:%M", time.localtime(media_copy)))
     # Map mount folder names to account names and remotes.
     names = {}
     try:
@@ -953,7 +956,7 @@ def mover_text():
 def mover_menu():
     return {"inline_keyboard": [
         [{"text": "Refresh sizes", "callback_data": "refresh_sizes"}],
-        [{"text": "Back", "callback_data": "menu"}],
+        [{"text": "Back to Tools", "callback_data": "tools"}],
     ]}
 
 
@@ -1317,7 +1320,7 @@ def bk_engine():
 
 
 def bk_load_cfg():
-    cfg = {"nightly": False, "hour": 3, "keep": 7, "destinations": ["bot"], "immich": True}
+    cfg = {"nightly": False, "hour": 3, "keep": 0, "destinations": ["bot"], "immich": True}
     try:
         cfg.update(json.load(open(BACKUP_CONF)) or {})
     except Exception:
@@ -1395,7 +1398,7 @@ def enc_menu():
     on = enc_enabled()
     return {"inline_keyboard": [
         [{"text": "Turn " + ("OFF" if on else "ON"), "callback_data": "enc_toggle"}],
-        [{"text": "Back", "callback_data": "menu"}],
+        [{"text": "Back to Tools", "callback_data": "tools"}],
     ]}
 
 
@@ -1405,7 +1408,7 @@ def backup_text():
     lines = ["Backups: %s" % (("ON (nightly at %02d:00)" % int(cfg.get("hour", 3)))
                               if cfg.get("nightly") else "OFF")]
     lines.append("Destinations: " + (", ".join(cfg.get("destinations") or []) or "none"))
-    lines.append("Keep: %d" % int(cfg.get("keep", 7)))
+    lines.append("Keep local copies: %d" % int(cfg.get("keep", 0)))
     lines.append("Immich database: " + ("yes" if cfg.get("immich", True) else "no"))
     if st.get("last_run"):
         lines.append("Last run: %s - %s" % (
@@ -1415,6 +1418,8 @@ def backup_text():
         lines.append("No backup yet.")
     if st.get("running"):
         lines.append("A backup job is running now.")
+    for destination, result in (st.get("destination_results") or {}).items():
+        lines.append("%s: %s" % (destination, result))
     return "\n".join(lines)
 
 
@@ -1433,7 +1438,8 @@ def backup_menu():
     rows.append([{"text": "Hour -1", "callback_data": "bkp_hour:-1"},
                  {"text": "%02d:00" % h, "callback_data": "backup"},
                  {"text": "Hour +1", "callback_data": "bkp_hour:1"}])
-    rows.append([{"text": "Restore latest (confirm)", "callback_data": "bkp_restore"}])
+    rows.append([{"text": "Restore latest", "callback_data": "bkp_restore"},
+                 {"text": "Restore wizard", "callback_data": "bkp_wizard"}])
     rows.append([{"text": "Back", "callback_data": "menu"}])
     return {"inline_keyboard": rows}
 
@@ -1499,6 +1505,21 @@ def bk_maybe_nightly():
         log("nightly backup not started: %s" % err)
     else:
         log("nightly backup started")
+
+
+def wizard_access_reply(restore=False):
+    back = {"text": "Back", "callback_data": "backup" if restore else "menu"}
+    try:
+        until = tg.open_wizard_window()
+    except OSError:
+        return "Could not open wizard access.", {"inline_keyboard": [[back]]}
+    url = tg.wizard_url() + ("#backupCard" if restore else "")
+    keyboard = {"inline_keyboard": [
+        [{"text": "Open wizard", "url": url}],
+        [{"text": "Close wizard access opened by bot", "callback_data": "wizard_close"}, back],
+    ]}
+    return "Wizard access is open until %s. Sign in with your wizard login." % (
+        time.strftime("%H:%M", time.localtime(until))), keyboard
 
 
 def handle_command(chat_id, text, message_id):
@@ -1606,15 +1627,8 @@ def handle_command(chat_id, text, message_id):
         return
 
     if cmd == "/wizard" or cmd == "/wizardlink":
-        try:
-            until = tg.open_wizard_window()
-            note = "Wizard open until %s" % time.strftime("%H:%M", time.localtime(until))
-        except Exception as e:
-            note = "Could not open wizard window: %s" % e
-        url = tg.wizard_url()
-        kb = {"inline_keyboard": [[{"text": "Open wizard", "url": url}],
-                                   [{"text": "Back", "callback_data": "menu"}]]}
-        tg.send_message(note + ": " + url, reply_markup=kb)
+        note, keyboard = wizard_access_reply()
+        tg.send_message(note, reply_markup=keyboard)
         return
 
     if cmd == "/sendlog" or cmd == "/crashlog":
@@ -1702,6 +1716,8 @@ def handle_callback(chat_id, cb):
     tg.answer_callback(cqid, "OK")
     if data == "status":
         show(mid, "Status:\n" + status_text(), tg.back_main())
+    elif data == "tools":
+        show(mid, "Tools", tg.tools_menu())
     elif data == "logs":
         show(mid, "Watcher log (last 20):\n" + read_tail(WATCH_LOG, 20), tg.logs_menu())
     elif data == "mounts":
@@ -1709,7 +1725,7 @@ def handle_callback(chat_id, cb):
     elif data == "accounts":
         show(mid, "Accounts:\n" + accounts_text(), tg.accounts_menu())
     elif data == "validate":
-        show(mid, validate_text(), tg.back_main())
+        show(mid, validate_text(), tg.back_tools())
     elif data == "unlock":
         _typ, _code = _read_stored_cred()
         if _typ and _code:
@@ -1728,20 +1744,22 @@ def handle_callback(chat_id, cb):
             show(mid, unlock_help_text(), tg.back_main())
     elif data == "restart":
         set_confirm("restart")
-        tg.send_message("Reply /restart again within 60s to confirm Immich image server reset.")
+        tg.send_message("Reply /restart again within 60s to confirm Immich image server reset.",
+                        reply_markup=tg.back_tools())
     elif data == "repair":
         set_confirm("repair")
-        tg.send_message("Reply /repair again within 60s to confirm Immich repair.")
-    elif data == "wizard":
+        tg.send_message("Reply /repair again within 60s to confirm Immich repair.",
+                        reply_markup=tg.back_tools())
+    elif data in ("wizard", "bkp_wizard"):
+        note, keyboard = wizard_access_reply(restore=data == "bkp_wizard")
+        show(mid, note, keyboard)
+    elif data == "wizard_close":
         try:
-            until = tg.open_wizard_window()
-            note = "Wizard open until %s" % time.strftime("%H:%M", time.localtime(until))
-        except Exception as e:
-            note = "Could not open wizard window: %s" % e
-        url = tg.wizard_url()
-        kb = {"inline_keyboard": [[{"text": "Open wizard", "url": url}],
-                                   [{"text": "Back", "callback_data": "menu"}]]}
-        show(mid, note + ": " + url, kb)
+            tg.close_wizard_window()
+            note = "Bot-opened wizard access is closed."
+        except OSError:
+            note = "Could not close bot-opened wizard access."
+        show(mid, note, tg.back_main())
     elif data == "mover":
         show(mid, mover_text(), mover_menu())
     elif data == "refresh_sizes":

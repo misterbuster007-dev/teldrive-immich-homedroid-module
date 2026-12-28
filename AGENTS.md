@@ -82,8 +82,8 @@ this command:
 - Python, node: run in WSL. Build: `python3 build_zip.py` in WSL.
 - Releases: see `ENVIRONMENT.md` (GitHub token from `git credential fill`,
   never print it; bump `module.prop` version; upload asset; check digest).
-- Release source is v0.2.64. The clean Magisk restore used the test ZIP
-  prepared before the version bump.
+- The v0.2.65 candidate passed the clean isolated Magisk installer test.
+  Complete the post-reboot phone checks before publishing it.
 
 ## Backups (backup-engine.py, wizard "3b. Backups", bot "Backups")
 
@@ -95,29 +95,32 @@ this command:
   accounts.json, rclone.conf, symlinks.json, info.json).
 - Destinations are chosen in the wizard or bot: `bot` (Telegram bot chat,
   parts <= 15 MiB) and/or a backup rclone remote (e.g. `teldrive-c`).
-- After each run it writes a small bootstrap file:
-  `/data/adb/teldrive-immich/backups/bootstrap/teldrive-bootstrap-<date>.json`
-  (and `latest.json`). It holds the Teldrive config keys, the backup key and
-  the Telegram file ids. Keep it outside the phone. Never print its contents.
-- Wizard: backup settings (nightly on/off, hour, keep, destinations, Immich
-  on/off), "Back up now", "Download bootstrap file", and "Restore from a
-  bootstrap file" (upload the JSON; optional Immich DB restore).
+- Off-phone recovery uses a password-encrypted bootstrap file, saved at
+  `/data/adb/teldrive-immich/backups/bootstrap/teldrive-bootstrap-<date>.enc`
+  and `latest.enc`. It holds essential Teldrive credentials, Telegram bot
+  part references, and a small index for each verified drive destination.
+  Keep an encrypted copy outside the phone. Never print its contents.
+- The wizard can load a saved, uploaded, pinned bot, or online PostgreSQL
+  bootstrap. Unlock it before choosing where to download the full bundle.
+  Local originals and optional generated media are copied separately.
 - Bot: `/backup` menu (nightly on/off, hour -1/+1, destination toggles,
   "Back up now", "Restore latest" with `/backuprestore` confirm). The bot
   loop starts the nightly run at the chosen hour if last_date != today.
-- Restore needs the bootstrap file: it downloads parts through the Telegram
-  bot API, decrypts, sets the teldrive role and creates/extensions if missing,
-  restores the teldrive DB as the `postgres` superuser (dumps hold postgres
-  owned objects), writes config files, restores Immich links, and stops
-  Teldrive so the supervisor restarts it. Immich DB restore is optional
-  (`--with-immich`). Restore drops `SET transaction_timeout` lines because
-  pg_dump 18 writes them but the phone server is 14.
+- Restore retrieves the full bundle using Telegram bot parts or a drive's
+  small index in a disposable local database. If the selected Telegram
+  session needs renewal, sign in without rotating the rclone API key.
+  Setup verifies Homedroid PostgreSQL readiness. Restore snapshots each
+  existing database it will overwrite, applies the destination Android
+  security label to upload links and folders, and keeps the wizard login
+  created on the destination. Immich database restore is optional. Restore
+  skips the newer `SET transaction_timeout` setting on PostgreSQL 14.
 - Restore was tested to a scratch DB (teldrive + immich, 20261227 bundle):
   rc=0, 40 tables / 9038 symlinks, teldrive role can read, live DB untouched.
   The clean Magisk reinstall restored 39,783 active Teldrive file records
   and 9,054 Immich assets through the wizard using Homedroid PostgreSQL 14.
-  Both split mounts were readable as the Immich UID. Fresh KernelSU
-  installation and empty-device Telegram sign-in are still unverified.
+  Both split mounts were readable. A later real Drive C test fetched all
+  three bundle files after signing in to an isolated index with no session.
+  Fresh KernelSU installation remains unverified.
 
 ## Daily database backup (pg_backup.sh)
 

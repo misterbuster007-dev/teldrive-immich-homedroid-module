@@ -217,15 +217,20 @@ while true; do
 
   NM=0
   if [ "$STORAGE_READY" = "1" ]; then
-    SPLITS=$("$PY" - "$ACCOUNTS" <<'PY'
+    SPLITS=$("$PY" - "$ACCOUNTS" "$TD_STATE/layout-pending.json.applying" <<'PY'
 import json, sys
-try:
-    d = json.load(open(sys.argv[1]))
-except Exception:
-    sys.exit(0)
-for a in d.get("accounts", []):
-    if a.get("role") == "split" and a.get("mount") and a.get("rclone_remote"):
-        print("%s %s %s" % (a.get("id", ""), a["mount"], a["rclone_remote"]))
+mounts = {}
+for path in sys.argv[1:]:
+    try:
+        with open(path) as file:
+            data = json.load(file)
+    except (OSError, ValueError):
+        continue
+    for account in data.get("accounts", []):
+        if account.get("role") == "split" and account.get("mount") and account.get("rclone_remote"):
+            mounts.setdefault(account["mount"], (account.get("id", ""), account["mount"], account["rclone_remote"]))
+for mount in mounts.values():
+    print(*mount)
 PY
 )
 
@@ -257,7 +262,7 @@ PY
     rm -f "$CHK"
   fi
 
-  if [ "$NM" -gt 0 ]; then
+  if [ "$NM" -gt 0 ] && [ ! -f "$TD_STATE/layout-pending.json.applying" ]; then
     MOVER="$TD_MODDIR/immich-teldrive-mover.sh"
     SWEEP="$TD_MODDIR/immich-teldrive-orphan-sweep.sh"
     [ -f "$MOVER" ] && sh "$MOVER"

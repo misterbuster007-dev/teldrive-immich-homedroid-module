@@ -6,14 +6,19 @@ to the local Teldrive server and to rclone. It never prints secrets.
 A wizard login protects the page and APIs.
 """
 import base64
+import configparser
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
+import runpy
 import secrets
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -24,6 +29,8 @@ import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from telegram_common import last_media_copy
 
 # Bind all interfaces by default so Tailscale and the local network can reach it.
 # The wizard login protects every API route.
@@ -106,27 +113,157 @@ STATE = {
 }
 
 APPLY_JOB = {"proc": None, "log": None, "plan": False}
+LAYOUT_REQUEST_LOCK = threading.Lock()
 RESTART_FLAG = os.path.join(TD_STATE, "wizard-restart-in-progress")
 TELDRIVE_PID_FILE = os.path.join(TD_STATE, "teldrive.pid")
 
 # Wizard login. Only a salted password hash is stored on disk.
 AUTH_FILE = os.path.join(TD_STATE, "wizard-auth.json")
 WINDOW_FILE = os.path.join(TD_STATE, "wizard-open-until")
+ACCESS_FILE = os.path.join(TD_STATE, "wizard-access.json")
+TAILSCALE_RANGE = ipaddress.ip_network("100.64.0.0/10")
 AUTH_ITERATIONS = 200000
 SESSION_TTL = 7 * 24 * 3600
 SESSIONS = {}  # token -> {"username": str, "expires": float}
 SETUP_LOCK = threading.Lock()
 
 
-def wizard_open(local=False):
-    # Open until the first-run config exists, then only inside the window
-    # that /wizardlink sets in Telegram.
-    if local or not config_exists():
-        return True
+def access_status():
+    local_until = bot_until = 0
+    networks = []
     try:
-        return time.time() < float(open(WINDOW_FILE).read().strip())
-    except Exception:
+        with open(ACCESS_FILE, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        local_until = float(saved.get("until", 0))
+        networks = [name for name in saved.get("networks", []) if name in ("tailscale", "wifi")]
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    try:
+        with open(WINDOW_FILE, encoding="utf-8") as handle:
+            bot_until = float(handle.read().strip())
+    except (OSError, ValueError):
+        pass
+    now = time.time()
+    return {"ok": True, "until": local_until if local_until > now else 0,
+            "networks": networks, "botUntil": bot_until if bot_until > now else 0}
+
+
+def save_wizard_access(body):
+    if body.get("close") is True:
+        for path in (ACCESS_FILE, WINDOW_FILE):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+        return 200, access_status()
+    minutes = body.get("minutes")
+    networks = body.get("networks")
+    if (type(minutes) is not int or minutes < 1 or minutes > 525600 or not isinstance(networks, list)
+            or not networks or any(name not in ("tailscale", "wifi") for name in networks)):
+        return 400, {"ok": False, "error": "Choose a network and enter a positive number of minutes."}
+    os.makedirs(TD_STATE, mode=0o700, exist_ok=True)
+    fd, path = tempfile.mkstemp(prefix="wizard-access-", dir=TD_STATE)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"until": int(time.time()) + minutes * 60, "networks": list(dict.fromkeys(networks))}, handle)
+        os.replace(path, ACCESS_FILE)
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+    return 200, access_status()
+
+
+def wizard_open(local=False, network=None):
+    if local:
+        return True
+    if not network:
         return False
+    state = access_status()
+    return bool((state["until"] and network in state["networks"]) or state["botUntil"])
+
+
+def remote_network(peer, destination):
+    try:
+        source_ip = ipaddress.IPv4Address(peer)
+        local_ip = ipaddress.IPv4Address(destination)
+    except ValueError:
+        return None
+    if source_ip in TAILSCALE_RANGE and local_ip in TAILSCALE_RANGE:
+        return "tailscale"
+    ip = shutil.which("ip")
+    if not ip or source_ip.is_loopback:
+        return None
+    try:
+        result = subprocess.run([ip, "-o", "-4", "addr", "show", "up"],
+                                capture_output=True, text=True, timeout=2, check=True)
+        for line in result.stdout.splitlines():
+            fields = line.split()
+            if len(fields) >= 4 and fields[1].startswith("wlan") and fields[2] == "inet":
+                interface = ipaddress.IPv4Interface(fields[3])
+                if interface.ip == local_ip and source_ip in interface.network:
+                    return "wifi"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def android_loopback_transport(peer, destination):
+    """Classify a loopback TCP connection by the process owning its client socket."""
+    homedroid_uid = None
+    try:
+        homedroid_uid = os.stat("/data/user/0/dev.homedroid").st_uid
+    except OSError:
+        pass
+
+    def endpoint(field):
+        address, port = field.split(":")
+        packed = b"".join(struct.pack("=I", int(address[i:i + 8], 16))
+                          for i in range(0, len(address), 8))
+        ip = ipaddress.ip_address(packed)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        return str(ip), int(port, 16)
+
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(table, encoding="utf-8") as handle:
+                entries = handle.readlines()[1:]
+        except OSError:
+            continue
+        for line in entries:
+            fields = line.split()
+            if len(fields) > 9 and fields[3] == "01" and endpoint(fields[1]) == peer and endpoint(fields[2]) == destination:
+                uid, inode = int(fields[7]), fields[9]
+                break
+        else:
+            continue
+        break
+    else:
+        return None
+
+    socket_link = "socket:[%s]" % inode
+    for pid in os.listdir("/proc"):
+        if not pid.isdecimal():
+            continue
+        directory = "/proc/" + pid
+        try:
+            if os.stat(directory).st_uid != uid:
+                continue
+            for descriptor in os.listdir(directory + "/fd"):
+                try:
+                    if os.readlink(directory + "/fd/" + descriptor) != socket_link:
+                        continue
+                    executable = os.path.basename(os.readlink(directory + "/exe"))
+                    if executable in ("libtailscaled.so", "tailscaled"):
+                        return "tailscale" if homedroid_uid is not None and uid == homedroid_uid else None
+                    if uid == homedroid_uid or executable in ("sshd", "sshd-session", "libsshd.so"):
+                        return None
+                    return "local"
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return None
 
 
 UNLOCK_KEY_FILE = os.path.join(TD_STATE, "unlock.key")
@@ -277,24 +414,25 @@ def err_message(payload, status):
     return "error %s" % status
 
 
-def load_accounts():
+def load_accounts(path=None):
     try:
-        with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
+        with open(path or ACCOUNTS_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
     except Exception:
         return {"accounts": [], "backup": {"enabled": False}}
 
 
-def save_accounts(data):
-    tmp = ACCOUNTS_FILE + ".tmp"
+def save_accounts(data, path=None):
+    path = path or ACCOUNTS_FILE
+    tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
         f.write("\n")
     try:
         os.chmod(tmp, 0o600)
-        os.replace(tmp, ACCOUNTS_FILE)
+        os.replace(tmp, path)
     except Exception:
-        with open(ACCOUNTS_FILE, "w", encoding="utf-8") as f:
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
             f.write("\n")
         try:
@@ -354,7 +492,8 @@ def config_exists():
 
 
 def find_account(acc_id):
-    for a in load_accounts().get("accounts", []):
+    pending = load_accounts(layout_proposal()).get("accounts", [])
+    for a in pending + load_accounts().get("accounts", []):
         if a.get("id") == acc_id:
             return a
     return None
@@ -513,7 +652,18 @@ def update_allowed_users(names):
     return added, (None if restarted else msg), restarted
 
 
+def layout_proposal():
+    return os.path.join(TD_STATE, "layout-pending.json")
+
+
 def handle_save_layout(body):
+    with LAYOUT_REQUEST_LOCK:
+        return save_layout_draft(body)
+
+
+def save_layout_draft(body):
+    if os.path.exists(layout_proposal() + ".applying"):
+        return 409, {"ok": False, "error": "Retry the current storage change before editing it."}
     layout = "custom"
     raw = body.get("accounts")
     if not isinstance(raw, list) or not raw:
@@ -523,7 +673,12 @@ def handle_save_layout(body):
     old = load_accounts()
     old_accs = old.get("accounts", [])
     old_by_id = {a.get("id"): a for a in old_accs}
-    used_ids = set(item.get("id") for item in raw if isinstance(item, dict) and item.get("id"))
+    if any(not isinstance(item, dict) or
+           (item.get("id") and (not isinstance(item["id"], str) or
+                               not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", item["id"])))
+           for item in raw):
+        return 400, {"ok": False, "error": "Invalid account identifier."}
+    used_ids = {item["id"] for item in raw if item.get("id")}
     accounts = []
     for i, item in enumerate(raw):
         if not isinstance(item, dict):
@@ -542,6 +697,9 @@ def handle_save_layout(body):
             used_ids.add(acc_id)
         if not username and acc_id in old_by_id:
             username = old_by_id[acc_id].get("telegram_username", "")
+        previous_username = old_by_id.get(acc_id, {}).get("telegram_username", "")
+        if config_exists() and previous_username and username.lower() != previous_username.lower():
+            return 400, {"ok": False, "error": "Add the new Telegram account on a separate row to keep the current drive connected."}
         accounts.append({
             "id": acc_id,
             "label": "Account " + letter(i),
@@ -563,9 +721,6 @@ def handle_save_layout(body):
             a["mount"] = "teldrive-" + a["id"]
             used_mounts.add(a["mount"])
 
-    def sig(accs):
-        return [(a.get("id"), a.get("role"), a.get("mount"), a.get("rclone_remote")) for a in accs]
-
     new_splits = {a["id"]: a for a in accounts if a["role"] == "split"}
     old_splits = {a.get("id"): a for a in old_accs if a.get("role") == "split"}
     retired = []
@@ -584,18 +739,13 @@ def handle_save_layout(body):
         "accounts": accounts,
         "backup": old.get("backup", {"enabled": False, "target_remote": "", "target_path": "", "schedule": "weekly"}),
     }
-    if sig(old_accs) != sig(accounts):
-        prev_file = ACCOUNTS_FILE.replace("accounts.json", "accounts.prev.json")
-        try:
-            with open(prev_file + ".tmp", "w", encoding="utf-8") as f:
-                json.dump(old, f, indent=2)
-                f.write("\n")
-            os.chmod(prev_file + ".tmp", 0o600)
-            os.replace(prev_file + ".tmp", prev_file)
-        except Exception:
-            pass
-    save_accounts(data)
-    names = [a["telegram_username"] for a in accounts if a["telegram_username"]]
+    staged = config_exists() and bool(old_accs)
+    if staged:
+        os.makedirs(TD_STATE, exist_ok=True)
+        save_accounts(data, layout_proposal())
+    else:
+        save_accounts(data)
+    names = list(dict.fromkeys(a["telegram_username"] for a in old_accs + accounts if a.get("telegram_username")))
     added, err, restarted = update_allowed_users(names)
     return 200, {
         "ok": True,
@@ -605,6 +755,7 @@ def handle_save_layout(body):
         "added": added,
         "restarted": restarted,
         "warning": err,
+        "staged": staged,
         "changes": {
             "retired": retired,
             "newBackups": new_backups,
@@ -614,7 +765,8 @@ def handle_save_layout(body):
 
 
 def handle_status():
-    accts = load_accounts()
+    pending = load_accounts(layout_proposal())
+    accts = pending if pending.get("accounts") else load_accounts()
     lay = current_layout(accts)
     return {
         "teldriveUp": teldrive_up(),
@@ -622,6 +774,7 @@ def handle_status():
         "firstRun": not config_exists(),
         "teldriveBin": teldrive_bin(),
         "layout": lay,
+        "layoutPending": bool(pending.get("accounts")),
         "layoutLabel": LAYOUTS.get(lay, {}).get("label", "Custom"),
         "accounts": [
             {
@@ -671,6 +824,7 @@ def handle_login_start(body):
         "step": "password" if payload.get("passwordRequired") else "code",
         "phone": phone,
         "accountId": acc["id"],
+        "sessionOnly": body.get("sessionOnly") is True,
     }
     return 200, {"ok": True, "flowId": STATE["flow"]["flowId"],
                  "passwordRequired": STATE["flow"]["passwordRequired"]}
@@ -706,7 +860,7 @@ def handle_login_code(body):
         return 400, {"ok": False, "error": err_message(payload, status)}
     if not save_tokens(payload):
         return 400, {"ok": False, "error": "Teldrive did not return a login token."}
-    return refresh_me(auto_create=True)
+    return refresh_me(auto_create=True, session_only=flow.get("sessionOnly", False))
 
 
 def handle_login_password(body):
@@ -725,15 +879,22 @@ def handle_login_password(body):
         return 400, {"ok": False, "error": err_message(payload, status)}
     if not save_tokens(payload):
         return 400, {"ok": False, "error": "Teldrive did not return a login token."}
-    return refresh_me(auto_create=True)
+    return refresh_me(auto_create=True, session_only=flow.get("sessionOnly", False))
 
 
-def refresh_me(auto_create=False):
+def refresh_me(auto_create=False, session_only=False):
     status, payload = http_json("GET", "/v1/me", token=STATE.get("access_token"))
     if status != 200:
         if status == 401:
             STATE["access_token"] = None
         return 400, {"ok": False, "error": "Could not read the logged in user: " + err_message(payload, status)}
+    account_id = STATE.get("pendingAccountId")
+    acc = find_account(account_id) if account_id else None
+    expected = (acc or {}).get("telegram_username") or ""
+    if expected and expected.casefold() != (payload.get("username") or "").casefold():
+        STATE["access_token"] = None
+        STATE["user"] = None
+        return 400, {"ok": False, "error": "The signed-in Telegram user does not match this storage account."}
     STATE["user"] = {
         "userId": payload.get("userId"),
         "username": payload.get("username"),
@@ -741,32 +902,47 @@ def refresh_me(auto_create=False):
         "role": payload.get("role"),
         "accountId": STATE.get("pendingAccountId"),
     }
+    result = {"ok": True, "user": STATE["user"]}
+    if not auto_create or session_only or not account_id:
+        return 200, result
+    if not acc:
+        return 200, result
+    remote = acc.get("rclone_remote") or ("teldrive-" + acc["id"])
+    config = configparser.ConfigParser(interpolation=None)
+    try:
+        with open(RCLONE_CONF, encoding="utf-8") as handle:
+            config.read_file(handle)
+    except FileNotFoundError:
+        pass
+    except (OSError, configparser.Error, UnicodeError):
+        result["autoRemoteError"] = "Could not read the rclone configuration."
+        return 200, result
+    if config.has_section(remote):
+        result["preservedRemote"] = remote
+        return 200, result
     username = payload.get("username")
-    if STATE.get("pendingAccountId") and username:
-        save_username(STATE["pendingAccountId"], username)
-    if auto_create and STATE.get("pendingAccountId"):
-        acc = find_account(STATE["pendingAccountId"])
-        if acc:
-            code, payload = handle_create_remote({"accountId": acc["id"]})
-            if code == 200 and payload.get("ok"):
-                STATE["_auto_remote"] = payload.get("remote")
-            else:
-                STATE["_auto_remote"] = None
-                STATE["_auto_remote_error"] = payload.get("error")
-    return 200, {"ok": True, "user": STATE["user"],
-                 "autoRemote": STATE.get("_auto_remote"),
-                 "autoRemoteError": STATE.get("_auto_remote_error")}
+    if username:
+        save_username(account_id, username)
+    code, provisioned = handle_create_remote({"accountId": account_id})
+    if code == 200 and provisioned.get("ok") and provisioned.get("verified"):
+        result["autoRemote"] = provisioned.get("remote")
+    else:
+        result["autoRemoteError"] = provisioned.get("error") or "Could not verify the new rclone connection."
+    return 200, result
 
 
 def save_username(acc_id, username):
-    data = load_accounts()
-    changed = False
-    for a in data.get("accounts", []):
-        if a.get("id") == acc_id and a.get("telegram_username") != username:
-            a["telegram_username"] = username
-            changed = True
-    if changed:
-        save_accounts(data)
+    with LAYOUT_REQUEST_LOCK:
+        proposal = layout_proposal()
+        if os.path.exists(proposal + ".applying"):
+            return
+        path = proposal if os.path.isfile(proposal) else ACCOUNTS_FILE
+        data = load_accounts(path)
+        for account in data.get("accounts", []):
+            if account.get("id") == acc_id and account.get("telegram_username") != username:
+                account["telegram_username"] = username
+                save_accounts(data, path)
+                break
 
 
 def handle_me():
@@ -1262,7 +1438,7 @@ def backup_engine_path():
 
 
 def backup_cfg():
-    cfg = {"nightly": False, "hour": 3, "keep": 7, "destinations": ["bot"], "immich": True}
+    cfg = {"nightly": False, "hour": 3, "keep": 0, "destinations": ["bot"], "immich": True}
     try:
         with open(BACKUP_CONF, "r", encoding="utf-8") as f:
             cfg.update(json.load(f) or {})
@@ -1285,7 +1461,7 @@ def backup_status():
 
 
 def backup_destinations():
-    dests = [{"id": "bot", "label": "Telegram bot chat (bootstrap file)"}]
+    dests = [{"id": "bot", "label": "Telegram bot chat (backup bundle and bootstrap)"}]
     try:
         for a in load_accounts().get("accounts", []):
             if a.get("rclone_remote"):
@@ -1312,10 +1488,65 @@ def handle_backup_get():
         "config": cfg,
         "has_bootstrap_password": os.path.isfile(os.path.join(TD_STATE, "bootstrap-pass.txt")),
         "status": backup_status(),
+        "lastMediaCopy": last_media_copy(TD_STATE),
         "destinations": backup_destinations(),
         "bootstraps": backup_bootstraps(),
+        "botConfigured": os.path.isfile(os.path.join(TD_STATE, "telegram.conf")),
         "engine": bool(backup_engine_path()),
     }
+
+
+def handle_bootstrap_source(body):
+    source = body.get("source")
+    if source not in ("saved", "bot", "online"):
+        return 400, {"ok": False, "error": "Choose where to get the recovery file."}
+    max_bytes = 5 * 1024 * 1024
+    engine_path = backup_engine_path()
+    if not engine_path:
+        return 503, {"ok": False, "error": "The backup engine is missing."}
+    try:
+        engine = runpy.run_path(engine_path)
+        if source == "saved":
+            date = str(body.get("date") or "")
+            if date and not re.fullmatch(r"[0-9]{8}", date):
+                return 400, {"ok": False, "error": "Invalid backup date."}
+            stem = "teldrive-bootstrap-" + date if date else "latest"
+            candidates = [os.path.join(BACKUP_BOOT_DIR, stem + ext) for ext in (".enc", ".json")]
+            path = max((path for path in candidates if os.path.isfile(path)), key=os.path.getmtime, default=None)
+            if not path:
+                return 404, {"ok": False, "error": "No recovery file is saved on the phone for that date."}
+            with open(path, "rb") as handle:
+                content = handle.read(max_bytes + 1)
+            if len(content) > max_bytes:
+                return 400, {"ok": False, "error": "The saved recovery file is too large."}
+            if not content.startswith(BOOTSTRAP_MAGIC):
+                password = engine["_bootstrap_password"]()
+                if not password:
+                    return 400, {"ok": False, "error": "This older file has no encryption password. Use the original file upload."}
+                content = engine["_encrypt_bytes"](content, password)
+        elif source == "bot":
+            token, chat_id = engine["load_bot_creds"]()
+            token = str(body.get("botToken") or token or "").strip()
+            chat_id = str(body.get("chatId") or chat_id or "").strip()
+            if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token) or not re.fullmatch(r"-?[0-9]+", chat_id):
+                return 400, {"ok": False, "error": "Enter the bot token and backup chat ID."}
+            content = engine["pinned_bootstrap"](token, chat_id)
+        elif source == "online":
+            url = normalize_db_url(str(body.get("onlineUrl") or backup_cfg().get("online_db_url") or "").strip())
+            if urllib.parse.urlsplit(url).scheme not in {"postgres", "postgresql"}:
+                return 400, {"ok": False, "error": "Enter the online PostgreSQL backup URL."}
+            rc, encoded, _ = engine["_psql_url"](url, sql="SELECT payload FROM teldrive_bootstrap WHERE id='latest'")
+            if rc or not encoded.strip():
+                return 400, {"ok": False, "error": "No recovery file could be loaded from online PostgreSQL."}
+            content = base64.b64decode(encoded.strip(), validate=True)
+        if not content.startswith(BOOTSTRAP_MAGIC) or len(content) > max_bytes:
+            return 400, {"ok": False, "error": "The source did not return a supported encrypted recovery file."}
+        return 200, {"ok": True, "bootstrapEnc": base64.b64encode(content).decode("ascii")}
+    except (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
+        labels = {"bot": "Could not read the pinned recovery file from Telegram. Check the bot and backup chat.",
+                  "online": "Could not reach the online PostgreSQL backup.",
+                  "saved": "Could not read the recovery file saved on the phone."}
+        return 400, {"ok": False, "error": labels.get(source, "Could not load a recovery file.")}
 
 
 def handle_backup_save(body):
@@ -1324,6 +1555,8 @@ def handle_backup_save(body):
         cfg["nightly"] = bool(body.get("nightly"))
     if "immich" in body:
         cfg["immich"] = bool(body.get("immich"))
+    if "copy_generated" in body:
+        cfg["copy_generated"] = body.get("copy_generated") is True
     if "online_db_url" in body:
         cfg["online_db_url"] = str(body.get("online_db_url") or "").strip()
     if "bootstrap_password" in body:
@@ -1348,11 +1581,11 @@ def handle_backup_save(body):
     if "keep" in body:
         try:
             k = int(body.get("keep"))
-            if k < 1 or k > 60:
+            if k < 0 or k > 60:
                 raise ValueError
             cfg["keep"] = k
         except Exception:
-            return 400, {"ok": False, "error": "Keep must be 1 to 60."}
+            return 400, {"ok": False, "error": "Keep local copies must be 0 to 60."}
     if "destinations" in body:
         allowed = {d["id"] for d in backup_destinations()}
         dests = [str(d) for d in (body.get("destinations") or []) if str(d) in allowed]
@@ -1376,7 +1609,7 @@ def handle_backup_save(body):
     return 200, {"ok": True, "config": cfg}
 
 
-def _spawn_backup(args, kind):
+def _spawn_backup(args, kind, bootstrap_password=None):
     eng = backup_engine_path()
     if not eng:
         return 400, {"ok": False, "error": "backup-engine.py is not installed."}
@@ -1390,6 +1623,11 @@ def _spawn_backup(args, kind):
     env["TD_ACCOUNTS"] = ACCOUNTS_FILE
     env["TD_RCONF"] = RCLONE_CONF
     env["IMMICH_STORAGE"] = IMMICH_STORAGE
+    if bootstrap_password:
+        env["BOOTSTRAP_PASSWORD"] = bootstrap_password
+    login_socket = os.path.join(TD_STATE, "restore-login-" + secrets.token_hex(8))
+    if kind == "restore":
+        env["TD_RESTORE_LOGIN_SOCKET"] = login_socket
     os.makedirs(TD_STATE, mode=0o700, exist_ok=True)
     try:
         logf = open(BACKUP_LOG_OUT, "w", encoding="utf-8")
@@ -1404,6 +1642,7 @@ def _spawn_backup(args, kind):
     logf.close()
     BACKUP_JOB["proc"] = p
     BACKUP_JOB["kind"] = kind
+    BACKUP_JOB["login_socket"] = login_socket if kind == "restore" else None
     return 200, {"ok": True, "started": True, "kind": kind}
 
 
@@ -1483,12 +1722,18 @@ def handle_backup_inspect(body):
         if isinstance(drive, str) and drive != "bot":
             sources.append({"id": drive, "label": configured.get(drive, drive),
                             "available": drive in indexes or (drive in configured and config_exists())})
-    return 200, {"ok": True, "sources": sources,
+    copies = boot.get("media_copies")
+    generated = isinstance(copies, dict) and any(
+        isinstance(folders, dict) and (folders.keys() & {"thumbs", "encoded-video"}) for folders in copies.values()
+    )
+    return 200, {"ok": True, "sources": sources, "hasGenerated": bool(generated),
                  "hasImmich": "immich.sql.gz.enc" in (boot.get("files") or {})}
 
 
 def handle_backup_restore(body):
     options = ["--with-immich"] if body.get("withImmich") else []
+    if body.get("withImmich") and body.get("withGenerated"):
+        options.append("--with-generated")
     if body.get("fromDrive"):
         remote = str(body.get("fromDrive") or "").strip()
         if remote not in {d["id"] for d in backup_destinations()} or remote == "bot":
@@ -1510,10 +1755,12 @@ def handle_backup_restore(body):
     elif not boot.get("parts"):
         return 400, {"ok": False, "error": "This bootstrap file has no backup parts."}
     os.makedirs(TD_STATE, mode=0o700, exist_ok=True)
-    fd, path = tempfile.mkstemp(prefix="uploaded-bootstrap-", suffix=".json", dir=TD_STATE)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(boot, f)
-    code, result = _spawn_backup(["restore", "--from", path, "--uploaded"] + options, "restore")
+    encrypted = body.get("bootstrapEnc") if isinstance(body.get("bootstrapEnc"), str) else None
+    fd, path = tempfile.mkstemp(prefix="uploaded-bootstrap-", suffix=".enc" if encrypted else ".json", dir=TD_STATE)
+    with os.fdopen(fd, "wb") as f:
+        f.write(base64.b64decode(encrypted) if encrypted else json.dumps(boot).encode("utf-8"))
+    code, result = _spawn_backup(["restore", "--from", path, "--uploaded"] + options, "restore",
+                                 bootstrap_password=str(body.get("password") or "").strip() if encrypted else None)
     if not result.get("started"):
         os.unlink(path)
     return code, result
@@ -1534,6 +1781,27 @@ def handle_backup_job_status():
     if len(out) > 8000:
         out = out[-8000:]
     return 200, {"running": running, "status": st, "output": out}
+
+
+def handle_backup_reauth(body):
+    endpoint = BACKUP_JOB.get("login_socket")
+    process = BACKUP_JOB.get("proc")
+    action = body.get("action")
+    value = body.get("value", "")
+    if action not in ("start", "code", "password", "cancel") or not isinstance(value, str) or len(value) > 1024:
+        return 400, {"ok": False, "error": "Invalid Telegram sign-in details."}
+    if not endpoint or not process or process.poll() is not None:
+        return 409, {"ok": False, "error": "No drive sign-in is pending."}
+    try:
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(35)
+            connection.connect(endpoint)
+            connection.sendall(json.dumps({"action": action, "value": value}).encode() + b"\n")
+            with connection.makefile("rb") as stream:
+                result = json.loads(stream.readline(8192))
+    except (OSError, ValueError):
+        return 409, {"ok": False, "error": "Drive sign-in is no longer available."}
+    return 200, result
 
 
 def handle_unlock_cred_save(body):
@@ -1704,6 +1972,11 @@ LAYOUT_APPLY_CANDIDATES = [
 
 
 def handle_start_apply(body):
+    with LAYOUT_REQUEST_LOCK:
+        return start_layout_job(body)
+
+
+def start_layout_job(body):
     global APPLY_JOB
     proc = APPLY_JOB.get("proc")
     if proc is not None and proc.poll() is None:
@@ -1721,10 +1994,21 @@ def handle_start_apply(body):
     if not script:
         return 400, {"ok": False, "error": "layout-apply.py is not installed."}
     plan = bool(body.get("plan"))
+    proposal = layout_proposal()
+    try:
+        with open(proposal, "rb") as f:
+            fingerprint = hashlib.sha256(f.read()).hexdigest()
+    except FileNotFoundError:
+        return 400, {"ok": False, "error": "Save a storage draft first."}
+    if not plan and not (APPLY_JOB.get("plan") and APPLY_JOB.get("fingerprint") == fingerprint
+                         and proc is not None and proc.poll() == 0):
+        return 409, {"ok": False, "error": "Preview this storage draft successfully before applying it."}
     env = dict(os.environ)
     env["TD_HOME"] = TD_HOME
-    env["TD_ACCOUNTS"] = ACCOUNTS_FILE
-    env["TD_PREV"] = ACCOUNTS_FILE.replace("accounts.json", "accounts.prev.json")
+    env["TD_ACCOUNTS"] = proposal
+    env["TD_PREV"] = ACCOUNTS_FILE
+    env["TD_LAYOUT_COMMIT"] = ACCOUNTS_FILE
+    env["TD_LAYOUT_FINGERPRINT"] = fingerprint
     env["TD_LAYOUT_LOG"] = os.path.join(TD_HOME, "immich-teldrive-layout.log")
     env["TD_RCLONE"] = rclone_bin()
     env["TD_RCONF"] = RCLONE_CONF
@@ -1736,16 +2020,22 @@ def handle_start_apply(body):
     except Exception as e:
         return 400, {"ok": False, "error": "Cannot open log: %s" % e}
     cmd = [sys.executable, script] + (["--plan"] if plan else [])
+    marker = proposal + ".applying"
+    resume = os.path.isfile(marker)
     try:
+        if not plan and not resume:
+            save_accounts(load_accounts(proposal), marker)
         p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env)
     except Exception as e:
+        if not plan and not resume and os.path.isfile(marker):
+            os.unlink(marker)
         try:
             logf.close()
         except Exception:
             pass
         return 400, {"ok": False, "error": "layout-apply did not start: %s" % e}
     logf.close()
-    APPLY_JOB = {"proc": p, "log": log_path, "plan": plan}
+    APPLY_JOB = {"proc": p, "log": log_path, "plan": plan, "fingerprint": fingerprint}
     return 200, {"ok": True, "started": True, "plan": plan}
 
 
@@ -1991,6 +2281,22 @@ def _delete_keys_by_name(name):
         pass
 
 
+def handle_check_connection(body):
+    account = find_account(body.get("accountId"))
+    if not account or not account.get("rclone_remote"):
+        return 400, {"ok": False, "error": "Save this storage account first."}
+    try:
+        result = subprocess.run(
+            [rclone_bin(), "--config", RCLONE_CONF, "lsd", account["rclone_remote"] + ":"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 200, {"ok": False, "error": "The connection test did not finish."}
+    if result.returncode:
+        return 200, {"ok": False, "error": "Drive is not reachable. Sign in or repair its connection."}
+    return 200, {"ok": True}
+
+
 def handle_create_remote(body):
     if not STATE.get("access_token") or not STATE.get("user"):
         return 400, {"ok": False, "error": "Log in first."}
@@ -2002,8 +2308,6 @@ def handle_create_remote(body):
         return 400, {"ok": False, "error": "You are logged in as %s. Log in to account %s first." % (
             (STATE.get("user") or {}).get("username", logged_in_id), acc["id"])}
     remote = acc.get("rclone_remote") or ("teldrive-" + acc["id"])
-    # Clean up any old keys with the same name first.
-    _delete_keys_by_name(remote)
     status, payload = http_json(
         "POST", "/v1/api-keys",
         body={"name": remote},
@@ -2095,8 +2399,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         try:
-            if not wizard_open(self._local_wizard()):
-                return self._send(403, "Wizard is closed. Send /wizardlink in Telegram to open it for 30 min.", "text/plain; charset=utf-8")
+            if not self._wizard_open():
+                return self._send(403, "Wizard remote access is closed. Open it on the phone or with a configured Telegram bot.", "text/plain; charset=utf-8")
             if path in ("/", "/index.html", "/wizard.html"):
                 with open(os.path.join(HERE, "wizard.html"), "rb") as f:
                     return self._send(200, f.read(), "text/html; charset=utf-8")
@@ -2111,6 +2415,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(code, payload)
             if path == "/api/status":
                 return self._send(200, handle_status())
+            if path == "/api/access":
+                if not self._local_wizard():
+                    return self._send(403, {"ok": False, "error": "Manage remote access from the phone."})
+                return self._send(200, access_status())
             if path == "/api/apply-status":
                 code, payload = handle_apply_status()
                 return self._send(code, payload)
@@ -2170,15 +2478,34 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self._send(500, {"ok": False, "error": "server error: " + str(e)})
 
+    def _transport(self):
+        if not hasattr(self, "_wizard_transport"):
+            peer = self.client_address[:2]
+            destination = self.connection.getsockname()[:2]
+            if peer[0] == destination[0] == "127.0.0.1":
+                self._wizard_transport = (
+                    android_loopback_transport(peer, destination)
+                    if os.path.exists("/system/bin/getprop") else "local"
+                )
+            else:
+                self._wizard_transport = remote_network(peer[0], destination[0])
+        return self._wizard_transport
+
     def _local_wizard(self):
         host = self.headers.get("Host", "").partition(":")[0]
-        return self.client_address[0] == "127.0.0.1" and host == "127.0.0.1"
+        return self._transport() == "local" and host == "127.0.0.1"
+
+    def _wizard_open(self):
+        if self._local_wizard():
+            return True
+        transport = self._transport()
+        return wizard_open(network=transport if transport in ("wifi", "tailscale") else None)
 
     def do_POST(self):
         path = self.path.split("?")[0]
         try:
-            if not wizard_open(self._local_wizard()):
-                return self._send(403, "Wizard is closed. Send /wizardlink in Telegram to open it for 30 min.", "text/plain; charset=utf-8")
+            if not self._wizard_open():
+                return self._send(403, "Wizard remote access is closed. Open it on the phone or with a configured Telegram bot.", "text/plain; charset=utf-8")
             body = self._body()
             if path == "/api/auth/setup":
                 with SETUP_LOCK:
@@ -2201,7 +2528,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not sess:
                     code, payload = self._auth_error()
                     return self._send(code, payload)
-            if path == "/api/layout":
+            if path == "/api/access":
+                if not self._local_wizard() or self.headers.get_content_type() != "application/json":
+                    return self._send(403, {"ok": False, "error": "Manage remote access from the phone."})
+                with SETUP_LOCK:
+                    code, payload = save_wizard_access(body)
+            elif path == "/api/layout":
                 code, payload = handle_save_layout(body)
             elif path == "/api/login/start":
                 code, payload = handle_login_start(body)
@@ -2213,6 +2545,8 @@ class Handler(BaseHTTPRequestHandler):
                 code, payload = handle_test_remote(body)
             elif path == "/api/create-remote":
                 code, payload = handle_create_remote(body)
+            elif path == "/api/check-connection":
+                code, payload = handle_check_connection(body)
             elif path == "/api/cleanup":
                 code, payload = handle_cleanup()
             elif path == "/api/apply-layout":
@@ -2240,6 +2574,10 @@ class Handler(BaseHTTPRequestHandler):
                 code, payload = handle_backup_restore(body)
             elif path == "/api/backup/inspect":
                 code, payload = handle_backup_inspect(body)
+            elif path == "/api/backup/reauth":
+                code, payload = handle_backup_reauth(body)
+            elif path == "/api/backup/source":
+                code, payload = handle_bootstrap_source(body)
             elif path == "/api/unlock-cred":
                 code, payload = handle_unlock_cred_save(body)
             elif path == "/api/unlock-cred/clear":

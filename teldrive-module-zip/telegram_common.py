@@ -187,21 +187,36 @@ def is_silent_hours():
     return h >= 23 or h < 7
 
 
+def last_media_copy(state):
+    try:
+        with open(os.path.join(state, "immich-media-last-copy"), encoding="utf-8") as handle:
+            return int(handle.read())
+    except (OSError, ValueError):
+        return None
+
+
 def main_menu():
     return {"inline_keyboard": [
         [{"text": "Status", "callback_data": "status"},
-         {"text": "Logs", "callback_data": "logs"},
-         {"text": "Drives", "callback_data": "mounts"}],
-        [{"text": "Backups", "callback_data": "backup"},
-         {"text": "Encryption", "callback_data": "enc"},
+         {"text": "Backups", "callback_data": "backup"}],
+        [{"text": "Wizard access", "callback_data": "wizard"},
+         {"text": "Update", "callback_data": "update"}],
+        [{"text": "Unlock phone", "callback_data": "unlock"},
+         {"text": "Tools", "callback_data": "tools"}],
+    ]}
+
+
+def tools_menu():
+    return {"inline_keyboard": [
+        [{"text": "Logs", "callback_data": "logs"},
+         {"text": "Drives", "callback_data": "mounts"},
          {"text": "Mover", "callback_data": "mover"}],
-        [{"text": "Wizard", "callback_data": "wizard"},
-         {"text": "Update", "callback_data": "update"},
-         {"text": "Unlock", "callback_data": "unlock"}],
-        [{"text": "Digest", "callback_data": "digest"},
-         {"text": "Repair", "callback_data": "repair"},
+        [{"text": "Encryption", "callback_data": "enc"},
+         {"text": "Digest", "callback_data": "digest"},
          {"text": "Validate", "callback_data": "validate"}],
-        [{"text": "Restart Immich", "callback_data": "restart"}],
+        [{"text": "Repair Immich", "callback_data": "repair"},
+         {"text": "Restart Immich", "callback_data": "restart"}],
+        [{"text": "Back", "callback_data": "menu"}],
     ]}
 
 
@@ -209,7 +224,7 @@ def logs_menu():
     # Sub-menu shown after tapping Logs: send the full log files or go back.
     return {"inline_keyboard": [
         [{"text": "SendLog", "callback_data": "sendlog"}],
-        [{"text": "Back", "callback_data": "menu"}],
+        [{"text": "Back", "callback_data": "tools"}],
     ]}
 
 
@@ -217,7 +232,7 @@ def drives_menu():
     # Sub-menu shown after tapping Drives: account list or go back.
     return {"inline_keyboard": [
         [{"text": "Accounts", "callback_data": "accounts"}],
-        [{"text": "Back", "callback_data": "menu"}],
+        [{"text": "Back", "callback_data": "tools"}],
     ]}
 
 
@@ -230,6 +245,10 @@ def accounts_menu():
 
 def back_main():
     return {"inline_keyboard": [[{"text": "Back", "callback_data": "menu"}]]}
+
+
+def back_tools():
+    return {"inline_keyboard": [[{"text": "Back to Tools", "callback_data": "tools"}]]}
 
 
 # Upload encryption setting in config.toml ([uploads] encryption-required).
@@ -318,6 +337,13 @@ def open_wizard_window():
     with open(WINDOW_FILE, "w") as f:
         f.write(str(int(until)))
     return until
+
+
+def close_wizard_window():
+    try:
+        os.unlink(WINDOW_FILE)
+    except FileNotFoundError:
+        pass
 
 
 def _tailscale_ip():

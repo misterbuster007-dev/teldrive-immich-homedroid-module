@@ -6,7 +6,7 @@
   `wsl bash -lc "cd /mnt/c/Users/Richard/Downloads/Telegram_cloud_Project && python3 ..."`
 - The first WSL start can take about 35 s. Wait for it.
 - Compile check: `python3 -m py_compile teldrive-module-zip/telegram-bot.py ...`
-- Build the zip: `python3 build_zip.py` (run in WSL). Output: `teldrive-immich-homedroid-module.zip` in the project root.
+- Build the ZIP in WSL with `python3 build_zip.py`. The default output is `teldrive-immich-homedroid-module.zip` in the project root. Use `--output /path/to/candidate.zip` for a test build that leaves the release file in place.
 - Node is available in WSL for JS tests.
 - `node` and `python3` are in WSL. Do not look for them in Git Bash.
 
@@ -23,7 +23,7 @@
   `curl -sS -X POST -H @/tmp/ghhdr -H "Accept: application/vnd.github+json" -H "Content-Type: application/zip" --data-binary @teldrive-immich-homedroid-module.zip "https://uploads.github.com/repos/misterbuster007-dev/teldrive-immich-homedroid-module/releases/<id>/assets?name=teldrive-immich-homedroid-module.zip"`
 - Check that the asset `digest` equals `sha256:<sha256sum of the zip>`.
 - Delete `/tmp/ghhdr` after use.
-- Release steps: bump `version=` and `versionCode=` in `teldrive-module-zip/module.prop`, build zip, give SHA256 and download URL, create release, upload asset.
+- Release steps: bump both version fields in `teldrive-module-zip/module.prop`, build and checksum the ZIP, finish the phone verification in `JOBS.md`, push the tested commit to main, then attach the matching ZIP to its GitHub release. Compare the uploaded digest before publishing.
 - Quote `sed` expressions in double quotes inside Git Bash, or avoid `sed` with backslashes. Earlier `sed -n 's#...#\1#p'` failed with bad quoting. Prefer the `printf | git credential fill` line above.
 
 ## Shell
@@ -51,6 +51,10 @@
 - After a reboot the phone must be unlocked once: Homedroid Postgres (port 5432)
   is in credential-encrypted storage, so Teldrive and the mounts start only
   after the first unlock. The supervisor retries Postgres every 60 seconds.
+- Homedroid's userspace Tailscale forwards the wizard through loopback.
+  Wizard access classifies that connection as remote using its local socket
+  owner. Phone-only controls use `http://127.0.0.1:8091/` in a browser on the
+  phone.
 
 ## Keys and secrets
 - `unlock.key` in the project root (gitignored): the shared unlock key. Copy on phone: `/data/adb/teldrive-immich/.state/unlock.key`.
