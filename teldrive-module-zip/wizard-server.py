@@ -1429,6 +1429,41 @@ BACKUP_BOOT_DIR = os.path.join(TD_HOME, "backups", "bootstrap")
 BACKUP_LOG_OUT = os.path.join(TD_STATE, "backup-output.log")
 BACKUP_JOB = {"proc": None, "kind": None}
 
+ML_LOCK = threading.Lock()
+ML_JOB = None
+
+
+def handle_ml(body=None):
+    global ML_JOB
+    script = os.path.join(HERE, "immich-ml.py")
+    if not os.path.isfile(script):
+        return 503, {"ok": False, "error": "The optional machine-learning installer is missing."}
+    with ML_LOCK:
+        running = ML_JOB is not None and ML_JOB.poll() is None
+        if body is not None:
+            action = body.get("action")
+            if running:
+                return 409, {"ok": False, "error": "Machine learning setup is already running."}
+            ml = runpy.run_path(script)
+            if action == "enable":
+                if ml["server_version"]() != ml["VERSION"]:
+                    return 400, {"ok": False, "error": "Start Immich 3.2.4 to install its matching ML image."}
+                os.makedirs(TD_STATE, mode=0o700, exist_ok=True)
+                with open(os.path.join(TD_STATE, "immich-ml-install.log"), "wb") as log:
+                    ML_JOB = subprocess.Popen([sys.executable, script, "enable"], stdout=log, stderr=log,
+                                              stdin=subprocess.DEVNULL, start_new_session=True)
+                return 202, {"ok": True, "installing": True}
+            if action == "disable":
+                ml["ENABLED"].unlink(missing_ok=True)
+                ML_JOB = None
+                return 200, {"ok": True}
+            return 400, {"ok": False, "error": "Choose whether to enable or disable machine learning."}
+        payload = runpy.run_path(script)["status"]()
+        payload["installing"] = running
+        if ML_JOB is not None and not running and ML_JOB.returncode:
+            payload["setupError"] = "Setup failed. See immich-ml-install.log on the phone."
+        return 200, payload
+
 
 def backup_engine_path():
     for c in BACKUP_ENGINE_CANDIDATES:
@@ -2423,6 +2458,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(code, payload)
             if path == "/api/status":
                 return self._send(200, handle_status())
+            if path == "/api/immich-ml":
+                code, payload = handle_ml()
+                return self._send(code, payload)
             if path == "/api/access":
                 if not self._local_wizard():
                     return self._send(403, {"ok": False, "error": "Manage remote access from the phone."})
@@ -2590,6 +2628,10 @@ class Handler(BaseHTTPRequestHandler):
                 code, payload = handle_unlock_cred_save(body)
             elif path == "/api/unlock-cred/clear":
                 code, payload = handle_unlock_cred_clear()
+            elif path == "/api/immich-ml":
+                if self.headers.get_content_type() != "application/json":
+                    return self._send(400, {"ok": False, "error": "JSON request required."})
+                code, payload = handle_ml(body)
             else:
                 code, payload = 404, {"ok": False, "error": "not found"}
             return self._send(code, payload)

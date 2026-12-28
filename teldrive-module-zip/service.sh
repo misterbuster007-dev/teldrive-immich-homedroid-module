@@ -78,3 +78,8 @@ nohup "${MODDIR}/python3" "${MODDIR}/wizard-server.py" >> "${MODDIR}/wizard.log"
 
 # Start supervisor
 nohup "${MODDIR}/teldrive-immich.sh" >> "${MODDIR}/supervisor.log" 2>&1 &
+
+# Optional Immich machine learning uses its own local service and image.
+if [ -f "${TD_STATE}/immich-ml.enabled" ]; then
+  nohup "${MODDIR}/python3" "${MODDIR}/immich-ml.py" supervise >> "${TD_STATE}/immich-ml-supervisor.log" 2>&1 &
+fi

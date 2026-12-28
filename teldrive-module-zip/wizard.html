@@ -330,10 +330,25 @@
     </div>
   </section>
 
+  <section id="mlCard">
+    <h2>Immich machine learning</h2>
+    <details id="mlDetails">
+      <summary>Optional local service</summary>
+      <p>Download and run the matching Immich image on this phone. The service starts at boot when enabled.</p>
+      <div id="mlState" class="msg" role="status"></div>
+      <div class="row">
+        <button id="mlEnable" class="primary" disabled>Install and enable</button>
+        <button id="mlDisable" disabled>Stop and disable</button>
+        <button id="mlRefresh">Check status</button>
+      </div>
+      <p>In Immich, open <a id="mlImmichLink" target="_blank" rel="noopener">Machine Learning Settings</a> and use <code>http://127.0.0.2:3003</code> as the service URL. Choose which features you want there.</p>
+    </details>
+  </section>
+
   <section id="diagCard">
-    <h2>4. Advanced and diagnostics (optional)</h2>
+    <h2>Storage diagnostics</h2>
     <details id="diagDetails">
-      <summary>Debug, repair rclone remote, and diagnostics</summary>
+      <summary>Check mounts and repair rclone connections</summary>
       <h3>Repair or test rclone remote (for mount)</h3>
       <p class="warn">Login normally creates the real remote. Use this only if a split account is not mounted or you need to test a remote. Split accounts are mounted for Immich. Backup accounts are not mounted.</p>
       <div class="row">
@@ -348,14 +363,32 @@
         </dl>
         <pre id="rList"></pre>
       </div>
+      <div class="row">
+        <button id="diagRun">Refresh diagnostics</button>
+      </div>
+      <pre id="diagOut" class="hidden"></pre>
+    </details>
+  </section>
+
+  <section id="botCard">
+    <h2>Telegram bot</h2>
+    <details>
+      <summary>Alerts and bot setup</summary>
       <h3>Telegram alerts (bot token and chat ID)</h3>
-      <p class="warn">The bot sends alerts on glitches and answers commands. Get a token from @BotFather and your chat ID from getUpdates. Leave blank to disable.</p>
+      <p>The bot sends alerts and answers commands. Get a token from @BotFather and enter your chat ID.</p>
       <div class="row">
         <label>Bot token <input id="tgToken" type="password" placeholder="123456:ABC-DEF..." autocomplete="off" /></label>
         <label>Chat ID <input id="tgChatId" placeholder="123456789" autocomplete="off" /></label>
         <button id="tgSave" class="primary">Save Telegram config</button>
       </div>
       <div id="tgMsg" class="msg"></div>
+    </details>
+  </section>
+
+  <section id="unlockCard">
+    <h2>Phone unlock</h2>
+    <details>
+      <summary>Offline unlock page and saved credential</summary>
       <h3>Phone unlock page (offline)</h3>
       <p class="warn">This offline page contains your phone's unlock key. Keep it private. Open it in your browser and generate a token to send to your Telegram bot.</p>
       <div class="row">
@@ -385,11 +418,6 @@
         </div>
       </div>
       <div id="unlockCredMsg" class="msg"></div>
-      <h3>Module diagnostics</h3>
-      <div class="row">
-        <button id="diagRun">Refresh diagnostics</button>
-      </div>
-      <pre id="diagOut" class="hidden"></pre>
     </details>
   </section>
   </div>
@@ -423,6 +451,65 @@ function showMsg(el, text, cls) {
   el.textContent = text || "";
   el.className = "msg" + (cls ? " " + cls : "");
 }
+
+const mlImmichURL = new URL("/admin/system-settings?isOpen=machine-learning", location.href);
+mlImmichURL.port = "2283";
+$("mlImmichLink").href = mlImmichURL.href;
+let mlPoll;
+async function showMLStatus() {
+  clearTimeout(mlPoll);
+  const ml = await api("/api/immich-ml");
+  $("mlEnable").disabled = !ml.ok || ml.installing || ml.enabled || ml.immichVersion !== ml.version;
+  $("mlDisable").disabled = !ml.enabled || ml.installing;
+  const message = ml.error || ml.setupError ||
+    (ml.installing ? "Downloading and verifying the image…" :
+     ml.healthy && ml.enabled ? "Running locally. Starts automatically after reboot." :
+     ml.healthy ? "The local test service is running. Automatic startup is off." :
+     ml.enabled ? "Enabled. Waiting for the local service…" :
+     ml.immichVersion !== ml.version ? "Start the matching Immich version to enable machine learning." :
+     ml.installed ? "Installed. Automatic startup is off." : "Optional image download is about 290 MB.");
+  showMsg($("mlState"), message, ml.error || ml.setupError ? "bad" : ml.healthy ? "ok" : "");
+  if ($("mlDetails").open && (ml.installing || ml.enabled && !ml.healthy && !ml.setupError)) {
+    mlPoll = setTimeout(showMLStatus, 3000);
+  }
+}
+async function changeML(action) {
+  $("mlEnable").disabled = $("mlDisable").disabled = true;
+  try {
+    const result = await api("/api/immich-ml", {action});
+    if (!result.ok) throw new Error(result.error);
+    await showMLStatus();
+  } catch (error) {
+    await showMLStatus().catch(() => {});
+    showMsg($("mlState"), error.message || "Could not update machine learning.", "bad");
+  }
+}
+$("mlDetails").ontoggle = () => {
+  if ($("mlDetails").open) $("mlRefresh").click();
+  else clearTimeout(mlPoll);
+};
+$("mlRefresh").onclick = () => showMLStatus().catch(() => showMsg($("mlState"), "Could not check the local service.", "bad"));
+$("mlEnable").onclick = () => changeML("enable");
+$("mlDisable").onclick = () => changeML("disable");
+$("tgSave").onclick = async () => {
+  try {
+    const result = await api("/api/telegram", {botToken: $("tgToken").value, chatId: $("tgChatId").value});
+    if (!result.ok) throw new Error(result.error);
+    $("tgToken").value = "";
+    showMsg($("tgMsg"), result.message, "ok");
+  } catch (error) {
+    showMsg($("tgMsg"), error.message || "Could not save Telegram config.", "bad");
+  }
+};
+$("diagRun").onclick = async () => {
+  const output = $("diagOut");
+  output.classList.remove("hidden");
+  try {
+    output.textContent = JSON.stringify(await api("/api/diagnostics"), null, 2);
+  } catch {
+    output.textContent = "Could not load diagnostics.";
+  }
+};
 
 $("unlockPageBtn").onclick = async () => {
   const button = $("unlockPageBtn");
