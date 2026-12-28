@@ -46,7 +46,7 @@ Status: [ ] todo, [~] doing, [x] done. One job per line.
 ## Group 3 - Other open jobs
 
 - [ ] Face recognition: 3,315 failed jobs (no ML service on phone).
-  Immich uses `http://127.0.0.2:3003` on the Xiaomi. The user confirmed that Refresh faces worked on individual photos and some faces appeared in People. The module now offers optional installation and boot startup for the separate, verified v3.2.4 ARM64 image. The managed service passed the local health check after deployment and returned on its own after the 2026-12-28 reboot; Immich logged it healthy again. The phone module.prop is v0.2.66 and the release ZIP was rebuilt with the ML files. Keep library-wide jobs off until requested.
+  Immich uses `http://127.0.0.2:3003` on the Xiaomi. The user confirmed that Refresh faces worked on individual photos and some faces appeared in People. The module now offers optional installation and boot startup for the separate, verified v3.2.4 ARM64 image. The managed service passed the local health check after deployment and returned on its own after the 2026-12-28 reboot; Immich logged it healthy again. The phone module.prop is v0.2.67 and release v0.2.67 carries the ML files. Release v0.2.66 stays on commit f6c6ead without ML. Keep library-wide jobs off until requested.
 - [x] WhatsApp upload: no module code writes `teldrive-c:WhatsApp`; growth is from manual rclone copy or size polling.
 - [ ] Termux Postgres removal (deferred).
 - [x] Candidate v0.2.65 (version code 67) passed the clean isolated Magisk install and the live reboot check. Immich, Teldrive, rclone mounts, and the wizard were available after unlock.
