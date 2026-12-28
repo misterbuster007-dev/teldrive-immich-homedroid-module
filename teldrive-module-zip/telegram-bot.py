@@ -414,14 +414,14 @@ def _read_stored_cred():
         if not os.path.isfile(path):
             return None, None
         with open(path) as f:
-            lines = f.read().strip().splitlines()
+            lines = f.read().splitlines()
         typ = None
         code = None
         for line in lines:
             if line.startswith("type:"):
                 typ = line[5:].strip()
             elif line.startswith("code:"):
-                code = line[5:].strip()
+                code = line[5:]
         if typ and code:
             return typ, code
     except Exception:

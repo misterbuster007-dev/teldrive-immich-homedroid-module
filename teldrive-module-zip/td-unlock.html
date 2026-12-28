@@ -39,10 +39,14 @@
 
 <label for="code">Code</label>
 <input id="code" autocomplete="off" spellcheck="false" autocapitalize="off">
-<div class="hint" id="codeHint">Pattern: 4 to 9 digits from 1 to 9. Numpad layout (top to bottom):
-<div class="numpad">7 8 9
-4 5 6
-1 2 3</div></div>
+<div class="hint" id="codeHint">
+  Draw the pattern below or type its numpad digits. Use 4 to 9 different dots.
+  <div id="patternPad" aria-label="Pattern numpad" style="display:grid;grid-template-columns:repeat(3,3rem);gap:.5rem;touch-action:none;user-select:none">
+    <button type="button" data-dot="7">7</button><button type="button" data-dot="8">8</button><button type="button" data-dot="9">9</button>
+    <button type="button" data-dot="4">4</button><button type="button" data-dot="5">5</button><button type="button" data-dot="6">6</button>
+    <button type="button" data-dot="1">1</button><button type="button" data-dot="2">2</button><button type="button" data-dot="3">3</button>
+  </div>
+</div>
 
 <button id="go">Make token</button>
 <button id="copy">Copy token</button>
@@ -155,6 +159,41 @@ $("typ").addEventListener("change", () => {
   $("code").value = "";
 });
 
+const pad = $("patternPad");
+let drawing = null;
+function addDot(event) {
+  const dot = document.elementFromPoint(event.clientX, event.clientY)?.dataset.dot;
+  const field = $("code");
+  if (!dot || field.value.includes(dot)) return;
+  if (field.value) {
+    const from = Number(field.value.slice(-1)) - 1, to = Number(dot) - 1;
+    const col = from % 3 + to % 3, row = Math.floor(from / 3) + Math.floor(to / 3);
+    if (col % 2 === 0 && row % 2 === 0) {
+      const middle = String(row / 2 * 3 + col / 2 + 1);
+      if (!field.value.includes(middle)) field.value += middle;
+    }
+  }
+  field.value += dot;
+}
+pad.addEventListener("pointerdown", (event) => {
+  if (drawing !== null || !event.target.dataset.dot || event.button !== 0) return;
+  event.preventDefault();
+  drawing = event.pointerId;
+  $("code").value = "";
+  pad.setPointerCapture(drawing);
+  addDot(event);
+});
+pad.addEventListener("pointermove", (event) => {
+  if (drawing === event.pointerId) addDot(event);
+});
+pad.addEventListener("pointerup", (event) => {
+  if (drawing === event.pointerId) {
+    addDot(event);
+    drawing = null;
+  }
+});
+pad.addEventListener("lostpointercapture", () => { drawing = null; });
+
 $("go").addEventListener("click", async () => {
   $("msg").textContent = "";
   $("out").textContent = "";
@@ -162,11 +201,15 @@ $("go").addEventListener("click", async () => {
   $("copy").style.display = "none";
   const keyText = $("key").value.trim();
   const typ = $("typ").value;
-  const code = $("code").value.trim();
+  const code = typ === "pw" ? $("code").value : $("code").value.trim();
   if (!keyText) { $("msg").textContent = "Paste the key first."; return; }
   if (!code) { $("msg").textContent = "Enter the code."; return; }
-  if (typ === "pattern" && !/^[1-9]{4,9}$/.test(code)) {
+  if (typ === "pattern" && (!/^[1-9]{4,9}$/.test(code) || new Set(code).size !== code.length)) {
     $("msg").textContent = "Pattern must be 4 to 9 digits from 1 to 9 (numpad: 7 8 9 / 4 5 6 / 1 2 3).";
+    return;
+  }
+  if (typ === "pin" && !/^[0-9]{4,}$/.test(code)) {
+    $("msg").textContent = "Enter a PIN with at least four digits.";
     return;
   }
   try {

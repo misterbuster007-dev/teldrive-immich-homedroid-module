@@ -1807,20 +1807,28 @@ def handle_backup_reauth(body):
 def handle_unlock_cred_save(body):
     """Save unlock credential (pattern/pin/password) to TD_STATE for auto-unlock."""
     typ = (body.get("unlockType") or "").strip().lower()
-    code = (body.get("unlockCode") or "").strip()
+    code = body.get("unlockCode")
     if typ not in ("pattern", "pin", "password"):
         return 400, {"ok": False, "error": "Lock type must be pattern, pin, or password."}
-    if not code:
+    if not isinstance(code, str) or not code.strip() or any(c in code for c in "\r\n\0"):
         return 400, {"ok": False, "error": "Credential is required."}
+    if typ == "pattern" and (not re.fullmatch(r"[1-9]{4,9}", code) or len(set(code)) != len(code)):
+        return 400, {"ok": False, "error": "Use 4 to 9 different pattern dots, numbered as shown."}
+    if typ == "pin" and not re.fullmatch(r"[0-9]{4,}", code):
+        return 400, {"ok": False, "error": "Enter a PIN with at least four digits."}
     os.makedirs(TD_STATE, mode=0o700, exist_ok=True)
     path = os.path.join(TD_STATE, "unlock_cred.txt")
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write("type:%s\ncode:%s\n" % (typ, code))
-        os.chmod(path, 0o600)
-    except Exception as e:
-        return 400, {"ok": False, "error": "Cannot write credential: %s" % e}
-    # Also allow clearing: if code is empty, delete the file.
+        fd, staging = tempfile.mkstemp(prefix=".unlock-cred-", dir=TD_STATE)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write("type:%s\ncode:%s\n" % (typ, code))
+            os.replace(staging, path)
+        finally:
+            if os.path.exists(staging):
+                os.unlink(staging)
+    except OSError:
+        return 500, {"ok": False, "error": "Could not save the unlock credential."}
     return 200, {"ok": True, "message": "Unlock credential saved. Send /unlock in Telegram to auto-unlock."}
 
 def handle_unlock_cred_clear():

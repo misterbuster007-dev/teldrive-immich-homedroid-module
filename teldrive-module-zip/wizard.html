@@ -357,13 +357,13 @@
       </div>
       <div id="tgMsg" class="msg"></div>
       <h3>Phone unlock page (offline)</h3>
-      <p class="warn">Download a small HTML page with this phone's unlock key inside. Keep the file private. It works with no internet: open it in a browser, enter your pattern, PIN or password, and send the token to the Telegram bot. If Chrome shows an insecure download warning, tap <b>Keep</b>. The warning is because this wizard page uses HTTP, not HTTPS. The file is safe.</p>
+      <p class="warn">This offline page contains your phone's unlock key. Keep it private. Open it in your browser and generate a token to send to your Telegram bot.</p>
       <div class="row">
         <button id="unlockPageBtn" class="primary">Download unlock page</button>
       </div>
       <div id="unlockPageMsg" class="msg"></div>
       <h3>Auto-unlock credential (optional, less secure)</h3>
-      <p class="warn">Store your lock pattern, PIN or password on the phone so the bot can unlock without a token. This is less secure: anyone with root access can read it. Leave blank to disable.</p>
+      <p class="warn">Save your lock pattern, PIN or password on the phone so the bot can unlock without a token. Anyone with root access can read it. Use Clear to disable this option.</p>
       <div class="row">
         <label>Lock type
           <select id="unlockType">
@@ -375,6 +375,14 @@
         <label>Credential <input id="unlockCode" type="password" placeholder="pattern digits, PIN, or password" autocomplete="off" /></label>
         <button id="unlockCredSave" class="primary">Save</button>
         <button id="unlockCredClear">Clear</button>
+      </div>
+      <div id="unlockPatternHint">
+        <p>Draw your pattern or type its numpad digits.</p>
+        <div id="unlockPatternPad" aria-label="Pattern numpad" style="display:grid;grid-template-columns:repeat(3,3rem);gap:.5rem;touch-action:none;user-select:none">
+          <button type="button" data-dot="7">7</button><button type="button" data-dot="8">8</button><button type="button" data-dot="9">9</button>
+          <button type="button" data-dot="4">4</button><button type="button" data-dot="5">5</button><button type="button" data-dot="6">6</button>
+          <button type="button" data-dot="1">1</button><button type="button" data-dot="2">2</button><button type="button" data-dot="3">3</button>
+        </div>
       </div>
       <div id="unlockCredMsg" class="msg"></div>
       <h3>Module diagnostics</h3>
@@ -415,6 +423,100 @@ function showMsg(el, text, cls) {
   el.textContent = text || "";
   el.className = "msg" + (cls ? " " + cls : "");
 }
+
+$("unlockPageBtn").onclick = async () => {
+  const button = $("unlockPageBtn");
+  const msg = $("unlockPageMsg");
+  button.disabled = true;
+  showMsg(msg, "Preparing download…");
+  try {
+    const response = await fetch("/api/unlock-page", { cache: "no-store" });
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw new Error(error.error || "Download failed. Confirm you are still signed in and try again.");
+    }
+    if (!(response.headers.get("Content-Disposition") || "").includes("td-unlock.html")) {
+      throw new Error("The server did not return an unlock file.");
+    }
+    const href = URL.createObjectURL(await response.blob());
+    const link = document.createElement("a");
+    link.href = href;
+    link.download = "td-unlock.html";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(href), 1000);
+    showMsg(msg, "Download requested. Check your browser’s downloads.", "ok");
+  } catch (error) {
+    showMsg(msg, error.message || "Download failed.", "bad");
+  } finally {
+    button.disabled = false;
+  }
+};
+
+$("unlockType").onchange = () => {
+  const type = $("unlockType").value;
+  $("unlockCode").value = "";
+  $("unlockCode").inputMode = type === "password" ? "text" : "numeric";
+  $("unlockPatternHint").hidden = type !== "pattern";
+};
+$("unlockCode").inputMode = "numeric";
+
+{
+  const pad = $("unlockPatternPad"), field = $("unlockCode");
+  let drawing = null;
+  function addDot(event) {
+    const dot = document.elementFromPoint(event.clientX, event.clientY)?.dataset.dot;
+    if (!dot || field.value.includes(dot)) return;
+    if (field.value) {
+      const from = Number(field.value.slice(-1)) - 1, to = Number(dot) - 1;
+      const col = from % 3 + to % 3, row = Math.floor(from / 3) + Math.floor(to / 3);
+      if (col % 2 === 0 && row % 2 === 0) {
+        const middle = String(row / 2 * 3 + col / 2 + 1);
+        if (!field.value.includes(middle)) field.value += middle;
+      }
+    }
+    field.value += dot;
+  }
+  pad.onpointerdown = (event) => {
+    if (drawing !== null || !event.target.dataset.dot || event.button !== 0) return;
+    event.preventDefault();
+    drawing = event.pointerId;
+    field.value = "";
+    pad.setPointerCapture(drawing);
+    addDot(event);
+  };
+  pad.onpointermove = (event) => {
+    if (drawing === event.pointerId) addDot(event);
+  };
+  pad.onpointerup = (event) => {
+    if (drawing === event.pointerId) {
+      addDot(event);
+      drawing = null;
+    }
+  };
+  pad.onlostpointercapture = () => { drawing = null; };
+}
+
+async function updateUnlockCredential(clear) {
+  const save = $("unlockCredSave"), remove = $("unlockCredClear");
+  const msg = $("unlockCredMsg");
+  save.disabled = remove.disabled = true;
+  showMsg(msg, clear ? "Clearing saved credential…" : "Saving credential…");
+  try {
+    const result = await api(clear ? "/api/unlock-cred/clear" : "/api/unlock-cred",
+      clear ? {} : { unlockType: $("unlockType").value, unlockCode: $("unlockCode").value });
+    if (!result.ok) throw new Error(result.error || "Could not update the saved credential.");
+    $("unlockCode").value = "";
+    showMsg(msg, result.message || (clear ? "Saved credential cleared." : "Credential saved."), "ok");
+  } catch (error) {
+    showMsg(msg, error.message || "Could not update the saved credential.", "bad");
+  } finally {
+    save.disabled = remove.disabled = false;
+  }
+}
+$("unlockCredSave").onclick = () => updateUnlockCredential(false);
+$("unlockCredClear").onclick = () => updateUnlockCredential(true);
 
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
