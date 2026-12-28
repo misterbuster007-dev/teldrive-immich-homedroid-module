@@ -17,6 +17,7 @@ Thumbs.db
 github_token.txt
 unlock.key
 unlock-used.txt
+JOBS.md
 
 # Build artifacts and binaries (ship via GitHub Releases)
 binaries/
