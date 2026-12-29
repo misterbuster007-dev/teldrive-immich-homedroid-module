@@ -440,6 +440,48 @@ if __name__ == "__main__":
                 engine = runpy.run_path(os.path.join(os.path.dirname(__file__), "backup-engine.py"))
                 finish_retirements(active, engine)
             sys.exit(0)
+        if "--migrate-stable" in sys.argv[1:] or "--rollback-stable" in sys.argv[1:]:
+            jobs = (os.path.join(TD_HOME, ".immich-teldrive-mover.lockfile"),
+                    os.path.join(TD_HOME, ".immich-teldrive-backup.lockfile"),
+                    os.path.join(state, "backup-engine.lock"))
+            with ExitStack() as locks:
+                try:
+                    for path in jobs:
+                        handle = locks.enter_context(open(path, "a"))
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    log("A mover, backup, or restore job is active. Retry after it completes.")
+                    sys.exit(1)
+                from media_migration import LinkMigration
+                from media_read_mount import is_rclone_mount, stable_dir
+                accounts = load(ACCOUNTS)
+                if not accounts.get("accounts"):
+                    log("accounts file missing or empty: %s" % ACCOUNTS)
+                    sys.exit(1)
+                limit = None
+                if "--limit" in sys.argv[1:]:
+                    position = sys.argv.index("--limit")
+                    try:
+                        limit = int(sys.argv[position + 1])
+                    except (IndexError, ValueError):
+                        log("Choose a whole number limit.")
+                        sys.exit(1)
+                    if limit < 0:
+                        log("Choose a whole number limit.")
+                        sys.exit(1)
+                migration = LinkMigration(
+                    STORAGE, UPLOAD, STATE_DIR, os.path.join(STATE_DIR, "media-catalog.sqlite"),
+                    accounts, check_mounted=lambda: is_rclone_mount(stable_dir(STORAGE)), log=log)
+                try:
+                    if "--rollback-stable" in sys.argv[1:]:
+                        summary = migration.rollback(plan=PLAN)
+                    else:
+                        summary = migration.migrate(limit=limit, plan=PLAN)
+                except Exception as error:
+                    log("stable link migration failed: %s" % error)
+                    sys.exit(1)
+                log("stable link migration result: " + json.dumps(summary, sort_keys=True))
+                sys.exit(0 if not summary.get("failed") else 1)
         if COMMIT and not PLAN:
             jobs = (os.path.join(TD_HOME, ".immich-teldrive-mover.lockfile"),
                     os.path.join(TD_HOME, ".immich-teldrive-backup.lockfile"),

@@ -49,6 +49,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
+if MODULE_DIR not in sys.path:
+    sys.path.insert(0, MODULE_DIR)
+
 TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
 TD_MODDIR = os.environ.get("TD_MODDIR", "/data/adb/modules/teldrive-immich")
 TD_STATE = os.environ.get("TD_STATE", TD_HOME + "/.state")
@@ -714,6 +718,11 @@ def build_bundle(date, cfg, logfn):
         {name: saved[name] for name in BACKUP_PREFERENCES if name in saved}
     ).encode("utf-8")
     cfg_items["mover-settings.json"] = json.dumps(mover_settings()).encode("utf-8")
+    catalog_data = export_catalog_data()
+    if catalog_data is not None:
+        cfg_items["media-catalog.json"] = json.dumps(catalog_data).encode("utf-8")
+    elif os.path.isfile(os.path.join(TD_STATE, "media-catalog.sqlite")):
+        logfn("WARN cannot export the media read catalog")
 
     raw = os.path.join(work, "configs.tar.gz")
     with tarfile.open(raw, "w:gz") as tf:
@@ -1503,6 +1512,32 @@ def restore_bot_settings(boot, work):
         if type(digest_hour) is int and 0 <= digest_hour <= 23:
             handle.write(f"digest_hour={digest_hour}\n")
     _restore_config(source, os.path.join(TD_STATE, "telegram.conf"))
+    return True
+
+
+def export_catalog_data():
+    """Return the catalog export for a recovery bundle, or None."""
+    try:
+        from media_read_catalog import MediaCatalog
+        catalog_path = os.path.join(TD_STATE, "media-catalog.sqlite")
+        if not os.path.isfile(catalog_path):
+            return None
+        data = MediaCatalog(catalog_path).export_data()
+        return data if data.get("files") or data.get("locations") else None
+    except Exception:
+        return None
+
+
+def restore_catalog_snapshot(cfg_files):
+    """Import the media read catalog from a bundle. Old bundles have none."""
+    path = cfg_files.get("media-catalog.json")
+    if not path:
+        return False
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    from media_read_catalog import MediaCatalog
+    catalog = MediaCatalog(os.path.join(TD_STATE, "media-catalog.sqlite"))
+    catalog.import_data(data)
     return True
 
 
@@ -2328,6 +2363,11 @@ def cmd_restore(args):
             _restore_config(cfg_files["rclone.conf"], TD_RCONF)
         if restore_bot_settings(boot, work):
             log("Telegram bot settings restored")
+        try:
+            if restore_catalog_snapshot(cfg_files):
+                log("media read catalog restored")
+        except Exception as e:
+            log("WARN media read catalog not restored: %s" % e)
         log("config files restored")
 
         symlinks = []

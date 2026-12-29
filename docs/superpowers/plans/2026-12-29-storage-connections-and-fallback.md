@@ -42,6 +42,8 @@
 
 ### Task 2: Catalog verified copies and expose stable reads
 
+**Candidate status:** Built `media_read_catalog.py`, `media_read_server.py`, and `media_read_mount.py`. The catalog is a transactional SQLite manifest of expected SHA-256, size, and verified locations. The loopback range server serves verified ranges and falls back on missing, stale, or failed locations. The supervisor starts the read-only rclone HTTP mount at `.teldrive-stable` and refuses an ordinary directory. WSL tests cover same-size mismatch, stale versions, primary failure, two backups with one readable, concurrent reads, and both sources missing. Startup is checked with a disposable server and a mock mount check. This was not run on the live Xiaomi library.
+
 **Files:** Create `teldrive-module-zip/media_read_catalog.py` and `teldrive-module-zip/media_read_server.py` after Task 1 selects the mount technique. Modify `teldrive-module-zip/teldrive-immich.sh`, `service.sh`, and `customize.sh` as required for the new service and ZIP contents.
 
 **Interfaces:** `VerifiedLocation` contains account ID, remote path, and verified object identity. `put_primary(relative_path, content_identity, location)` publishes the primary. `put_replica(relative_path, content_identity, location)` rejects a different identity. `read_range(relative_path, offset, length)` returns bytes from verified locations or raises a bounded read error.
@@ -51,6 +53,8 @@
 - [ ] Wire the proven mount and start/stop it in the module with a dedicated scratch/cache path. Fail startup if the stable path would resolve to an ordinary empty directory. Confirm a fresh start and restart with a disposable catalog.
 
 ### Task 3: Integrate mover, copy verification, and outage handling
+
+**Candidate status:** Built mover and sweeper integration. The mover registers the primary checksum and version, then replaces the local original with a labeled link to the stable mount only after the stable path is readable by the Immich user. It keeps the original otherwise. Drives with a missing session are skipped while healthy splits continue. Journal entries tied to unavailable splits stay in place. Backup copies are registered as replicas only after a full-byte checksum match. Failed or replaced copies lose eligibility. The orphan sweep protects stable links and catalog paths on every account. WSL tests cover these cases plus retired-drive reassignment. This was not run on live accounts or the live library.
 
 **Files:** Modify `teldrive-module-zip/immich-teldrive-mover.py`, `rclone_mount.py`, and `immich-teldrive-orphan-sweep.sh`.
 
@@ -74,6 +78,8 @@
 - [ ] Test permanently lost split retirement without its session. Require explicit acknowledgement of missing files, preserve their Immich records, retain their known locations, and resolve or keep safe any pending local originals. Verify the replacement backup seeds from healthy splits and verified replicas.
 
 ### Task 5: Migration, encrypted recovery, and rollback
+
+**Candidate status:** Built `media_migration.py`, layout-apply commands `--migrate-stable` and `--rollback-stable` with optional `--limit`, catalog export in `configs.tar.gz.enc` as `media-catalog.json`, and catalog import on restore. Old bundles without a catalog keep legacy links. Migration snapshots old link targets and catalog state before switching, enrolls legacy files by full checksum after confirmation, and converts links only after the stable path is readable. Rollback restores old targets and re-applies owner and SELinux labels where present. WSL tests cover legacy links, partial batch conversion and resume, interruption between catalog and link updates, rollback, and old bundles. The exact candidate ZIP (SHA-256 `d4d52656afcf524cc6c9927360afaad2fdbb09f1707aa200b908eb9e361b049d`) passed isolated Magisk customization on the Xiaomi and contained all four new modules. A live reboot migration was not run.
 
 **Files:** Modify `teldrive-module-zip/backup-engine.py` and `layout-apply.py`. Use the existing recovery bundle and installer.
 

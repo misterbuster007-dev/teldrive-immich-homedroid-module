@@ -6,6 +6,7 @@ bytes and is copied to every backup account. Uses only the Python standard
 library and the rclone binary, so no bash is needed.
 """
 import fcntl
+import hashlib
 import json
 import os
 import runpy
@@ -17,6 +18,8 @@ import time
 from collections import Counter, defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
+from media_read_catalog import CatalogError, MediaCatalog, safe_relative, version_for_stat
+from media_read_mount import STABLE_NAME, readable_as_immich, stable_file_path
 from rclone_mount import verify_mounted_file
 
 TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
@@ -56,6 +59,8 @@ OWNER = 10276
 SIZE_CACHE_FILE = os.path.join(TD_STATE, "mover-sizes.json")
 SIZE_CACHE_TTL = 300
 MOVE_JOURNAL = os.path.join(TD_STATE, "pending-moves.json")
+CATALOG_FILE = os.path.join(TD_STATE, "media-catalog.sqlite")
+BACKUP_READ_ROOT = os.path.join(TD_HOME, ".stable-backups")
 
 
 def copy_immich_media(backups, transfers):
@@ -147,8 +152,19 @@ def move_timeout(size):
     return max(MOVE_TIMEOUT_MIN, min(seconds, MOVE_TIMEOUT_MAX))
 
 
-def move_verified(src, relative, mount, remote, original):
-    """Keep the original until rclone committed it and Immich can reach its mount."""
+def sha256_file(path, chunk=1024 * 1024):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            block = handle.read(chunk)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def move_verified(src, relative, mount, remote, original, account_id=None, catalog=None):
+    """Keep the original until the remote copy and the stable read path are verified."""
     remote_path = f"{remote}:immich/upload/{relative}"
     runner = [RCLONE, "--config", RCONF]
     subprocess.run(runner + ["copyto", "--immutable", "--checksum", src, remote_path],
@@ -160,10 +176,24 @@ def move_verified(src, relative, mount, remote, original):
         raise OSError("Remote file size did not match")
     destination = os.path.join(STORAGE, mount, "immich", "upload", relative)
     verify_mounted_file(RCLONE, os.path.join(STORAGE, mount), destination, original.st_size)
+    if _file_version(os.stat(src, follow_symlinks=False)) != _file_version(original):
+        raise OSError("Local original changed during upload")
+    link_target = destination
+    if catalog is not None and account_id:
+        if os.stat(destination).st_size != original.st_size:
+            raise OSError("Mounted destination size did not match")
+        checksum = sha256_file(src)
+        version = version_for_stat(os.stat(destination))
+        catalog.put_primary(relative, checksum, original.st_size, account_id, remote,
+                            relative, version)
+        stable_path = stable_file_path(STORAGE, relative)
+        if not readable_as_immich(stable_path, original.st_size):
+            raise OSError("The stable read path is not readable yet")
+        link_target = stable_path
     parent = os.path.dirname(src)
     with tempfile.TemporaryDirectory(prefix=".teldrive-link-", dir=parent) as temp:
         staged = os.path.join(temp, "link")
-        os.symlink(os.path.relpath(destination, parent), staged)
+        os.symlink(os.path.relpath(link_target, parent), staged)
         os.chown(staged, OWNER, OWNER, follow_symlinks=False)
         if not _fix_symlink_label(staged, parent):
             raise OSError("Could not apply the Immich file link security label")
@@ -228,7 +258,8 @@ def scan_pending():
     return pending
 
 
-def move_pending(pending, active, limit, per_drive, journal, bytes_by_mount, save_journal, save_sizes):
+def move_pending(pending, active, limit, per_drive, journal, bytes_by_mount, save_journal,
+                 save_sizes, catalog=None):
     """Keep assignment and journal writes on the scheduler thread."""
     unassigned = deque()
     retry = defaultdict(deque)
@@ -245,9 +276,9 @@ def move_pending(pending, active, limit, per_drive, journal, bytes_by_mount, sav
     running = {}
     with ThreadPoolExecutor(max_workers=min(limit, per_drive * len(active))) as workers:
         while True:
-            busy = Counter(remote for _, remote, _, _ in running.values())
+            busy = Counter(remote for _, _, remote, _, _ in running.values())
             reserved = Counter()
-            for mount, _, size, _ in running.values():
+            for _, mount, _, size, _ in running.values():
                 reserved[mount] += size
             for _ in range(limit - len(running)):
                 while True:
@@ -256,10 +287,10 @@ def move_pending(pending, active, limit, per_drive, journal, bytes_by_mount, sav
                     saved = [account for account in available if retry[account[1:]]]
                     first = min(saved, key=lambda a: retry[a[1:]][0][0], default=None)
                     if unassigned and (first is None or unassigned[0][0] < retry[first[1:]][0][0]) and available:
-                        _, mount, remote = min(available, key=lambda a: bytes_by_mount.get(a[1], 0) + reserved[a[1]])
+                        acc_id, mount, remote = min(available, key=lambda a: bytes_by_mount.get(a[1], 0) + reserved[a[1]])
                         _, src, size, rel = unassigned.popleft()
                     elif first:
-                        _, mount, remote = first
+                        acc_id, mount, remote = first
                         _, src, size, rel = retry[first[1:]].popleft()
                     else:
                         break
@@ -272,8 +303,9 @@ def move_pending(pending, active, limit, per_drive, journal, bytes_by_mount, sav
                     if rel not in journal:
                         journal[rel] = [mount, remote]
                         save_journal()
-                    future = workers.submit(move_verified, src, rel, mount, remote, original)
-                    running[future] = (mount, remote, size, rel)
+                    future = workers.submit(move_verified, src, rel, mount, remote, original,
+                                            account_id=acc_id, catalog=catalog)
+                    running[future] = (acc_id, mount, remote, size, rel)
                     busy[remote] += 1
                     reserved[mount] += size
                     break
@@ -281,7 +313,7 @@ def move_pending(pending, active, limit, per_drive, journal, bytes_by_mount, sav
                 return
             completed, _ = wait(running, return_when=FIRST_COMPLETED)
             for future in completed:
-                mount, remote, size, rel = running.pop(future)
+                acc_id, mount, remote, size, rel = running.pop(future)
                 try:
                     future.result()
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -294,6 +326,83 @@ def move_pending(pending, active, limit, per_drive, journal, bytes_by_mount, sav
                 log("moved %s to %s" % (rel, remote))
                 bytes_by_mount[mount] = bytes_by_mount.get(mount, 0) + size
                 save_sizes()
+
+
+def eligible_splits(active, backups, missing):
+    """Drop drives without a Telegram session; healthy drives keep working."""
+    if not missing:
+        return list(active), list(backups)
+    missing = set(missing)
+    return ([account for account in active if account[2] not in missing],
+            [account for account in backups if account[1] not in missing])
+
+
+def verify_backup_replicas(backups, catalog, root_for=None):
+    """Register a backup copy only after its full bytes match the enrolled checksum."""
+    if root_for is None:
+        root_for = lambda account_id: os.path.join(BACKUP_READ_ROOT, account_id)
+    runner = [RCLONE, "--config", RCONF]
+    verified = 0
+    for account_id, remote in backups:
+        try:
+            output = subprocess.check_output(
+                runner + ["lsjson", "-R", "--files-only", remote + ":immich/upload"],
+                stderr=subprocess.DEVNULL, timeout=600)
+            items = json.loads(output)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            log("backup verification listing failed for %s: %s" % (remote, error))
+            continue
+        if not isinstance(items, list):
+            continue
+        root = root_for(account_id)
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            path = item.get("Path", "")
+            try:
+                safe_relative(path)
+            except CatalogError:
+                continue
+            entry = catalog.get_file(path)
+            if not entry:
+                continue
+            listed_size = item.get("Size")
+            if isinstance(listed_size, int) and listed_size != entry["size"]:
+                catalog.remove_location(path, account_id)
+                log("backup copy size mismatch for %s on %s; not used for reads" % (path, remote))
+                continue
+            full = os.path.join(root, *path.split("/"))
+            try:
+                info = os.stat(full)
+            except OSError:
+                continue
+            if info.st_size != entry["size"]:
+                catalog.remove_location(path, account_id)
+                log("backup copy size mismatch for %s on %s; not used for reads" % (path, remote))
+                continue
+            version = version_for_stat(info)
+            existing = catalog.get_location(path, account_id)
+            if (existing and existing["version"] == version and existing["remote"] == remote
+                    and existing["relpath"] == path):
+                continue
+            try:
+                checksum = sha256_file(full)
+            except OSError as error:
+                log("backup verification read failed for %s on %s: %s" % (path, remote, error))
+                continue
+            if checksum != entry["sha256"]:
+                catalog.remove_location(path, account_id)
+                log("backup copy content mismatch for %s on %s; not used for reads" % (path, remote))
+                continue
+            try:
+                catalog.put_replica(path, checksum, info.st_size, account_id, remote, path, version)
+            except CatalogError as error:
+                log("backup copy not registered for %s on %s: %s" % (path, remote, error))
+                continue
+            verified += 1
+    if verified:
+        log("verified %d backup replica(s)" % verified)
+    return verified
 
 
 def main():
@@ -362,9 +471,9 @@ def main():
                                       json.dumps({"checked": time.time(), "drives": missing}))
         if missing:
             log("Telegram sign-in required for " + ", ".join(missing) + "; skipping those drives")
-            active = [account for account in active if account[2] not in missing]
-            backups = [account for account in backups if account[1] not in missing]
+            active, backups = eligible_splits(active, backups, missing)
             if not active:
+                log("No eligible split drive; keeping local originals")
                 return 0
         pending = scan_pending()
 
@@ -411,8 +520,9 @@ def main():
             engine["_save_private_state"](SIZE_CACHE_FILE, json.dumps({"ts": time.time(), "bytes": bytes_by_mount}))
 
         if pending:
+            catalog = MediaCatalog(CATALOG_FILE)
             move_pending(pending, active, settings["maxUploads"], settings["uploadsPerDrive"],
-                         journal, bytes_by_mount, save_journal, save_sizes)
+                         journal, bytes_by_mount, save_journal, save_sizes, catalog=catalog)
     finally:
         try:
             if lock_fh is not None:
@@ -511,6 +621,10 @@ def main():
                                             time.strftime("%a %b %d %H:%M:%S %Y"), sremote, bremote, p.returncode))
                             except Exception:
                                 pass
+                    try:
+                        verify_backup_replicas(backups, MediaCatalog(CATALOG_FILE))
+                    except Exception as _ve:
+                        log("backup replica verification error: %s" % _ve)
                     copy_immich_media(backups, settings["backupTransfers"])
                     # Measure backup remote sizes for the bot display.
                     try:

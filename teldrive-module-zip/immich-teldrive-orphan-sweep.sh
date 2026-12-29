@@ -24,6 +24,7 @@ if [ ! -f "$ACCOUNTS" ]; then exit 0; fi
 
 export SW_HOME="$TD_HOME" SW_STATE="${TD_STATE:-$TD_HOME/.state}" SW_STAMP="$STAMP"
 export SW_STORAGE="$STORAGE" SW_ACCOUNTS="$ACCOUNTS" SW_RCLONE="$RCLONE" SW_CONF="$RCONF" SW_LOG="$LOG" SW_MAX_AGE="$MAX_AGE"
+export SW_MOUNTS="${TD_SWEEP_MOUNTS_FILE:-/proc/mounts}"
 "$PY" - <<'PY'
 import contextlib
 from datetime import datetime
@@ -31,6 +32,7 @@ import fcntl
 import json
 import os
 from pathlib import Path, PurePosixPath
+import sqlite3
 import subprocess
 import time
 
@@ -46,7 +48,7 @@ splits = {row["rclone_remote"]: row["mount"] for row in layout
           if row.get("role") == "split" and row.get("mount") and row.get("rclone_remote")}
 backups = {row["rclone_remote"] for row in layout if row.get("role") == "backup" and row.get("rclone_remote")}
 snapshot = {"splits": splits, "backups": sorted(backups), "storage": str(storage)}
-mounts = {row[1] for line in Path("/proc/mounts").read_text().splitlines()
+mounts = {row[1] for line in Path(os.environ.get("SW_MOUNTS", "/proc/mounts")).read_text().splitlines()
           if len(row := line.split()) > 2 and row[2] == "fuse.rclone"}
 mounts = {mount.replace("\\040", " ") for mount in mounts}
 
@@ -73,8 +75,12 @@ with contextlib.ExitStack() as locks:
 
     refs = {remote: set() for remote in splits}
     pending = set()
+    stable_prefix = str(storage / ".teldrive-stable") + "/"
     prefixes = {remote: str(storage / mount / "immich" / "upload") + "/"
                 for remote, mount in splits.items()}
+    # Stable links and cataloged paths protect files on every account, even
+    # when the primary split is unavailable.
+    protected = set()
     todo = [upload]
     try:
         while todo:
@@ -83,6 +89,9 @@ with contextlib.ExitStack() as locks:
                 for entry in entries:
                     if entry.is_symlink():
                         target = os.path.normpath(os.path.join(directory, os.readlink(entry.path)))
+                        if target.startswith(stable_prefix):
+                            protected.add(target[len(stable_prefix):])
+                            continue
                         for remote, prefix in prefixes.items():
                             if target.startswith(prefix):
                                 refs[remote].add(target[len(prefix):])
@@ -97,8 +106,22 @@ with contextlib.ExitStack() as locks:
         print("sweep: file-link scan incomplete; no files deleted")
         raise SystemExit(0)
 
+    catalog_path = state / "media-catalog.sqlite"
+    if catalog_path.exists():
+        try:
+            connection = sqlite3.connect("file:%s?mode=ro" % catalog_path, uri=True, timeout=10)
+            with connection:
+                for (relpath,) in connection.execute("SELECT relpath FROM locations"):
+                    rel = str(relpath)
+                    if rel and not rel.startswith("/") and ".." not in PurePosixPath(rel).parts:
+                        protected.add(rel)
+            connection.close()
+        except (OSError, sqlite3.Error):
+            print("sweep: catalog unreadable; no files deleted")
+            raise SystemExit(0)
+
     all_refs = set().union(*refs.values())
-    if not all_refs:
+    if not all_refs and not protected:
         print("sweep: no verified file links; no files deleted")
         raise SystemExit(0)
     try:
@@ -110,7 +133,7 @@ with contextlib.ExitStack() as locks:
     state_candidates = {}
     cutoff = time.time() - int(os.environ["SW_MAX_AGE"])
     for remote in sorted(set(splits) | backups):
-        keep = (all_refs if remote in backups else refs[remote]) | pending
+        keep = (all_refs if remote in backups else refs[remote]) | pending | protected
         try:
             output = subprocess.check_output(runner + ["lsjson", "-R", "--files-only", remote + ":immich/upload"],
                                              stderr=subprocess.DEVNULL, timeout=300)

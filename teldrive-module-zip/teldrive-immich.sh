@@ -23,7 +23,7 @@ export PATH="$TD_HOME/bin:$TD_HOME/usr/bin:$PATH"
 export XDG_CACHE_HOME="$HOME/.cache"
 export TMPDIR="$HOME/.tmp"
 export PROOT_TMP_DIR="$HOME/.tmp"
-export TD_HOME TD_STATE TD_CONFIG TD_RCONF TD_RESOLV TD_STORAGE TD_ACCOUNTS TD_LOG TD_TELDRIVE TD_RCLONE TD_PY
+export TD_HOME TD_STATE TD_CONFIG TD_RCONF TD_RESOLV TD_STORAGE TD_ACCOUNTS TD_LOG TD_TELDRIVE TD_RCLONE TD_PY TD_MODDIR
 
 mkdir -p "$TD_STATE" "$HOME/.teldrive" "$HOME/etc" "$HOME/.tmp" 2>/dev/null
 
@@ -212,6 +212,9 @@ while true; do
       echo "$(date) WARNING Immich storage missing or not owned by 10276; pausing mounts, mover, and sweeper" >> "$LOG"
       STORAGE_WARNED=1
     fi
+    if [ -x "$PY" ] && [ -f "$TD_MODDIR/media_read_mount.py" ]; then
+      "$PY" "$TD_MODDIR/media_read_mount.py" --stop >> "$LOG" 2>&1
+    fi
     unmount_storage_mounts
   fi
 
@@ -260,6 +263,13 @@ PY
     NM=$(grep -c ok "$CHK" 2>/dev/null); [ -n "$NM" ] || NM=0
     if grep -q bad "$CHK" 2>/dev/null; then OK=0; fi
     rm -f "$CHK"
+
+    if [ -x "$PY" ] && [ -f "$TD_MODDIR/media_read_mount.py" ]; then
+      if ! "$PY" "$TD_MODDIR/media_read_mount.py" --ensure >> "$LOG" 2>&1; then
+        echo "$(date) stable read mount did not start" >> "$LOG"
+        OK=0
+      fi
+    fi
   fi
 
   RETIRE_QUEUE="$TD_STATE/storage-retirement.json"

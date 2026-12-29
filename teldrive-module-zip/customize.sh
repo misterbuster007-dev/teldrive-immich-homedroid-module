@@ -11,7 +11,7 @@ main() {
 
   # Unzip initial files
   # uninstall.sh is generated below with the installed data path.
-  if ! unzip "${ZIPFILE}" module.prop env.sh post-fs-data.sh service.sh cpython-arm64.tar.xz cacert.pem teldrive-immich.sh immich-teldrive-mover.sh immich-teldrive-mover.py immich-teldrive-orphan-sweep.sh immich-media-detect.py immich-media-watch.py immich-ml.py telegram_common.py telegram-bot.py layout-apply.py storage_retirement.py rclone_mount.py backup-engine.py wizard-server.py wizard.html td-unlock.html accounts.json.template fusermount3 rclone-arm64 teldrive-arm64 system/etc/resolv.conf >/dev/null 2>&1; then
+  if ! unzip "${ZIPFILE}" module.prop env.sh post-fs-data.sh service.sh cpython-arm64.tar.xz cacert.pem teldrive-immich.sh immich-teldrive-mover.sh immich-teldrive-mover.py immich-teldrive-orphan-sweep.sh immich-media-detect.py immich-media-watch.py immich-ml.py telegram_common.py telegram-bot.py layout-apply.py storage_retirement.py media_read_catalog.py media_read_server.py media_read_mount.py media_migration.py rclone_mount.py backup-engine.py wizard-server.py wizard.html td-unlock.html accounts.json.template fusermount3 rclone-arm64 teldrive-arm64 system/etc/resolv.conf >/dev/null 2>&1; then
     abort "! Failed to extract initial module files from ZIP"
   fi
   for required in env.sh cpython-arm64.tar.xz rclone-arm64 teldrive-arm64 fusermount3; do
@@ -85,7 +85,7 @@ main() {
 
   # Install scripts
   chmod 755 "${MODPATH}/teldrive-immich.sh" "${MODPATH}/immich-teldrive-mover.sh" "${MODPATH}/immich-teldrive-orphan-sweep.sh"
-  chmod 644 "${MODPATH}/layout-apply.py" "${MODPATH}/rclone_mount.py" "${MODPATH}/backup-engine.py" "${MODPATH}/wizard-server.py" "${MODPATH}/wizard.html" "${MODPATH}/td-unlock.html" "${MODPATH}/system/etc/resolv.conf"
+  chmod 644 "${MODPATH}/layout-apply.py" "${MODPATH}/storage_retirement.py" "${MODPATH}/media_read_catalog.py" "${MODPATH}/media_read_server.py" "${MODPATH}/media_read_mount.py" "${MODPATH}/media_migration.py" "${MODPATH}/rclone_mount.py" "${MODPATH}/backup-engine.py" "${MODPATH}/wizard-server.py" "${MODPATH}/wizard.html" "${MODPATH}/td-unlock.html" "${MODPATH}/system/etc/resolv.conf"
   chmod 600 "${MODPATH}/accounts.json.template"
 
   # Code lives only in the module folder. TD_HOME holds state only.
