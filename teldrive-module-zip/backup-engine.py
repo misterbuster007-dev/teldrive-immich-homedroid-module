@@ -1190,6 +1190,39 @@ def drive_trash_status(remote, ids):
         return None
 
 
+def revoke_retired_storage_key(account, digest):
+    """Revoke one wizard connection key without using or exposing its secret."""
+    username = account.get("telegram_username")
+    if not username or not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise OSError("Could not verify the retired key owner")
+    try:
+        with open(TD_CONFIG, encoding="utf-8") as handle:
+            config = handle.read()
+        db = parse_db_url(config) or {}
+        schema = _ident(tomllib.loads(config).get("database", {}).get("schema", "teldrive"), "schema")
+        psql = _pg_tool("psql")
+        if not psql or db.get("host") not in {"127.0.0.1", "localhost"} or db.get("port") not in {0, int(PG_PORT)}:
+            raise OSError("Managed key revocation requires the local Teldrive database")
+        sql = f"""
+            UPDATE {schema}.api_keys k SET revoked_at=COALESCE(k.revoked_at, now())
+            FROM {schema}.users u
+            WHERE k.user_id=u.user_id AND lower(u.username)=lower({_sql_lit(username)})
+              AND k.name={_sql_lit(account["rclone_remote"])}
+              AND k.secret_hash=decode('{digest}', 'hex')
+            RETURNING 1
+        """
+        result = subprocess.run(
+            psql + ["-X", "-w", "-h", "127.0.0.1", "-p", PG_PORT, "-U", db["user"],
+                    "-d", db["db"], "-v", "ON_ERROR_STOP=1", "-qAtc", sql],
+            env=_pg_env(db.get("password") or _read_id(STATE_PG_PASS)),
+            capture_output=True, text=True, timeout=8,
+        )
+        if result.returncode or result.stdout.strip() != "1":
+            raise OSError("Could not confirm revocation of the managed key")
+    except (ValueError, KeyError, subprocess.SubprocessError) as error:
+        raise OSError("Managed key revocation did not complete") from error
+
+
 def drives_needing_sign_in(remotes):
     """Return drives with a valid rclone key but no recorded Telegram client."""
     remotes = sorted(set(remotes) - {"bot"})

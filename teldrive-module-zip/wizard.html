@@ -250,6 +250,7 @@
     <p class="warn">After you add, remove or change an account, use <b>Preview</b>, then <b>Apply</b>. Apply moves or copies files and fixes the Immich links. It can take a long time.</p>
     <div id="applyMsg" class="msg"></div>
     <pre id="applyOut" class="hidden"></pre>
+    <button id="downloadMissingOriginals" class="hidden">Download missing originals list</button>
     <details id="moverSettings" class="box">
       <summary>Mover and media copy</summary>
       <div class="row">
@@ -924,12 +925,26 @@ async function refresh(refreshRows) {
 
 $("refresh").onclick = () => refresh(true);
 
-async function runApply(plan) {
+let previewMissingOriginals = [];
+$("downloadMissingOriginals").onclick = () => {
+  const url = URL.createObjectURL(new Blob([previewMissingOriginals.join("\n") + "\n"], {type: "text/plain"}));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "missing-immich-originals.txt";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+
+async function runApply(plan, confirmMissing = false) {
+  if (plan) {
+    previewMissingOriginals = [];
+    $("downloadMissingOriginals").classList.add("hidden");
+  }
   $("planApply").disabled = true;
   $("runApply").disabled = true;
   showMsg($("applyMsg"), plan ? "Checking storage change..." : "Applying storage change. Keep this page open...");
   try {
-    const r = await api("/api/apply-layout", { plan });
+    const r = await api("/api/apply-layout", { plan, confirmMissing });
     if (!r.ok && !r.started) {
       showMsg($("applyMsg"), r.error || "Failed.", "bad");
       return;
@@ -942,7 +957,14 @@ async function runApply(plan) {
       out.textContent = s.output || "";
       if (!s.running) {
         if (s.ok) {
-          showMsg($("applyMsg"), plan ? "Preview done. No files changed." : "Storage change applied.", "ok");
+          if (plan) {
+            previewMissingOriginals = s.missingOriginals || [];
+            $("downloadMissingOriginals").classList.toggle("hidden", !previewMissingOriginals.length);
+          }
+          const message = plan && previewMissingOriginals.length
+            ? previewMissingOriginals.length + " originals have no readable copy. Review the list before applying."
+            : plan ? "Preview done. No files changed." : "Storage change applied.";
+          showMsg($("applyMsg"), message, previewMissingOriginals.length && plan ? "bad" : "ok");
           if (!plan) await refresh(true);
         }
         else showMsg($("applyMsg"), "Failed. See output above.", "bad");
@@ -958,8 +980,12 @@ async function runApply(plan) {
 }
 $("planApply").onclick = () => runApply(true);
 $("runApply").onclick = () => {
-  if (!confirm("Apply this storage draft and update Immich links? This can take a long time.")) return;
-  runApply(false);
+  const missing = previewMissingOriginals.length;
+  const prompt = missing
+    ? "Retire this account with " + missing + " originals missing? Their Immich records will be kept."
+    : "Apply this storage change and remove managed connections for retired accounts?";
+  if (!confirm(prompt)) return;
+  runApply(false, missing > 0);
 };
 
 $("accountSel").onchange = render;

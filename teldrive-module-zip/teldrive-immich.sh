@@ -262,6 +262,18 @@ PY
     rm -f "$CHK"
   fi
 
+  RETIRE_QUEUE="$TD_STATE/storage-retirement.json"
+  RETIRE_STAMP="$TD_STATE/storage-retirement-retry.stamp"
+  if [ -s "$RETIRE_QUEUE" ] && [ ! -f "$TD_STATE/layout-pending.json.applying" ] &&
+      ! grep -Fxq '{"accounts": []}' "$RETIRE_QUEUE"; then
+    RETIRE_LAST="$(cat "$RETIRE_STAMP" 2>/dev/null || echo 0)"
+    RETIRE_NOW="$(date +%s)"
+    if [ "$((RETIRE_NOW - RETIRE_LAST))" -ge 300 ]; then
+      echo "$RETIRE_NOW" > "$RETIRE_STAMP"
+      "$PY" "$TD_MODDIR/layout-apply.py" --finish-retirement >> "$LOG" 2>&1 &
+    fi
+  fi
+
   if [ "$NM" -gt 0 ] && [ ! -f "$TD_STATE/layout-pending.json.applying" ]; then
     MOVER="$TD_MODDIR/immich-teldrive-mover.sh"
     SWEEP="$TD_MODDIR/immich-teldrive-orphan-sweep.sh"

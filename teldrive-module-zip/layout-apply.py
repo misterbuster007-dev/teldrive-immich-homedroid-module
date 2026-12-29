@@ -28,11 +28,14 @@ from contextlib import ExitStack
 import hashlib
 import json
 import os
+import re
+import runpy
 import subprocess
 import sys
 import time
 
 from rclone_mount import verify_mounted_file
+from storage_retirement import cleanup_retired_accounts, retirement_records
 
 TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
 
@@ -66,6 +69,9 @@ REMOTE_PATH = "immich/upload"
 
 PLAN = "--plan" in sys.argv[1:]
 COMMIT = os.environ.get("TD_LAYOUT_COMMIT")
+STATE_DIR = os.environ.get("TD_STATE", os.path.join(TD_HOME, ".state"))
+RETIREMENTS = os.path.join(STATE_DIR, "storage-retirement.json")
+MISSING_ORIGINALS = os.path.join(STATE_DIR, "retired-missing-originals.json")
 _reachable = {}
 
 
@@ -87,6 +93,60 @@ def load(path):
         return d if isinstance(d, dict) else {}
     except Exception:
         return {}
+
+
+def unmount_retired_split(mount):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", mount):
+        raise OSError("Invalid retired mount name")
+    path = os.path.join(STORAGE, mount)
+    if os.path.ismount(path):
+        with open("/proc/mounts", encoding="utf-8") as handle:
+            expected = any(row[1].replace("\\040", " ") == path and row[2] == "fuse.rclone"
+                           for row in map(str.split, handle) if len(row) >= 3)
+        if not expected:
+            raise OSError("Retired path is not a Teldrive mount")
+        result = subprocess.run(["umount", path], capture_output=True, timeout=8)
+        if result.returncode or os.path.ismount(path):
+            raise OSError("Retired mount is busy")
+    try:
+        os.rmdir(path)
+    except OSError:
+        # A nonempty directory may hold files that are outside our scope.
+        pass
+
+
+def finish_retirements(active, engine):
+    queued = load(RETIREMENTS).get("accounts", [])
+    if not queued:
+        return
+    try:
+        pending = cleanup_retired_accounts(queued, active, RCONF, unmount_retired_split,
+                                           engine["revoke_retired_storage_key"])
+        retired_remotes = {a["rclone_remote"] for a in queued} - {a.get("rclone_remote") for a in active}
+        journal_path = os.path.join(STATE_DIR, "pending-moves.json")
+        journal = load(journal_path)
+        remaining = {rel: target for rel, target in journal.items()
+                     if not isinstance(target, list) or len(target) != 2 or target[1] not in retired_remotes}
+        if remaining != journal:
+            engine["_save_private_state"](journal_path, json.dumps(remaining))
+        preferences = engine["load_cfg"]()
+        changed = False
+        for field in ("destinations", "recovery_destinations"):
+            choices = preferences.get(field)
+            if isinstance(choices, list):
+                kept = [remote for remote in choices if remote not in retired_remotes]
+                if choices != kept:
+                    preferences[field] = kept
+                    changed = True
+        if changed:
+            engine["save_cfg"](preferences)
+        engine["_save_private_state"](RETIREMENTS, json.dumps({"accounts": pending}))
+        if pending:
+            log("Storage changed. Retirement cleanup pending for: " + ", ".join(a["id"] for a in pending))
+        else:
+            log("Retired account mounts and managed connections removed")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        log("Storage changed. Retirement cleanup is queued for retry.")
 
 
 def rclone(args, timeout=3600):
@@ -227,9 +287,16 @@ def main():
 
     failed = 0
     moved = 0
+    retired_ids = {a["id"] for a in old_splits} - {a["id"] for a in accounts}
+    known_missing = load(MISSING_ORIGINALS)
+    approved_path = os.environ.get("TD_LAYOUT_CONFIRM_MISSING")
+    approved_missing = set(load(approved_path).get("files", [])) if approved_path else set()
+    newly_missing = {}
     for link_path, mount, rel in todo:
         old = old_by_mount.get(mount)
         if not old:
+            if known_missing.get(rel) == mount:
+                continue
             log("skip link to unknown mount %s: %s" % (mount, rel))
             failed += 1
             continue
@@ -265,6 +332,14 @@ def main():
                         b["rclone_remote"], REMOTE_PATH + "/" + rel):
                     src = b["rclone_remote"]
                     break
+        if not src and old["id"] in retired_ids:
+            if PLAN:
+                log("RETIREMENT_MISSING " + json.dumps(rel))
+                continue
+            if rel in approved_missing:
+                newly_missing[rel] = mount
+                log("Retired without a readable copy: " + rel)
+                continue
         if not src or not remote_ok(t_remote):
             log("BLOCKED %s: no readable source or destination is unavailable" % rel)
             failed += 1
@@ -324,13 +399,22 @@ def main():
 
     log("done: re-pointed=%d failed=%d" % (moved, failed))
     if COMMIT and not PLAN and not failed:
+        engine = runpy.run_path(os.path.join(os.path.dirname(__file__), "backup-engine.py"))
+        queued = {a["id"]: a for a in load(RETIREMENTS).get("accounts", [])}
+        queued.update({a["id"]: a for a in retirement_records(prev.get("accounts", []), accounts, RCONF)})
+        if queued:
+            engine["_save_private_state"](RETIREMENTS, json.dumps({"accounts": list(queued.values())}))
+        if newly_missing:
+            known_missing.update(newly_missing)
+            engine["_save_private_state"](MISSING_ORIGINALS, json.dumps(known_missing))
         os.replace(ACCOUNTS, COMMIT)
         os.unlink(ACCOUNTS + ".applying")
+        finish_retirements(accounts, engine)
     return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    state = os.environ.get("TD_STATE", os.path.join(TD_HOME, ".state"))
+    state = STATE_DIR
     os.makedirs(state, exist_ok=True)
     with open(os.path.join(state, "storage-layout.lock"), "a") as lock:
         try:
@@ -338,6 +422,24 @@ if __name__ == "__main__":
         except BlockingIOError:
             log("A storage change or cleanup is already running.")
             sys.exit(1)
+        if "--finish-retirement" in sys.argv[1:]:
+            if os.path.isfile(os.path.join(state, "layout-pending.json.applying")):
+                sys.exit(1)
+            with ExitStack() as locks:
+                try:
+                    for name in (os.path.join(TD_HOME, ".immich-teldrive-mover.lockfile"),
+                                 os.path.join(TD_HOME, ".immich-teldrive-backup.lockfile"),
+                                 os.path.join(state, "backup-engine.lock")):
+                        handle = locks.enter_context(open(name, "a"))
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    sys.exit(1)
+                active = load(ACCOUNTS).get("accounts", [])
+                if not active:
+                    sys.exit(1)
+                engine = runpy.run_path(os.path.join(os.path.dirname(__file__), "backup-engine.py"))
+                finish_retirements(active, engine)
+            sys.exit(0)
         if COMMIT and not PLAN:
             jobs = (os.path.join(TD_HOME, ".immich-teldrive-mover.lockfile"),
                     os.path.join(TD_HOME, ".immich-teldrive-backup.lockfile"),

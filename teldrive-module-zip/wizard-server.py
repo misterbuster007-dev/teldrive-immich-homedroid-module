@@ -2260,6 +2260,18 @@ def start_layout_job(body):
                          and proc is not None and proc.poll() == 0):
         return 409, {"ok": False, "error": "Preview this storage draft successfully before applying it."}
     env = dict(os.environ)
+    if not plan:
+        try:
+            with open(APPLY_JOB["log"], encoding="utf-8") as handle:
+                missing = [json.loads(line.split(" RETIREMENT_MISSING ", 1)[1])
+                           for line in handle if " RETIREMENT_MISSING " in line]
+        except (OSError, ValueError):
+            return 409, {"ok": False, "error": "Could not read the preview. Preview the change again."}
+        if missing and body.get("confirmMissing") is not True:
+            return 409, {"ok": False, "error": "Confirm the missing originals listed in the preview first."}
+        confirmation = os.path.join(TD_STATE, "layout-confirmed-missing.json")
+        save_accounts({"files": missing}, confirmation)
+        env["TD_LAYOUT_CONFIRM_MISSING"] = confirmation
     env["TD_HOME"] = TD_HOME
     env["TD_ACCOUNTS"] = proposal
     env["TD_PREV"] = ACCOUNTS_FILE
@@ -2308,10 +2320,14 @@ def handle_apply_status():
             out = f.read()
     except Exception:
         out = ""
+    missing = []
+    if job.get("plan") and rc == 0:
+        missing = [json.loads(line.split(" RETIREMENT_MISSING ", 1)[1])
+                   for line in out.splitlines() if " RETIREMENT_MISSING " in line]
     if len(out) > 12000:
         out = out[:12000] + "\n..."
     ok = None if running else (rc == 0)
-    return 200, {"running": running, "output": out, "ok": ok, "returncode": rc}
+    return 200, {"running": running, "output": out, "ok": ok, "returncode": rc, "missingOriginals": missing}
 
 
 def _write_rclone_remote(remote, secret):

@@ -62,6 +62,8 @@
 
 ### Task 4: Connect, replace, and retire in the wizard
 
+**Candidate status:** Account connection and retirement cleanup pass isolated regression tests. Retirement prepares a retry record before committing the new layout, then unmounts only retired rclone mounts, removes retired rclone configuration, revokes the exact managed key on Homedroid PostgreSQL, and removes retired destinations and mover assignments. Existing Telegram sessions without wizard-managed session IDs are preserved. Remote key revocation for external PostgreSQL remains pending for manual completion. The live configuration and library have not been changed.
+
 **Files:** Modify `teldrive-module-zip/wizard-server.py`, `wizard.html`, and `layout-apply.py`.
 
 **Interfaces:** A staged connection binds the app account ID, verified Telegram user ID, role, and remote ID. Apply consumes a verified staged connection and a preview. The current connection stays usable while a replacement is prepared.
