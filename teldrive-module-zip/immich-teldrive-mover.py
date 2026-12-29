@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from rclone_mount import verify_mounted_file
@@ -52,14 +52,13 @@ BACKUP_LOG = os.path.join(TD_HOME, "immich-teldrive-backup.log")
 TD_STATE = os.environ.get("TD_STATE", os.path.join(TD_HOME, ".state"))
 BACKUP_SIZES_FILE = os.path.join(TD_STATE, "mover-backup-sizes.json")
 MEDIA_COPY_FILE = os.path.join(TD_STATE, "immich-media-copies.json")
-BACKUP_EVERY = int(os.environ.get("TD_BACKUP_SECONDS", "300"))
 OWNER = 10276
 SIZE_CACHE_FILE = os.path.join(TD_STATE, "mover-sizes.json")
 SIZE_CACHE_TTL = 300
 MOVE_JOURNAL = os.path.join(TD_STATE, "pending-moves.json")
 
 
-def copy_immich_media(backups):
+def copy_immich_media(backups, transfers):
     """Keep local originals and optionally generated media on backup drives."""
     try:
         with open(os.path.join(TD_STATE, "backup-config.json"), encoding="utf-8") as handle:
@@ -89,7 +88,7 @@ def copy_immich_media(backups):
         for folder, source in sources.items():
             result = subprocess.run(
                 [RCLONE, "--config", RCONF, "copy", source, f"{remote}:immich-local/{folder}",
-                 "--exclude", ".immich", "--timeout", "10m", "--contimeout", "1m"],
+                 "--exclude", ".immich", "--transfers", str(transfers), "--timeout", "10m", "--contimeout", "1m"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             if result.returncode == 0:
@@ -217,7 +216,7 @@ def scan_pending():
     return pending
 
 
-def move_pending(pending, active, limit, journal, bytes_by_mount, save_journal, save_sizes):
+def move_pending(pending, active, limit, per_drive, journal, bytes_by_mount, save_journal, save_sizes):
     """Keep assignment and journal writes on the scheduler thread."""
     unassigned = deque()
     retry = defaultdict(deque)
@@ -232,16 +231,20 @@ def move_pending(pending, active, limit, journal, bytes_by_mount, save_journal, 
 
     stalled = set()
     running = {}
-    with ThreadPoolExecutor(max_workers=min(limit, len(active))) as workers:
+    with ThreadPoolExecutor(max_workers=min(limit, per_drive * len(active))) as workers:
         while True:
-            busy = {entry[1] for entry in running.values()}
+            busy = Counter(remote for _, remote, _, _ in running.values())
+            reserved = Counter()
+            for mount, _, size, _ in running.values():
+                reserved[mount] += size
             for _ in range(limit - len(running)):
                 while True:
-                    available = [account for account in active if account[2] not in busy and account[2] not in stalled]
+                    available = [account for account in active
+                                 if busy[account[2]] < per_drive and account[2] not in stalled]
                     saved = [account for account in available if retry[account[1:]]]
                     first = min(saved, key=lambda a: retry[a[1:]][0][0], default=None)
                     if unassigned and (first is None or unassigned[0][0] < retry[first[1:]][0][0]) and available:
-                        _, mount, remote = min(available, key=lambda a: bytes_by_mount.get(a[1], 0))
+                        _, mount, remote = min(available, key=lambda a: bytes_by_mount.get(a[1], 0) + reserved[a[1]])
                         _, src, size, rel = unassigned.popleft()
                     elif first:
                         _, mount, remote = first
@@ -259,7 +262,8 @@ def move_pending(pending, active, limit, journal, bytes_by_mount, save_journal, 
                         save_journal()
                     future = workers.submit(move_verified, src, rel, mount, remote, original)
                     running[future] = (mount, remote, size, rel)
-                    busy.add(remote)
+                    busy[remote] += 1
+                    reserved[mount] += size
                     break
             if not running:
                 return
@@ -338,6 +342,7 @@ def main():
 
     try:
         engine = runpy.run_path(os.path.join(os.path.dirname(__file__), "backup-engine.py"))
+        settings = engine["mover_settings"]()
         missing = engine["drives_needing_sign_in"](
             [remote for _, _, remote in active] + [remote for _, remote in backups]
         )
@@ -394,8 +399,8 @@ def main():
             engine["_save_private_state"](SIZE_CACHE_FILE, json.dumps({"ts": time.time(), "bytes": bytes_by_mount}))
 
         if pending:
-            move_pending(pending, active, engine["mover_upload_limit"](), journal, bytes_by_mount,
-                         save_journal, save_sizes)
+            move_pending(pending, active, settings["maxUploads"], settings["uploadsPerDrive"],
+                         journal, bytes_by_mount, save_journal, save_sizes)
     finally:
         try:
             if lock_fh is not None:
@@ -444,7 +449,7 @@ def main():
                 last = int((f.read() or "0").strip())
         except Exception:
             pass
-        if now - last >= BACKUP_EVERY:
+        if now - last >= settings["copyIntervalSeconds"]:
             try:
                 if os.path.isdir(OLD_BKLOCK_DIR):
                     os.rmdir(OLD_BKLOCK_DIR)
@@ -475,7 +480,7 @@ def main():
                             p = subprocess.run(
                                 [RCLONE, "--config", RCONF, "copy",
                                  sremote + ":immich/upload", bremote + ":immich/upload",
-                                 "--timeout", "10m", "--contimeout", "1m"],
+                                 "--transfers", str(settings["backupTransfers"]), "--timeout", "10m", "--contimeout", "1m"],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                             _err = ""
                             try:
@@ -494,7 +499,7 @@ def main():
                                             time.strftime("%a %b %d %H:%M:%S %Y"), sremote, bremote, p.returncode))
                             except Exception:
                                 pass
-                    copy_immich_media(backups)
+                    copy_immich_media(backups, settings["backupTransfers"])
                     # Measure backup remote sizes for the bot display.
                     try:
                         bs = {}

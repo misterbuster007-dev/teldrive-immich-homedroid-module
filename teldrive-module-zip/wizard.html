@@ -251,12 +251,17 @@
     <div id="applyMsg" class="msg"></div>
     <pre id="applyOut" class="hidden"></pre>
     <details id="moverSettings" class="box">
-      <summary>Mover upload limit</summary>
+      <summary>Mover and media copy</summary>
       <div class="row">
-        <label>Simultaneous uploads <input id="moverLimit" type="number" min="1" max="10" value="1" /></label>
-        <button id="moverLimitSave" disabled>Save upload limit</button>
+        <label>Total split uploads <input id="moverLimit" type="number" min="1" max="8" required /></label>
+        <label>Uploads per split drive <input id="moverPerDrive" type="number" min="1" max="2" required /></label>
       </div>
-      <p>The limit applies across all split drives. Each drive handles one mover upload at a time.</p>
+      <div class="row">
+        <label>Backup drive transfers <input id="mediaCopyTransfers" type="number" min="1" max="8" required /></label>
+        <label>Copy interval (minutes) <input id="mediaCopyInterval" type="number" min="0.016666666666666666" max="10080" step="any" required /></label>
+      </div>
+      <p>Media copies run from one source drive at a time. Set the database and recovery-file schedule in Backups.</p>
+      <button id="moverLimitSave" disabled>Save settings</button>
       <p id="moverLimitMessage" class="msg" role="status"></p>
     </details>
     <details id="trashCard" class="box">
@@ -1741,7 +1746,8 @@ enterSubmits($("authSetupPw"), $("authSetupBtn"));
 enterSubmits($("authSetupPw2"), $("authSetupBtn"));
 enterSubmits($("authLoginUser"), $("authLoginBtn"));
 enterSubmits($("authLoginPw"), $("authLoginBtn"));
-enterSubmits($("moverLimit"), $("moverLimitSave"));
+const moverInputs = ["moverLimit", "moverPerDrive", "mediaCopyTransfers", "mediaCopyInterval"].map(id => $(id));
+moverInputs.forEach(input => enterSubmits(input, $("moverLimitSave")));
 
 $("moverSettings").ontoggle = async () => {
   if (!$("moverSettings").open) return;
@@ -1749,15 +1755,23 @@ $("moverSettings").ontoggle = async () => {
   const result = await api("/api/mover/settings").catch(() => null);
   if (!result?.ok) return showMsg($("moverLimitMessage"), result?.error || "Could not load mover settings.", "bad");
   $("moverLimit").value = result.maxUploads;
+  $("moverPerDrive").value = result.uploadsPerDrive;
+  $("mediaCopyTransfers").value = result.backupTransfers;
+  $("mediaCopyInterval").value = result.copyIntervalSeconds / 60;
   $("moverLimitSave").disabled = false;
 };
 $("moverLimitSave").onclick = async () => {
-  const limit = $("moverLimit");
-  if (!limit.value || !limit.checkValidity()) return limit.reportValidity();
+  const invalid = moverInputs.find(input => !input.checkValidity());
+  if (invalid) return invalid.reportValidity();
   $("moverLimitSave").disabled = true;
   try {
-    const result = await api("/api/mover/settings", { maxUploads: Number(limit.value) });
-    showMsg($("moverLimitMessage"), result.ok ? "Saved. The next mover run will use this limit." : result.error,
+    const result = await api("/api/mover/settings", {
+      maxUploads: $("moverLimit").valueAsNumber,
+      uploadsPerDrive: $("moverPerDrive").valueAsNumber,
+      backupTransfers: $("mediaCopyTransfers").valueAsNumber,
+      copyIntervalSeconds: Math.round($("mediaCopyInterval").valueAsNumber * 60),
+    });
+    showMsg($("moverLimitMessage"), result.ok ? "Saved. The next mover run will use these settings." : result.error,
       result.ok ? "ok" : "bad");
   } catch {
     showMsg($("moverLimitMessage"), "Could not save the mover upload limit.", "bad");

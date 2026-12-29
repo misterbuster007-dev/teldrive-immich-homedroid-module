@@ -713,7 +713,7 @@ def build_bundle(date, cfg, logfn):
     cfg_items["backup-preferences.json"] = json.dumps(
         {name: saved[name] for name in BACKUP_PREFERENCES if name in saved}
     ).encode("utf-8")
-    cfg_items["mover-settings.json"] = json.dumps({"maxUploads": mover_upload_limit()}).encode("utf-8")
+    cfg_items["mover-settings.json"] = json.dumps(mover_settings()).encode("utf-8")
 
     raw = os.path.join(work, "configs.tar.gz")
     with tarfile.open(raw, "w:gz") as tf:
@@ -1105,22 +1105,57 @@ def rotate_local(keep, logfn):
 
 # ---------- commands ----------
 
-def mover_upload_limit():
+MOVER_SETTING_LIMITS = {
+    "maxUploads": (1, 8, "Total split uploads"),
+    "uploadsPerDrive": (1, 2, "Uploads per split drive"),
+    "backupTransfers": (1, 8, "Backup drive transfers"),
+    "copyIntervalSeconds": (1, 604800, "Media copy interval in seconds"),
+}
+
+
+def mover_settings():
+    try:
+        interval = int(os.environ.get("TD_BACKUP_SECONDS", "300"))
+    except ValueError:
+        interval = 300
+    settings = {"maxUploads": 1, "uploadsPerDrive": 2, "backupTransfers": 4,
+                "copyIntervalSeconds": interval}
     try:
         with open(os.path.join(TD_STATE, "mover-settings.json"), encoding="utf-8") as handle:
-            limit = json.load(handle)["maxUploads"]
-        if type(limit) is int and 1 <= limit <= 10:
-            return limit
-    except (OSError, ValueError, TypeError, KeyError):
-        pass
-    return 1
+            saved = json.load(handle)
+    except (OSError, ValueError):
+        return settings
+    if isinstance(saved, dict):
+        settings.update(valid_saved_mover_settings(saved))
+    return settings
 
 
-def save_mover_upload_limit(limit):
-    if type(limit) is not int or not 1 <= limit <= 10:
-        raise ValueError("Choose a total mover upload limit from 1 to 10.")
+def valid_saved_mover_settings(saved):
+    settings = {}
+    for name, (minimum, maximum, _) in MOVER_SETTING_LIMITS.items():
+        value = saved.get(name)
+        if type(value) is int and minimum <= value <= maximum:
+            settings[name] = value
+        elif name == "maxUploads" and type(value) is int and value in (9, 10):
+            settings[name] = maximum
+    return settings
+
+
+def save_mover_settings(changes):
+    if not isinstance(changes, dict) or not changes or changes.keys() - MOVER_SETTING_LIMITS.keys():
+        raise ValueError("Choose valid mover settings.")
+    for name, value in changes.items():
+        minimum, maximum, label = MOVER_SETTING_LIMITS[name]
+        if type(value) is not int or not minimum <= value <= maximum:
+            raise ValueError(f"{label} must be a whole number from {minimum} to {maximum}.")
     os.makedirs(TD_STATE, mode=0o700, exist_ok=True)
-    _save_private_state(os.path.join(TD_STATE, "mover-settings.json"), json.dumps({"maxUploads": limit}))
+    path = os.path.join(TD_STATE, "mover-settings.json")
+    with open(path + ".lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        settings = mover_settings()
+        settings.update(changes)
+        _save_private_state(path, json.dumps(settings))
+    return settings
 
 
 def drive_trash_status(remote, ids):
@@ -1450,9 +1485,10 @@ def restore_backup_preferences(boot, key, cfg_files, work):
     if mover_settings:
         with open(mover_settings, encoding="utf-8") as handle:
             mover_config = json.load(handle)
-        limit = mover_config.get("maxUploads") if isinstance(mover_config, dict) else None
-        if type(limit) is int and 1 <= limit <= 10:
-            save_mover_upload_limit(limit)
+        if isinstance(mover_config, dict):
+            settings = valid_saved_mover_settings(mover_config)
+            if settings:
+                save_mover_settings(settings)
 
     def install(name, data, target):
         source = os.path.join(work, name)

@@ -1750,14 +1750,14 @@ def handle_mover_settings(body=None):
     if not engine_path:
         return 503, {"ok": False, "error": "Mover settings are unavailable."}
     engine = runpy.run_path(engine_path)
-    if body is not None:
-        try:
-            engine["save_mover_upload_limit"](body.get("maxUploads"))
-        except ValueError as exc:
-            return 400, {"ok": False, "error": str(exc)}
-        except OSError:
-            return 500, {"ok": False, "error": "Could not save the mover upload limit."}
-    return 200, {"ok": True, "maxUploads": engine["mover_upload_limit"]()}
+    if body is None:
+        return 200, {"ok": True, **engine["mover_settings"]()}
+    try:
+        return 200, {"ok": True, **engine["save_mover_settings"](body)}
+    except ValueError as exc:
+        return 400, {"ok": False, "error": str(exc)}
+    except OSError:
+        return 500, {"ok": False, "error": "Could not save mover and media copy settings."}
 
 
 BOOTSTRAP_MAGIC = b"TDB1"
