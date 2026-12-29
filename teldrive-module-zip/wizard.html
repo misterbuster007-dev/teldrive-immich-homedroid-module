@@ -213,6 +213,15 @@
         <button id="frRestoreBtn" class="primary" disabled>Restore now</button>
       </div>
       <div id="frRestoreMsg" class="msg"></div>
+      <div id="frRestoreReview" class="box hidden">
+        <p id="frRestoreReviewSummary" role="status"></p>
+        <details><summary>Files that would disappear from Teldrive</summary><ul id="frRestoreReviewPaths"></ul></details>
+        <a href="/api/backup/preview" download>Download the full report</a>
+        <div class="row">
+          <button id="frRestoreApprove" class="primary">Apply restore</button>
+          <button id="frRestoreCancel">Cancel restore</button>
+        </div>
+      </div>
     </div>
     <p class="warn">Teldrive binary: <span id="frBin">checking...</span></p>
   </section>
@@ -231,6 +240,7 @@
       <button id="saveLayout" class="primary">Save storage draft</button>
       <button id="refresh">Refresh</button>
     </div>
+    <p id="moverSignIn" class="warn hidden" role="status"></p>
     <p class="warn"><b>split</b>: stores files. Each new file goes to the split account with the least data. All split accounts are mounted for Immich. <b>backup</b>: gets a full copy of every file. It is not mounted. You need at least one split account (1 to 10 accounts in total). Type the Telegram username (without @) and save. The wizard adds it to Teldrive's allowed users and restarts Teldrive (about 1 minute).</p>
     <div id="layoutMsg" class="msg"></div>
     <div class="row">
@@ -445,8 +455,20 @@ async function api(path, body) {
   }
   const r = await fetch(path, opt);
   let data = {};
-  try { data = await r.json(); } catch (e) {}
-  if (!r.ok && !data.error) data.error = "HTTP " + r.status;
+  const contentType = r.headers.get("Content-Type") || "";
+  if (contentType.includes("application/json")) {
+    try { data = await r.json(); } catch (e) {}
+  } else if (!r.ok && contentType.startsWith("text/plain")) {
+    data.error = (await r.text()).trim();
+  }
+  if (!r.ok && !data.error) {
+    data.error = r.status === 401 ? "Sign in to the wizard to continue."
+      : r.status === 403 ? "This action is blocked by the wizard’s access settings."
+      : "HTTP " + r.status;
+  }
+  if (r.status === 401 && path.startsWith("/api/") && !path.startsWith("/api/auth/")) {
+    showWizardSignInRequired(data.setupRequired === true);
+  }
   return data;
 }
 
@@ -682,6 +704,7 @@ function renderRows() {
   });
   box.querySelectorAll("input.short").forEach((el) => {
     el.oninput = () => { rowsDirty = true; localAccounts[+el.dataset.i].telegram_username = el.value.trim().replace(/^@+/, ""); };
+    enterSubmits(el, $("saveLayout"));
   });
   box.querySelectorAll("select.role").forEach((el) => {
     el.onchange = () => { rowsDirty = true; localAccounts[+el.dataset.i].role = el.value; };
@@ -753,6 +776,11 @@ function render() {
   $("tdState").className = "pill " + (up ? "ok" : "bad");
   $("layoutState").textContent = status.layoutPending ? "Draft saved" : "Layout: " + (status.layoutLabel || "Custom");
   $("layoutState").className = "pill";
+  const missingSessions = status.moverSignInDrives || [];
+  $("moverSignIn").classList.toggle("hidden", !missingSessions.length);
+  $("moverSignIn").textContent = missingSessions.length
+    ? "Telegram sign-in required for " + missingSessions.join(", ") + ". Sign in without creating an rclone connection."
+    : "";
 
   const accts = status.accounts || [];
   const sel = $("accountSel");
@@ -860,12 +888,25 @@ $("realAccount").onchange = render;
 
 function enterSubmits(input, button) {
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") { e.preventDefault(); if (!button.disabled) button.click(); }
+    if (e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
+      if (!e.repeat && !button.disabled) button.click();
+    }
   });
 }
-enterSubmits($("phone"), $("sendCode"));
-enterSubmits($("code"), $("verifyCode"));
-enterSubmits($("password"), $("verifyPw"));
+for (const [action, fields] of Object.entries({
+  sendCode: ["phone"],
+  verifyCode: ["code"],
+  verifyPw: ["password"],
+  accessOpen: ["accessMinutes"],
+  frRun: ["frAppId", "frAppHash", "frDbUrl", "frBotToken", "frChatId"],
+  frInspectBoot: ["frBootPw", "frBotRestoreToken", "frBotRestoreChat", "frRestoreOnlineUrl"],
+  bkpSave: ["bkpHour", "bkpKeep", "bkpOnlineUrl", "bkpBootPass", "bkpBootPassConfirm"],
+  tgSave: ["tgToken", "tgChatId"],
+  unlockCredSave: ["unlockCode"],
+})) {
+  for (const id of fields) enterSubmits($(id), $(action));
+}
 
 $("sendCode").onclick = async () => {
   const phone = $("phone").value.trim();
@@ -944,29 +985,7 @@ async function loadBackups() {
   $("bkpGenerated").checked = !!cfg.copy_generated;
   $("bkpImmich").checked = cfg.immich !== false;
   $("bkpOnlineUrl").value = cfg.online_db_url || "";
-  const sel = cfg.destinations || ["bot"];
-  const recovery = cfg.recovery_destinations ?? sel;
-  const box = $("bkpDests");
-  box.replaceChildren();
-  bkpDestList.forEach((d) => {
-    const row = box.insertRow();
-    const name = document.createElement("th");
-    name.scope = "row";
-    name.textContent = d.label;
-    row.append(name);
-    for (const [field, label, selected] of [
-      ["recovery_destinations", "Recovery file", recovery],
-      ["destinations", "Backup bundle", sel],
-    ]) {
-      const cb = document.createElement("input");
-      cb.type = "checkbox";
-      cb.name = field;
-      cb.value = d.id;
-      cb.checked = selected.includes(d.id);
-      cb.setAttribute("aria-label", d.label + " " + label);
-      row.insertCell().append(cb);
-    }
-  });
+  renderBackupDestinations($("bkpDests"), bkpDestList, cfg);
   const st = r.status || {};
   const mediaState = $("bkpMediaState");
   mediaState.classList.toggle("hidden", !r.lastMediaCopy);
@@ -988,6 +1007,74 @@ async function loadBackups() {
     showMsg($("bkpState"), "No backup yet." + (r.engine ? "" : " backup-engine.py is not installed."));
   }
 }
+function renderBackupDestinations(table, destinations, config) {
+  const bundles = config.destinations ?? ["bot"];
+  const columns = [
+    { field: "recovery_destinations", label: "Recovery file", selected: config.recovery_destinations ?? bundles },
+    { field: "destinations", label: "Backup bundle", selected: bundles },
+  ];
+  const rows = new Map(columns.map(column => [column.field, []]));
+  const bulkControls = [];
+  table.replaceChildren();
+
+  function addRow(label) {
+    const row = table.insertRow();
+    const heading = document.createElement("th");
+    heading.scope = "row";
+    heading.textContent = label;
+    row.append(heading);
+    return row;
+  }
+
+  function refreshBulkControls() {
+    for (const { control, targets } of bulkControls) {
+      const selected = targets.filter(input => input.checked).length;
+      control.checked = selected === targets.length;
+      control.indeterminate = selected > 0 && selected < targets.length;
+    }
+  }
+
+  for (const [label, role, minimum] of [
+    ["All destinations", null, 2],
+    ["All split drives", "split", 2],
+    ["All backup drives", "backup", 2],
+  ]) {
+    if (destinations.filter(destination => !role || destination.role === role).length < minimum) continue;
+    const row = addRow(label);
+    for (const { field, label: columnLabel } of columns) {
+      const control = document.createElement("input");
+      control.type = "checkbox";
+      control.setAttribute("aria-label", label + " · " + columnLabel);
+      row.insertCell().append(control);
+      bulkControls.push({ control, field, role, targets: [] });
+    }
+  }
+
+  for (const destination of destinations) {
+    const row = addRow(destination.label);
+    for (const { field, label, selected } of columns) {
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.name = field;
+      input.value = destination.id;
+      input.checked = selected.includes(destination.id);
+      input.setAttribute("aria-label", destination.label + " · " + label);
+      input.onchange = refreshBulkControls;
+      rows.get(field).push({ input, role: destination.role });
+      row.insertCell().append(input);
+    }
+  }
+
+  for (const item of bulkControls) {
+    item.targets = rows.get(item.field).filter(row => !item.role || row.role === item.role).map(row => row.input);
+    item.control.onchange = () => {
+      for (const input of item.targets) input.checked = item.control.checked;
+      refreshBulkControls();
+    };
+  }
+  refreshBulkControls();
+}
+
 function bkpCollect() {
   const selected = field => Array.from(
     $("bkpDests").querySelectorAll('input[name="' + field + '"]:checked'), input => input.value
@@ -1025,39 +1112,67 @@ $("bkpSave").onclick = async () => {
   showMsg($("bkpMsg"), "Backup settings saved.", "ok");
   await loadBackups();
 };
-let reauthStep = null;
+let reauthChallenge = null;
+let reauthSubmitting = false;
+let reauthRevision = 0;
+const reauthFields = {
+  phone: ["drivePhone", "Send Telegram code"],
+  code: ["driveCode", "Verify Telegram code"],
+  password: ["drivePassword", "Verify two-step password"],
+};
 function displayDriveLogin(challenge, anchor) {
   const form = $("driveReauth");
+  if (!Object.hasOwn(reauthFields, challenge?.step)) challenge = null;
+  const changed = challenge?.step !== reauthChallenge?.step || challenge?.drive !== reauthChallenge?.drive;
+  reauthChallenge = challenge;
   form.classList.toggle("hidden", !challenge);
   if (!challenge) {
-    reauthStep = null;
     $("drivePhone").value = "";
     $("driveCode").value = "";
     $("drivePassword").value = "";
     return;
   }
   if (anchor.nextElementSibling !== form) anchor.after(form);
-  reauthStep = challenge.step;
   $("driveReauthHint").textContent = "Sign in with the Telegram account for " + challenge.drive + ". The existing rclone key will be kept.";
-  $("driveReauthPhone").classList.toggle("hidden", reauthStep !== "phone");
-  $("driveReauthCode").classList.toggle("hidden", reauthStep !== "code");
-  $("driveReauthPassword").classList.toggle("hidden", reauthStep !== "password");
-  $("driveReauthSubmit").textContent = reauthStep === "phone" ? "Send Telegram code" : "Continue";
+  $("driveReauthPhone").classList.toggle("hidden", challenge.step !== "phone");
+  $("driveReauthCode").classList.toggle("hidden", challenge.step !== "code");
+  $("driveReauthPassword").classList.toggle("hidden", challenge.step !== "password");
+  const [field, button] = reauthFields[challenge.step];
+  $("driveReauthSubmit").textContent = button;
+  if (changed) $(field).focus();
 }
 
 $("driveReauth").onsubmit = async event => {
   event.preventDefault();
-  if (!reauthStep) return;
-  const input = $( { phone: "drivePhone", code: "driveCode", password: "drivePassword" }[reauthStep]);
-  const action = reauthStep === "phone" ? "start" : reauthStep;
+  if (!reauthChallenge || reauthSubmitting) return;
+  const { drive, step } = reauthChallenge;
+  const input = $(reauthFields[step][0]);
+  const action = step === "phone" ? "start" : step;
   const value = input.value;
   if (!value) return;
+  reauthSubmitting = true;
+  reauthRevision++;
+  input.value = "";
+  input.readOnly = true;
   $("driveReauthSubmit").disabled = true;
+  $("driveReauthResult").textContent = "Checking with Telegram…";
   try {
     const result = await api("/api/backup/reauth", { action, value });
-    $("driveReauthResult").textContent = result.error || (result.step === "complete" ? "Signed in. Retrying the backup drive…" : "");
+    if (result.step === "complete") {
+      displayDriveLogin(null, $("frRestoreMsg"));
+      showMsg($("frRestoreMsg"), "Signed in. Retrying the backup drive…");
+    } else {
+      if (Object.hasOwn(reauthFields, result.step)) {
+        displayDriveLogin({ drive, step: result.step }, $("frRestoreMsg"));
+      }
+      $("driveReauthResult").textContent = result.error || "";
+    }
+  } catch {
+    $("driveReauthResult").textContent = "Could not reach the wizard. Try again.";
   } finally {
-    input.value = "";
+    input.readOnly = false;
+    reauthSubmitting = false;
+    reauthRevision++;
     $("driveReauthSubmit").disabled = false;
   }
 };
@@ -1293,12 +1408,33 @@ function watchRestore() {
 }
 
 async function pollRestore() {
+  const revision = reauthRevision;
   const job = await api("/api/backup/status").catch(() => null);
   if (!job) return setTimeout(pollRestore, 2000);
+  if (reauthSubmitting || revision !== reauthRevision) return setTimeout(pollRestore, 500);
   const challenge = job.running && job.status?.reauth;
   displayDriveLogin(challenge, $("frRestoreMsg"));
+  const review = job.running && job.status?.restore_preview;
+  const panel = $("frRestoreReview");
+  panel.classList.toggle("hidden", !review);
+  if (review && panel.dataset.snapshot !== review.snapshot) {
+    panel.dataset.snapshot = review.snapshot;
+    const shown = review.paths.length;
+    $("frRestoreReviewSummary").textContent =
+      "Restoring " + review.backupId + " would remove " + review.missingCount + " file entries from Teldrive’s listing. "
+      + "The current index snapshot is saved and Telegram files are kept."
+      + (shown < review.missingCount ? " Showing the first " + shown + " entries." : "");
+    $("frRestoreReviewPaths").replaceChildren(...review.paths.map(path => {
+      const item = document.createElement("li");
+      item.textContent = path;
+      return item;
+    }));
+    $("frRestoreApprove").disabled = false;
+    $("frRestoreCancel").disabled = false;
+  }
   if (job.running) {
-    showMsg($("frRestoreMsg"), challenge ? "Telegram sign-in required." : "Restore running...");
+    showMsg($("frRestoreMsg"), review ? "Review the index changes before restoring."
+      : challenge ? "Telegram sign-in required." : "Restore running...");
     return setTimeout(pollRestore, 2000);
   }
   watchingRestore = false;
@@ -1306,6 +1442,20 @@ async function pollRestore() {
   showMsg($("frRestoreMsg"), job.error || restore.message || "Restore stopped.", restore.ok ? "ok" : "bad");
   if (restore.ok) await initAuth();
   else $("frRestoreBtn").disabled = !checkedBootstrap;
+}
+
+for (const [id, action] of [["frRestoreApprove", "approve_restore"], ["frRestoreCancel", "cancel_restore"]]) {
+  $(id).onclick = async () => {
+    $("frRestoreApprove").disabled = $("frRestoreCancel").disabled = true;
+    try {
+      const result = await api("/api/backup/reauth", { action });
+      if (result.ok) return;
+      showMsg($("frRestoreMsg"), result.error || "Could not send your restore decision.", "bad");
+    } catch {
+      showMsg($("frRestoreMsg"), "Could not reach the wizard. Try again.", "bad");
+    }
+    $("frRestoreApprove").disabled = $("frRestoreCancel").disabled = false;
+  };
 }
 
 // Wizard login (first-use setup, login screen, session cookie)
@@ -1326,6 +1476,23 @@ $("accessOpen").onclick = async () => {
 $("accessClose").onclick = async () => showAccess(await api("/api/access", { close: true }));
 function stopAppTimer() {
   if (appTimer) { clearInterval(appTimer); appTimer = null; }
+}
+
+function showWizardSignInRequired(setupRequired) {
+  const login = $("authLogin");
+  const wasHidden = login.classList.contains("hidden");
+  stopAppTimer();
+  resettingPassword = false;
+  $("app").classList.add("hidden");
+  $("remoteAccess").classList.add("hidden");
+  $("authSetup").classList.toggle("hidden", !setupRequired);
+  login.classList.toggle("hidden", setupRequired);
+  if (setupRequired) return;
+  if (wasHidden) {
+    $("authLoginPw").value = "";
+    $("authLoginUser").focus();
+  }
+  showMsg($("authLoginMsg"), "Your wizard session ended. Log in again to continue.", "bad");
 }
 
 async function initAuth() {
@@ -1358,6 +1525,7 @@ async function initAuth() {
   } else {
     $("app").classList.add("hidden");
     stopAppTimer();
+    if (a.error) showMsg($("authLoginMsg"), a.error, "bad");
   }
   return a;
 }

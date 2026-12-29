@@ -8,6 +8,7 @@ library and the rclone binary, so no bash is needed.
 import fcntl
 import json
 import os
+import runpy
 import stat
 import subprocess
 import sys
@@ -271,6 +272,18 @@ def main():
         return 0
 
     try:
+        engine = runpy.run_path(os.path.join(os.path.dirname(__file__), "backup-engine.py"))
+        missing = engine["drives_needing_sign_in"](
+            [remote for _, _, remote in active] + [remote for _, remote in backups]
+        )
+        engine["_save_private_state"](os.path.join(TD_STATE, "mover-sign-in.json"),
+                                      json.dumps({"checked": time.time(), "drives": missing}))
+        if missing:
+            log("Telegram sign-in required for " + ", ".join(missing) + "; skipping those drives")
+            active = [account for account in active if account[2] not in missing]
+            backups = [account for account in backups if account[1] not in missing]
+            if not active:
+                return 0
         pending = scan_pending()
 
         bytes_by_mount = {}

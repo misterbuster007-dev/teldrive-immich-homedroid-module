@@ -150,11 +150,16 @@ def _restore_pg_password(psql):
         if not pid.isdecimal():
             continue
         try:
+            with open("/proc/%s/comm" % pid, "rb") as handle:
+                process_name = handle.read().strip()
             with open("/proc/%s/cmdline" % pid, "rb") as handle:
-                if b"immich-server" not in handle.read():
+                legacy_server = b"immich-server" in handle.read()
+                if not legacy_server and process_name not in {b"immich", b"immich-api"}:
                     continue
             with open("/proc/%s/environ" % pid, "rb") as handle:
                 entries = handle.read().split(b"\0")
+            if not legacy_server and b"DB_DATABASE_NAME=immich" not in entries:
+                continue
             candidate = next((entry.removeprefix(b"DB_PASSWORD=").decode()
                               for entry in entries if entry.startswith(b"DB_PASSWORD=")), "")
         except (OSError, UnicodeError):
@@ -1099,6 +1104,45 @@ def rotate_local(keep, logfn):
 
 # ---------- commands ----------
 
+def drives_needing_sign_in(remotes):
+    """Return drives with a valid rclone key but no recorded Telegram client."""
+    remotes = sorted(set(remotes) - {"bot"})
+    if not remotes:
+        return []
+    try:
+        with open(TD_CONFIG, encoding="utf-8") as handle:
+            config = handle.read()
+        db = parse_db_url(config) or {}
+        schema = _ident(tomllib.loads(config).get("database", {}).get("schema", "teldrive"), "schema")
+        rclone = configparser.ConfigParser(interpolation=None)
+        rclone.read(TD_RCONF, encoding="utf-8")
+        keys = {}
+        for remote in remotes:
+            key = rclone.get(remote, "api_key", fallback="")
+            if key and rclone.get(remote, "type", fallback="") == "teldrive":
+                keys[remote] = hashlib.sha256(key.encode()).hexdigest()
+        if not keys or db.get("host") not in {"127.0.0.1", "localhost"}:
+            return []
+        psql = _pg_tool("psql")
+        if not psql:
+            return []
+        values = ", ".join(f"({_sql_lit(remote)}, decode('{digest}', 'hex'))" for remote, digest in keys.items())
+        sql = f"""
+            SELECT d.remote FROM (VALUES {values}) AS d(remote, key_hash)
+            JOIN {schema}.api_keys k ON k.secret_hash = d.key_hash
+            WHERE k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now())
+              AND NOT EXISTS (SELECT 1 FROM {schema}.sessions s WHERE s.user_id = k.user_id
+                              AND s.revoked_at IS NULL AND s.expires_at > now())
+              AND NOT EXISTS (SELECT 1 FROM {schema}.bots b WHERE b.user_id = k.user_id AND b.enabled)
+            ORDER BY d.remote
+        """
+        rc, output, _ = _psql(psql, db["db"], db["user"], db.get("password") or _read_id(STATE_PG_PASS),
+                               sql=sql, timeout=8)
+        return [name for name in output.splitlines() if name in keys] if rc == 0 else []
+    except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError, configparser.Error):
+        return []
+
+
 def cmd_run(args):
     cfg = load_cfg()
     if args.dest is not None:
@@ -1122,6 +1166,10 @@ def cmd_run(args):
         log("backup started for %s (destinations: %s)" % (date, ", ".join(bundle_destinations) or "none"))
         if not bundle_destinations or not isinstance(recovery_destinations, list) or not recovery_destinations:
             raise RuntimeError("Choose at least one backup bundle destination and one recovery file destination.")
+        missing_sessions = drives_needing_sign_in(bundle_destinations + recovery_destinations)
+        if missing_sessions:
+            raise RuntimeError("Telegram sign-in required for " + ", ".join(missing_sessions)
+                               + ". In the wizard, sign in without creating an rclone connection.")
         with open(TD_CONFIG, "r", encoding="utf-8") as f:
             cfg_text = f.read()
         if (cfg["destinations"] or cfg.get("online_db_url")) and not _bootstrap_password():
@@ -1706,7 +1754,7 @@ def wait_for_drive_login(endpoint, base_url, user_id, drive):
                                 result = {"ok": False, "error": "Telegram did not accept the sign-in. Check it and try again."}
                     except (OSError, ValueError, AttributeError):
                         pass
-                    save_status(reauth={"drive": drive, "step": step})
+                    save_status(reauth=None if finished or cancelled else {"drive": drive, "step": step})
                     try:
                         connection.sendall(json.dumps(result).encode() + b"\n")
                     except OSError:
@@ -1828,6 +1876,75 @@ def restore_drive_backup_rows(psql, database, password, schema, boot, date):
     return True
 
 
+def restore_file_listing(psql, database, password, schema):
+    rc, exists, _ = _psql(psql, database, "postgres", password,
+                          sql=f"SELECT to_regclass('{schema}.files') IS NOT NULL", timeout=15)
+    if rc:
+        raise RuntimeError("Could not check the file index for restore preview.")
+    if exists.strip() != "t":
+        return []
+    sql = f"""
+        WITH RECURSIVE tree AS (
+            SELECT id, user_id, name::text AS path, kind, generation FROM {schema}.files
+            WHERE parent_id IS NULL AND status = 'active'
+            UNION ALL
+            SELECT f.id, f.user_id, tree.path || '/' || f.name, f.kind, f.generation
+            FROM {schema}.files f JOIN tree ON f.parent_id = tree.id AND f.user_id = tree.user_id
+            WHERE f.status = 'active'
+        )
+        SELECT COALESCE(json_agg(tree ORDER BY user_id, path, id), '[]'::json)
+        FROM tree WHERE kind = 'file';
+    """
+    rc, output, _ = _psql(psql, database, "postgres", password, sql=sql, timeout=60)
+    if rc:
+        raise RuntimeError("Could not read the file index for restore preview.")
+    return json.loads(output)
+
+
+def preview_restore_index(psql, password, schema, dump, boot, date, current):
+    name = "td_preview_" + secrets.token_hex(8)
+    rc, _, _ = _psql(psql, "postgres", "postgres", password, sql=f"CREATE DATABASE {name}", timeout=15)
+    if rc:
+        raise RuntimeError("Could not create an isolated database for restore preview.")
+    try:
+        with gzip.open(dump, "rb") as source:
+            rc, _, _ = _psql(psql, name, "postgres", password, stdin_data=_FilteredDump(source))
+        if rc:
+            raise RuntimeError("Could not load the backup into the isolated preview database.")
+        restore_drive_backup_rows(psql, name, password, schema, boot, date)
+        saved = {(row["user_id"], row["id"]) for row in restore_file_listing(psql, name, password, schema)}
+        return [row for row in current if (row["user_id"], row["id"]) not in saved]
+    finally:
+        rc, _, _ = _psql(psql, "postgres", "postgres", password, sql=f"DROP DATABASE {name} WITH (FORCE)", timeout=20)
+        if rc:
+            raise RuntimeError("Could not remove the isolated restore preview database.")
+
+
+def wait_for_restore_review(endpoint, preview):
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(endpoint)
+        try:
+            os.chmod(endpoint, 0o600)
+            server.listen(1)
+            server.settimeout(600)
+            save_status(restore_preview=preview)
+            with server.accept()[0] as connection:
+                connection.settimeout(10)
+                try:
+                    with connection.makefile("rb") as stream:
+                        action = json.loads(stream.readline(8192)).get("action")
+                except (OSError, ValueError, AttributeError):
+                    action = None
+                approved = action == "approve_restore"
+                connection.sendall(json.dumps({"ok": True, "approved": approved}).encode() + b"\n")
+                return approved
+        except TimeoutError:
+            return False
+        finally:
+            os.unlink(endpoint)
+            save_status(restore_preview=None)
+
+
 def cmd_restore(args):
     if getattr(args, "from_online", False):
         args.src = pull_bootstrap_online(log)
@@ -1873,7 +1990,7 @@ def cmd_restore(args):
         log("another backup or restore is running; cannot restore now")
         lf.close()
         return 1
-    save_status(running=True, ok=None, message="restore running")
+    save_status(running=True, ok=None, message="restore running", restore_preview=None)
     log("restore started from %s (backup date %s)" % (os.path.basename(args.src), date))
     try:
         shutil.rmtree(work, ignore_errors=True)
@@ -1955,6 +2072,7 @@ def cmd_restore(args):
         if not td_pw:
             raise RuntimeError("no teldrive database password in config")
         td_db = _ident(db.get("db") or "teldrive", "database")
+        restored_schema = _ident(tomllib.loads(cfg_text).get("database", {}).get("schema", "teldrive"), "schema")
         if args.with_immich:
             if "immich.sql.gz.enc" not in plain:
                 raise RuntimeError("This backup does not contain an Immich database.")
@@ -1981,6 +2099,28 @@ def cmd_restore(args):
             raise RuntimeError("Could not save the pre-restore snapshot. Restore stopped before changing either database.") from exc
         log("pre-restore safety snapshot saved: %s" % snap)
 
+        if existing.strip() == "1":
+            current_schema = restored_schema
+            current_config = os.path.join(snap, "config.toml")
+            if os.path.isfile(current_config):
+                with open(current_config, "rb") as handle:
+                    current_schema = _ident(tomllib.load(handle).get("database", {}).get("schema", "teldrive"), "schema")
+            current = restore_file_listing(psql, td_db, super_pw, current_schema)
+            if current:
+                log("Comparing the saved backup with the live Teldrive index.")
+                missing = preview_restore_index(psql, super_pw, restored_schema, plain["teldrive.sql.gz.enc"],
+                                                boot, date, current)
+                endpoint = os.environ.get("TD_RESTORE_LOGIN_SOCKET")
+                if missing:
+                    _save_private_state(os.path.join(snap, "restore-preview.json"), json.dumps(missing, ensure_ascii=False))
+                    preview = {"backupId": date, "missingCount": len(missing), "snapshot": os.path.basename(snap),
+                               "paths": [row["path"] for row in missing[:100]]}
+                    if not endpoint:
+                        raise RuntimeError("This backup would hide files from Teldrive. Use the wizard to review before restoring.")
+                    if not wait_for_restore_review(endpoint, preview):
+                        raise RuntimeError("Restore cancelled. The live index and Telegram files are unchanged.")
+                    if restore_file_listing(psql, td_db, super_pw, current_schema) != current:
+                        raise RuntimeError("The live file index changed during review. Start the restore again to refresh the preview.")
         _kill_teldrive()
 
         rc, out, err = _psql(psql, "postgres", "postgres", super_pw,

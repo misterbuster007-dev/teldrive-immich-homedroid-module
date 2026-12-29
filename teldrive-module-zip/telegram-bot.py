@@ -6,6 +6,10 @@ status, logs, mounts, accounts, and triggers repair/restart with
 confirmation. Shares helpers with the watcher via telegram-common.py.
 """
 import os, sys, time, json, subprocess, base64, hashlib, hmac
+import re
+import runpy
+import tempfile
+import urllib.request
 
 TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
 TD_STATE = os.environ.get("TD_STATE", os.path.join(TD_HOME, ".state"))
@@ -30,6 +34,10 @@ DIGEST_HOUR = 8
 UPD_PENDING_FILE = os.path.join(TD_STATE, "pending-update.json")
 REPO_API = "https://api.github.com/repos/misterbuster007-dev/teldrive-immich-homedroid-module/releases/latest"
 UPDATE_ZIP = "/data/local/tmp/td-update.zip"
+HOMEDROID_PACKAGE = "dev.homedroid"
+HOMEDROID_RELEASE_API = "https://api.github.com/repos/sudiptacmd/homedroid/releases/latest"
+HOMEDROID_RELEASE_DOWNLOAD = "https://github.com/sudiptacmd/homedroid/releases/download"
+HOMEDROID_PENDING_UPDATE = None
 UNLOCK_KEY_FILE = os.path.join(TD_STATE, "unlock.key")
 UNLOCK_USED_FILE = os.path.join(TD_STATE, "unlock-used.txt")
 UNLOCK_MAX_AGE = 300
@@ -463,12 +471,12 @@ def handle_unlock_token(chat_id, text, message_id):
         pass
     info, err = unlock_decrypt(text.split()[0])
     if err:
-        tg.send_message("Unlock failed: %s" % err)
+        tg.menu_message("Unlock failed: %s" % err)
         return
     typ, code, nonce_hex = info
     _mark_nonce_used(nonce_hex)
     if _is_unlocked():
-        tg.send_message("Already unlocked")
+        tg.menu_message("Already unlocked")
         return
     notes = []
     try:
@@ -487,9 +495,9 @@ def handle_unlock_token(chat_id, text, message_id):
     log("unlock attempt %s: %s" % (typ, "; ".join(notes)))
     if _is_unlocked():
         _lock_screen(notes)
-        tg.send_message("Unlocked")
+        tg.menu_message("Unlocked")
     else:
-        tg.send_message("Unlock failed: not unlocked\n" + "\n".join(notes[:4]))
+        tg.menu_message("Unlock failed: not unlocked\n" + "\n".join(notes[:4]))
 
 
 def unlock_help_text():
@@ -879,6 +887,10 @@ def mover_text():
              "Symlinks in upload: %d" % links,
              "Failed: %d" % failed,
              "Timeouts: %d" % timeouts]
+    missing = tg.mover_sign_in_drives(TD_STATE)
+    if missing:
+        lines.append("Telegram sign-in required for " + ", ".join(missing)
+                     + ". In the wizard, sign in without creating an rclone connection.")
     if last:
         lines.append("Last move: %s" % last[:120])
     media_copy = tg.last_media_copy(TD_STATE)
@@ -1117,11 +1129,110 @@ def _download_update(url, dest, sha):
 
 
 def show(mid, text, kb=None):
-    # Edit the same message so Back and menus replace the screen in place.
-    if mid:
-        tg.edit_message(mid, text, reply_markup=kb)
-    else:
-        tg.send_message(text, reply_markup=kb)
+    return tg.menu_message(text, reply_markup=kb, message_id=mid)
+
+
+def updates_menu():
+    return {"inline_keyboard": [
+        [{"text": "Update Teldrive module", "callback_data": "update"}],
+        [{"text": "Update Homedroid app", "callback_data": "hd_update"}],
+        [{"text": "Back", "callback_data": "menu"}],
+    ]}
+
+
+def _homedroid_version():
+    result = subprocess.run(["dumpsys", "package", HOMEDROID_PACKAGE],
+                            capture_output=True, text=True, timeout=15, check=True)
+    match = re.search(r"^\s*versionName=(\d+\.\d+\.\d+)\s*$", result.stdout, re.MULTILINE)
+    if not match:
+        raise RuntimeError("Homedroid is missing or its installed version could not be verified.")
+    return match[1]
+
+
+def _homedroid_update_check():
+    local = _homedroid_version()
+    request = urllib.request.Request(HOMEDROID_RELEASE_API, headers={"User-Agent": "teldrive-module"})
+    with urllib.request.urlopen(request, timeout=20, context=tg._ssl_context()) as response:
+        release = json.load(response)
+    tag = release.get("tag_name", "")
+    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag) or release.get("draft") or release.get("prerelease"):
+        raise RuntimeError("The official release does not have a supported stable version.")
+    version = tag[1:]
+    if tuple(map(int, version.split("."))) <= tuple(map(int, local.split("."))):
+        return local, None
+    abi = subprocess.run(["getprop", "ro.product.cpu.abi"], capture_output=True,
+                         text=True, timeout=5, check=True).stdout.strip()
+    variants = [abi, "universal"] if abi in {"arm64-v8a", "armeabi-v7a", "x86_64", "x86"} else ["universal"]
+    for variant in variants:
+        filename = f"homedroid-{version}-{variant}.apk"
+        url = f"{HOMEDROID_RELEASE_DOWNLOAD}/{tag}/{filename}"
+        asset = next((item for item in release.get("assets", []) if item.get("name") == filename), None)
+        if not asset:
+            continue
+        digest = re.fullmatch(r"sha256:([a-fA-F0-9]{64})", asset.get("digest") or "")
+        size = asset.get("size")
+        if asset.get("browser_download_url") != url or not digest or type(size) is not int or size <= 0:
+            raise RuntimeError("The official Homedroid APK could not be verified.")
+        return local, {"version": version, "url": url, "sha": digest[1], "size": size,
+                       "installed": local, "expires": time.monotonic() + 600}
+    raise RuntimeError("No compatible APK was found in the official Homedroid release.")
+
+
+def homedroid_update_reply(mid):
+    global HOMEDROID_PENDING_UPDATE
+    HOMEDROID_PENDING_UPDATE = None
+    try:
+        installed, info = _homedroid_update_check()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        log("Homedroid update check failed: %s" % exc)
+        return show(mid, "Could not check the official Homedroid update.", updates_menu())
+    if not info:
+        return show(mid, f"Homedroid {installed} is up to date.", updates_menu())
+    HOMEDROID_PENDING_UPDATE = info
+    keyboard = {"inline_keyboard": [[
+        {"text": "Install Homedroid " + info["version"], "callback_data": "hd_install:" + info["version"]},
+        {"text": "Cancel", "callback_data": "updates"},
+    ]]}
+    show(mid, f"Homedroid {installed} → {info['version']} ({info['size'] / 1048576:.1f} MB).\n"
+         "Homedroid services may pause while Android replaces the app.", keyboard)
+
+
+def run_homedroid_update(mid, version):
+    global HOMEDROID_PENDING_UPDATE
+    info = HOMEDROID_PENDING_UPDATE
+    if not info or time.monotonic() >= info["expires"] or info["version"] != version:
+        return show(mid, "This update request expired. Check for the update again.", updates_menu())
+    HOMEDROID_PENDING_UPDATE = None
+    if bk_status().get("running"):
+        return show(mid, "Wait for the backup or restore to finish, then check for the update again.", updates_menu())
+    show(mid, f"Downloading official Homedroid {version}…")
+    try:
+        if _homedroid_version() != info["installed"]:
+            raise RuntimeError("The installed version changed. Check for the update again.")
+        # A private directory prevents other processes from replacing the APK before installation.
+        with tempfile.TemporaryDirectory(prefix="homedroid-update-", dir="/data/local/tmp") as work:
+            apk = os.path.join(work, "homedroid.apk")
+            error = _download_update(info["url"], apk, info["sha"])
+            if error or os.path.getsize(apk) != info["size"]:
+                raise RuntimeError(error or "The APK size does not match the official release.")
+            if _homedroid_version() != info["installed"]:
+                raise RuntimeError("The installed version changed while downloading. Check again.")
+            show(mid, f"Installing Homedroid {version}…")
+            # Stream through stdin so the installer does not need access to the private directory.
+            with open(apk, "rb") as source:
+                result = subprocess.run(
+                    ["pm", "install", "-r", "--pkg", HOMEDROID_PACKAGE, "-S", str(info["size"]), "-"],
+                    stdin=source, capture_output=True, text=True, timeout=180,
+                )
+            if result.returncode:
+                raise RuntimeError((result.stdout + result.stderr).strip()[-250:] or "Android rejected the APK.")
+        if _homedroid_version() != version:
+            raise RuntimeError("Android did not report the expected installed version.")
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        log("Homedroid update failed: %s" % exc)
+        return show(mid, f"Homedroid update could not be verified.\n{exc}", updates_menu())
+    log("Homedroid update verified: %s" % version)
+    show(mid, f"Homedroid {version} is installed.", updates_menu())
 
 
 def update_reply(with_confirm):
@@ -1151,11 +1262,11 @@ def update_reply(with_confirm):
 
 
 def run_update(info, message_id=None):
-    def say(t):
-        if message_id:
-            tg.edit_message(message_id, t)
-        else:
-            tg.send_message(t)
+    def say(t, keyboard=None):
+        nonlocal message_id
+        shown = show(message_id, t, keyboard if keyboard is not None else {"inline_keyboard": []})
+        if shown:
+            message_id = shown
 
     tag = info.get("tag", "?")
     dest = UPDATE_ZIP
@@ -1181,13 +1292,13 @@ def run_update(info, message_id=None):
         pass
     if err:
         log("updatenow: %s" % err.replace("\n", " ")[:300])
-        say("Update to %s failed.\n%s" % (tag, err))
+        say("Update to %s failed.\n%s" % (tag, err), updates_menu())
         return
     log("updatenow: installed %s; rebooting" % tag)
     try:
         os.makedirs(TD_STATE, exist_ok=True)
         with open(os.path.join(TD_STATE, "just-updated.txt"), "w") as f:
-            f.write(tag)
+            json.dump({"tag": tag, "message_id": message_id}, f)
     except Exception:
         pass
     say("Installed %s. Rebooting..." % tag)
@@ -1458,6 +1569,15 @@ def bk_start(kind="run", extra=None):
     if st.get("running"):
         return "A backup or restore is already running."
     try:
+        if kind == "run":
+            engine = runpy.run_path(eng)
+            cfg = engine["load_cfg"]()
+            missing = engine["drives_needing_sign_in"](
+                cfg["destinations"] + (cfg.get("recovery_destinations") or [])
+            )
+            if missing:
+                return ("Telegram sign-in required for " + ", ".join(missing)
+                        + ". In the wizard, sign in without creating an rclone connection.")
         lf = open(os.path.join(TD_STATE, "backup-output.log"), "w")
         subprocess.Popen([sys.executable, eng, kind] + (extra or []),
                          stdout=lf, stderr=subprocess.STDOUT)
@@ -1544,35 +1664,35 @@ def handle_command(chat_id, text, message_id):
         _typ, _code = _read_stored_cred()
         if _typ and _code:
             if _is_unlocked():
-                tg.send_message("Already unlocked", reply_markup=tg.back_main())
+                tg.menu_message("Already unlocked", reply_markup=tg.back_main())
                 return
-            tg.send_message("Auto-unlocking with stored credential...")
+            tg.menu_message("Auto-unlocking with stored credential...")
             ok, notes = _auto_unlock()
             if ok:
-                tg.send_message("Unlocked", reply_markup=tg.back_main())
+                tg.menu_message("Unlocked", reply_markup=tg.back_main())
             else:
-                tg.send_message("Auto-unlock failed: not unlocked\n" + "\n".join(notes[:4]) +
+                tg.menu_message("Auto-unlock failed: not unlocked\n" + "\n".join(notes[:4]) +
                                 "\nStored credential may be wrong. Re-save or clear it in the wizard (Keys backup).\n" +
                                 unlock_help_text(), reply_markup=tg.back_main())
         else:
-            tg.send_message(unlock_help_text(), reply_markup=tg.back_main())
+            tg.menu_message(unlock_help_text(), reply_markup=tg.back_main())
         return
 
     if cmd == "/start" or cmd == "/help":
-        tg.send_message(help_text(), reply_markup=tg.main_menu())
+        tg.menu_message(help_text(), reply_markup=tg.main_menu())
         return
 
     if cmd == "/updatenow":
         msg, kb = update_reply(True)
-        tg.send_message(msg, reply_markup=kb)
+        tg.menu_message(msg, reply_markup=kb)
         return
 
     if cmd == "/mover":
-        tg.send_message(mover_text(), reply_markup=mover_menu())
+        tg.menu_message(mover_text(), reply_markup=mover_menu())
         return
 
     if cmd == "/backup":
-        tg.send_message(backup_text(), reply_markup=backup_menu())
+        tg.menu_message(backup_text(), reply_markup=backup_menu())
         return
 
     if cmd == "/backuprestore":
@@ -1583,79 +1703,80 @@ def handle_command(chat_id, text, message_id):
             bootstrap = max((path for path in paths if os.path.isfile(path)),
                             key=os.path.getmtime, default=None)
             if not bootstrap:
-                tg.send_message("No bootstrap file on the phone.", reply_markup=tg.back_main())
+                tg.menu_message("No bootstrap file on the phone.", reply_markup=tg.back_main())
                 return
             err = bk_start("restore", ["--from", bootstrap])
-            tg.send_message(err or "Restore started. Teldrive restarts in about 1 minute.",
+            tg.menu_message(err or "Restore started. Teldrive restarts in about 1 minute.",
                             reply_markup=tg.back_main())
             return
         set_confirm("bkp_restore")
-        tg.send_message("Reply /backuprestore again within 60s to restore the latest backup. This overwrites the database.")
+        tg.menu_message("Reply /backuprestore again within 60s to restore the latest backup. This overwrites the database.")
         return
 
     if cmd == "/digesttime":
         parts = text.split()
         if len(parts) < 2:
-            tg.send_message("Digest time now: %02d:00\nPick an hour:" % digest_hour(), reply_markup=digesttime_menu())
+            tg.menu_message("Digest time now: %02d:00\nPick an hour:" % digest_hour(), reply_markup=digesttime_menu())
             return
         try:
             h = int(parts[1])
             if h < 0 or h > 23:
                 raise ValueError
         except Exception:
-            tg.send_message("Use /digesttime 0 to 23")
+            tg.menu_message("Use /digesttime 0 to 23")
             return
         try:
             set_digest_hour(h)
-            tg.send_message("Digest time set to %02d:00" % h, reply_markup=tg.main_menu())
+            tg.menu_message("Digest time set to %02d:00" % h, reply_markup=tg.main_menu())
         except Exception as e:
-            tg.send_message("Could not save digest time: %s" % e)
+            tg.menu_message("Could not save digest time: %s" % e)
         return
 
     if cmd == "/digest":
-        tg.send_message(digest_text(), reply_markup=tg.back_main())
+        tg.menu_message(digest_text(), reply_markup=tg.back_main())
         return
 
     if cmd == "/status":
-        tg.send_message("Status:\n" + status_text(), reply_markup=tg.back_main())
+        tg.menu_message("Status:\n" + status_text(), reply_markup=tg.back_main())
         return
 
     if cmd == "/logs":
-        tg.send_message("Watcher log (last 20):\n" + read_tail(WATCH_LOG, 20), reply_markup=tg.logs_menu())
+        tg.menu_message("Watcher log (last 20):\n" + read_tail(WATCH_LOG, 20), reply_markup=tg.logs_menu())
         return
 
     if cmd == "/mounts" or cmd == "/drives":
-        tg.send_message("Drives:\n" + mounts_text(), reply_markup=tg.drives_menu())
+        tg.menu_message("Drives:\n" + mounts_text(), reply_markup=tg.drives_menu())
         return
 
     if cmd == "/accounts":
-        tg.send_message("Accounts:\n" + accounts_text(), reply_markup=tg.accounts_menu())
+        tg.menu_message("Accounts:\n" + accounts_text(), reply_markup=tg.accounts_menu())
         return
 
     if cmd == "/wizard" or cmd == "/wizardlink":
         note, keyboard = wizard_access_reply()
-        tg.send_message(note, reply_markup=keyboard)
+        tg.menu_message(note, reply_markup=keyboard)
         return
 
     if cmd == "/sendlog" or cmd == "/crashlog":
-        tg.send_message("Sending logs...")
+        tg.menu_message("Sending logs…", reply_markup=tg.logs_menu())
         for p in (WATCH_LOG, LOG, os.path.join(TD_HOME, "immich-teldrive-mover.log")):
             for f in (p, p + ".old"):
                 if os.path.isfile(f):
                     tg.send_document(f, caption=os.path.basename(f))
+        tg.menu_message("Log export finished.", reply_markup=tg.logs_menu())
         return
 
     if cmd == "/encryption":
-        tg.send_message(enc_text(), reply_markup=enc_menu())
+        tg.menu_message(enc_text(), reply_markup=enc_menu())
         return
 
     if cmd == "/validate":
-        tg.send_message(validate_text(), reply_markup=tg.back_main())
+        tg.menu_message(validate_text(), reply_markup=tg.back_main())
         return
 
     if cmd == "/update":
         msg, kb = update_reply(False)
-        tg.send_message(msg, reply_markup=tg.back_main())
+        tg.menu_message(msg, reply_markup=tg.back_main())
         return
 
     if cmd == "/repair":
@@ -1663,7 +1784,7 @@ def handle_command(chat_id, text, message_id):
         c = load_confirm()
         if c and c.get("action") == "repair":
             clear_confirm()
-            tg.send_message("Running repair...")
+            tg.menu_message("Running repair...")
             # signal the watcher to repair by writing a trigger file
             try:
                 with open(os.path.join(TD_STATE, "repair-trigger"), "w") as f:
@@ -1672,14 +1793,14 @@ def handle_command(chat_id, text, message_id):
                 pass
             return
         set_confirm("repair")
-        tg.send_message("Reply /repair again within 60s to confirm Immich repair.")
+        tg.menu_message("Reply /repair again within 60s to confirm Immich repair.")
         return
 
     if cmd == "/restart":
         c = load_confirm()
         if c and c.get("action") == "restart":
             clear_confirm()
-            tg.send_message("Restarting Immich...")
+            tg.menu_message("Restarting Immich...")
             try:
                 with open(os.path.join(TD_STATE, "restart-trigger"), "w") as f:
                     f.write("1\n")
@@ -1687,7 +1808,7 @@ def handle_command(chat_id, text, message_id):
                 pass
             return
         set_confirm("restart")
-        tg.send_message("Reply /restart again within 60s to confirm Immich image server reset.")
+        tg.menu_message("Reply /restart again within 60s to confirm Immich image server reset.")
         return
 
     # handle yes/no confirmation text
@@ -1696,7 +1817,7 @@ def handle_command(chat_id, text, message_id):
         if c:
             clear_confirm()
             if c["action"] == "repair":
-                tg.send_message("Running repair...")
+                tg.menu_message("Running repair...")
                 try:
                     with open(os.path.join(TD_STATE, "repair-trigger"), "w") as f:
                         f.write("1\n")
@@ -1704,17 +1825,18 @@ def handle_command(chat_id, text, message_id):
                     pass
                 return
             if c["action"] == "restart":
-                tg.send_message("Restarting Immich...")
+                tg.menu_message("Restarting Immich...")
                 try:
                     with open(os.path.join(TD_STATE, "restart-trigger"), "w") as f:
                         f.write("1\n")
                 except Exception:
                     pass
                 return
-    tg.send_message("Unknown command. Try /help", reply_markup=tg.main_menu())
+    tg.menu_message("Unknown command. Try /help", reply_markup=tg.main_menu())
 
 
 def handle_callback(chat_id, cb):
+    global HOMEDROID_PENDING_UPDATE
     data = cb.get("data", "")
     cqid = cb.get("id")
     msg = cb.get("message", {}) or {}
@@ -1738,7 +1860,7 @@ def handle_callback(chat_id, cb):
             if _is_unlocked():
                 show(mid, "Already unlocked", tg.back_main())
             else:
-                tg.send_message("Auto-unlocking with stored credential...")
+                show(mid, "Auto-unlocking with stored credential…", {"inline_keyboard": []})
                 ok, notes = _auto_unlock()
                 if ok:
                     show(mid, "Unlocked", tg.back_main())
@@ -1750,12 +1872,10 @@ def handle_callback(chat_id, cb):
             show(mid, unlock_help_text(), tg.back_main())
     elif data == "restart":
         set_confirm("restart")
-        tg.send_message("Reply /restart again within 60s to confirm Immich image server reset.",
-                        reply_markup=tg.back_tools())
+        show(mid, "Reply /restart within 60 seconds to confirm the Immich restart.", tg.back_tools())
     elif data == "repair":
         set_confirm("repair")
-        tg.send_message("Reply /repair again within 60s to confirm Immich repair.",
-                        reply_markup=tg.back_tools())
+        show(mid, "Reply /repair within 60 seconds to confirm the Immich repair.", tg.back_tools())
     elif data in ("wizard", "bkp_wizard"):
         note, keyboard = wizard_access_reply(restore=data == "bkp_wizard")
         show(mid, note, keyboard)
@@ -1769,11 +1889,18 @@ def handle_callback(chat_id, cb):
     elif data == "mover":
         show(mid, mover_text(), mover_menu())
     elif data == "refresh_sizes":
-        tg.send_message(_refresh_sizes())
-        show(mid, mover_text(), mover_menu())
+        note = _refresh_sizes()
+        show(mid, note + "\n\n" + mover_text(), mover_menu())
+    elif data == "updates":
+        HOMEDROID_PENDING_UPDATE = None
+        show(mid, "Updates", updates_menu())
+    elif data == "hd_update":
+        homedroid_update_reply(mid)
+    elif data.startswith("hd_install:"):
+        run_homedroid_update(mid, data.split(":", 1)[1])
     elif data == "update":
         msg, kb = update_reply(True)
-        show(mid, msg, kb or tg.back_main())
+        show(mid, msg, kb or updates_menu())
     elif data == "upd_yes":
         info = _load_pending_update()
         _clear_pending_update()
@@ -1783,7 +1910,7 @@ def handle_callback(chat_id, cb):
             run_update(info, mid)
     elif data == "upd_no":
         _clear_pending_update()
-        show(mid, "Menu", tg.main_menu())
+        show(mid, "Updates", updates_menu())
     elif data == "digesttime":
         show(mid, "Digest time now: %02d:00\nPick an hour:" % digest_hour(), digesttime_menu())
     elif data.startswith("dt_set_"):
@@ -1831,17 +1958,18 @@ def handle_callback(chat_id, cb):
         show(mid, backup_text(), backup_menu())
     elif data == "bkp_restore":
         set_confirm("bkp_restore")
-        tg.send_message("Reply /backuprestore again within 60s to restore the latest backup. This overwrites the database.")
+        show(mid, "Reply /backuprestore within 60 seconds to restore the latest backup. This overwrites the database.", backup_menu())
     elif data == "menu":
         show(mid, "Menu", tg.main_menu())
     elif data == "digest":
         show(mid, digest_text(), digest_menu())
     elif data == "sendlog":
-        tg.send_message("Sending logs...")
+        show(mid, "Sending logs…", tg.logs_menu())
         for p in (WATCH_LOG, LOG, os.path.join(TD_HOME, "immich-teldrive-mover.log")):
             for f in (p, p + ".old"):
                 if os.path.isfile(f):
                     tg.send_document(f, caption=os.path.basename(f))
+        show(mid, "Log export finished.", tg.logs_menu())
 
 
 def _wake_lock():
@@ -1892,6 +2020,8 @@ def main():
     _startup_done = False
     _startup_sent = False
     _startup_msg = ""
+    _startup_mid = None
+    update_flag = os.path.join(TD_STATE, "just-updated.txt")
     _bot_start_time = time.time()
     offset = None
     # load last offset
@@ -1906,22 +2036,29 @@ def main():
                 token, chat_id = tg.load_creds()
                 time.sleep(10)
                 continue
-            # Consume the just-updated flag once on startup.
+            # Keep the install result on the same menu after reboot.
             if not _startup_done and token and chat_id:
                 _startup_done = True
-                _flag = os.path.join(TD_STATE, "just-updated.txt")
-                _just_updated = os.path.isfile(_flag)
+                _just_updated = os.path.isfile(update_flag)
                 _tag = ""
                 if _just_updated:
                     try:
-                        _tag = open(_flag).read().strip()
-                        os.remove(_flag)
+                        with open(update_flag, encoding="utf-8") as handle:
+                            raw = handle.read().strip()
+                        try:
+                            pending = json.loads(raw)
+                        except ValueError:
+                            pending = {"tag": raw}
+                        _tag = pending.get("tag") or ""
+                        _startup_mid = pending.get("message_id")
                     except Exception:
                         _tag = ""
                 try:
                     _cred_file = os.path.join(TD_STATE, "unlock_cred.txt")
                     _has_cred = os.path.isfile(_cred_file)
-                    if _just_updated:
+                    if _just_updated and _tag and _local_version() != _tag:
+                        _msg = "The phone rebooted, but the installed module is still %s." % _local_version()
+                    elif _just_updated:
                         _msg = "Installed %s. Bot is back online." % (_tag or "update")
                     else:
                         _msg = "Bot is back online."
@@ -1934,8 +2071,13 @@ def main():
             # Retry sending the startup message until it succeeds (network may be down at boot).
             if _startup_done and not _startup_sent and _startup_msg and token and chat_id:
                 try:
-                    if tg.send_message(_startup_msg, reply_markup=tg.main_menu()):
+                    if (show(_startup_mid, _startup_msg, tg.main_menu())
+                            or (_startup_mid is not None and show(None, _startup_msg, tg.main_menu()))):
                         _startup_sent = True
+                        try:
+                            os.unlink(update_flag)
+                        except FileNotFoundError:
+                            pass
                 except Exception:
                     pass
             # While the startup message has not been sent yet, poll Telegram
@@ -2019,9 +2161,10 @@ def main():
                 msg = u.get("message")
                 if msg:
                     cid = msg.get("chat", {}).get("id")
-                    if not is_allowed(cid):
-                        continue
-                    handle_command(cid, msg.get("text", ""), msg.get("message_id"))
+                    text = msg.get("text")
+                    if (is_allowed(cid) and isinstance(text, str) and text.strip()
+                            and not (msg.get("from") or {}).get("is_bot")):
+                        handle_command(cid, text, msg.get("message_id"))
                 cb = u.get("callback_query")
                 if cb:
                     cid = cb.get("from", {}).get("id") or cb.get("message", {}).get("chat", {}).get("id")

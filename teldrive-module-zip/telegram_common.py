@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Shared Telegram helpers: credentials, send, poll, rate limit, fallback."""
 import os, json, re, time, ssl, subprocess, urllib.request, urllib.parse, urllib.error
+import tempfile
 
 TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
 TD_STATE = os.environ.get("TD_STATE", os.path.join(TD_HOME, ".state"))
@@ -49,7 +50,7 @@ def _request(method, token, params=None, timeout=15):
         return json.loads(r.read().decode())
 
 
-def send_message(text, reply_markup=None, parse_mode=None):
+def send_message(text, reply_markup=None, parse_mode=None, return_message_id=False):
     token, chat_id = load_creds()
     if not token or not chat_id:
         _fallback(text)
@@ -61,6 +62,8 @@ def send_message(text, reply_markup=None, parse_mode=None):
         params["parse_mode"] = parse_mode
     try:
         r = _request("sendMessage", token, params)
+        if return_message_id:
+            return (r.get("result") or {}).get("message_id") if r.get("ok") else None
         return bool(r.get("ok"))
     except Exception:
         _fallback(text)
@@ -77,8 +80,52 @@ def edit_message(message_id, text, reply_markup=None):
     try:
         r = _request("editMessageText", token, params)
         return bool(r.get("ok"))
+    except urllib.error.HTTPError as error:
+        try:
+            description = json.load(error).get("description", "").lower()
+            return "message is not modified" in description
+        except (OSError, ValueError, AttributeError):
+            return False
     except Exception:
         return False
+
+
+def menu_message(text, reply_markup=None, message_id=None):
+    """Keep interactive results in one bot message per configured chat."""
+    _, chat_id = load_creds()
+    if not chat_id:
+        return None
+    path = os.path.join(TD_STATE, "telegram-menu.json")
+    current = message_id
+    if current is None:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                cached = json.load(handle)
+            if cached.get("chat_id") == chat_id and type(cached.get("message_id")) is int:
+                current = cached["message_id"]
+        except (OSError, ValueError, AttributeError):
+            pass
+    keyboard = main_menu() if reply_markup is None else reply_markup
+    if current and edit_message(current, text, reply_markup=keyboard):
+        pass
+    elif message_id is not None:
+        return None
+    else:
+        current = send_message(text, reply_markup=keyboard, return_message_id=True)
+    if not current:
+        return None
+    try:
+        fd, staging = tempfile.mkstemp(dir=TD_STATE)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({"chat_id": chat_id, "message_id": current}, handle)
+            os.replace(staging, path)
+        finally:
+            if os.path.exists(staging):
+                os.unlink(staging)
+    except OSError:
+        pass
+    return current
 
 
 def delete_message(message_id):
@@ -195,12 +242,23 @@ def last_media_copy(state):
         return None
 
 
+def mover_sign_in_drives(state_dir):
+    try:
+        with open(os.path.join(state_dir, "mover-sign-in.json"), encoding="utf-8") as handle:
+            status = json.load(handle)
+        if time.time() - status["checked"] < 600:
+            return [drive for drive in status["drives"] if isinstance(drive, str)]
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return []
+
+
 def main_menu():
     return {"inline_keyboard": [
         [{"text": "Status", "callback_data": "status"},
          {"text": "Backups", "callback_data": "backup"}],
         [{"text": "Wizard access", "callback_data": "wizard"},
-         {"text": "Update", "callback_data": "update"}],
+         {"text": "Updates", "callback_data": "updates"}],
         [{"text": "Unlock phone", "callback_data": "unlock"},
          {"text": "Tools", "callback_data": "tools"}],
     ]}

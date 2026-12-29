@@ -776,6 +776,7 @@ def handle_status():
         "layout": lay,
         "layoutPending": bool(pending.get("accounts")),
         "layoutLabel": LAYOUTS.get(lay, {}).get("label", "Custom"),
+        "moverSignInDrives": tg.mover_sign_in_drives(TD_STATE),
         "accounts": [
             {
                 "id": a.get("id"),
@@ -1501,6 +1502,7 @@ def backup_destinations():
         for a in load_accounts().get("accounts", []):
             if a.get("rclone_remote"):
                 dests.append({"id": a["rclone_remote"],
+                              "role": a.get("role"),
                               "label": "%s (%s)" % (a.get("label") or a.get("id") or a["rclone_remote"],
                                                    a.get("role") or "account")})
     except Exception:
@@ -1684,6 +1686,15 @@ def _spawn_backup(args, kind, bootstrap_password=None):
 
 
 def handle_backup_run():
+    engine_path = backup_engine_path()
+    if engine_path:
+        engine = runpy.run_path(engine_path)
+        cfg = engine["load_cfg"]()
+        bundles = cfg["destinations"]
+        missing = engine["drives_needing_sign_in"](bundles + (cfg.get("recovery_destinations") or []))
+        if missing:
+            return 409, {"ok": False, "error": "Telegram sign-in required for "
+                         + ", ".join(missing) + ". Sign in without creating an rclone connection."}
     return _spawn_backup(["run"], "run")
 
 
@@ -1825,10 +1836,13 @@ def handle_backup_reauth(body):
     process = BACKUP_JOB.get("proc")
     action = body.get("action")
     value = body.get("value", "")
-    if action not in ("start", "code", "password", "cancel") or not isinstance(value, str) or len(value) > 1024:
+    if action not in ("start", "code", "password", "cancel", "approve_restore", "cancel_restore") or not isinstance(value, str) or len(value) > 1024:
         return 400, {"ok": False, "error": "Invalid Telegram sign-in details."}
+    review = action in ("approve_restore", "cancel_restore")
+    if review and not backup_status().get("restore_preview"):
+        return 409, {"ok": False, "error": "No restore review is pending."}
     if not endpoint or not process or process.poll() is not None:
-        return 409, {"ok": False, "error": "No drive sign-in is pending."}
+        return 409, {"ok": False, "error": "No restore confirmation or drive sign-in is pending."}
     try:
         with socket.socket(socket.AF_UNIX) as connection:
             connection.settimeout(35)
@@ -1837,7 +1851,7 @@ def handle_backup_reauth(body):
             with connection.makefile("rb") as stream:
                 result = json.loads(stream.readline(8192))
     except (OSError, ValueError):
-        return 409, {"ok": False, "error": "Drive sign-in is no longer available."}
+        return 409, {"ok": False, "error": "This restore step is no longer available."}
     return 200, result
 
 
@@ -1880,7 +1894,7 @@ def handle_unlock_cred_clear():
 
 def teldrive_read_failures(path):
     """Report recent Telegram part-read failures without changing the index."""
-    report = {"missingChunkCandidates": [], "sessionFailures": 0, "timeouts": 0}
+    report = {"confirmedMissingChunks": [], "missingChunkCandidates": [], "sessionFailures": 0, "timeouts": 0}
     try:
         with open(path, "rb") as handle:
             handle.seek(max(0, os.fstat(handle.fileno()).st_size - 256 * 1024))
@@ -1890,20 +1904,31 @@ def teldrive_read_failures(path):
     except OSError:
         return report
     seen = set()
+    confirmed = set()
     for line in reversed(lines):
-        if "stream.parts_fetch_failed" not in line:
+        if "stream.parts_fetch_failed" not in line and "api.stream_unreadable" not in line:
             continue
         upper = line.upper()
         if any(reason in upper for reason in ("AUTH_KEY_UNREGISTERED", "SESSION_REVOKED",
-                                               "SESSION_EXPIRED", "AUTH_KEY_INVALID", "UNAUTHORIZED")):
+                                               "SESSION_EXPIRED", "AUTH_KEY_INVALID", "UNAUTHORIZED",
+                                               "LOAD ACTIVE TELEGRAM SESSION: NO ROWS")):
             report["sessionFailures"] += 1
             continue
         if "TIMEOUT" in upper or "DEADLINE EXCEEDED" in upper or "FLOOD_WAIT" in upper:
             report["timeouts"] += 1
             continue
+        match = re.search(r'\bfile_id[=:]\s*"?([0-9a-fA-F-]{36})\b', line)
+        missing = re.search(r"open Telegram part ([0-9]+) \(message ([0-9]+)\): Telegram message not found", line)
+        if match and missing:
+            identity = (match[1], missing[2])
+            if identity not in confirmed and len(confirmed) < 50:
+                confirmed.add(identity)
+                report["confirmedMissingChunks"].append(
+                    {"fileId": match[1], "part": int(missing[1]), "messageId": int(missing[2])}
+                )
+            continue
         reason = next((value for value in ("MESSAGE_IDS_EMPTY", "MESSAGE_ID_INVALID", "parts.mismatch")
                        if value in line), None)
-        match = re.search(r'\bfile_id[=:]\s*"?([0-9a-fA-F-]{36})\b', line)
         if reason and match and match[1] not in seen and len(seen) < 50:
             seen.add(match[1])
             report["missingChunkCandidates"].append({"fileId": match[1], "reason": reason})
@@ -2363,6 +2388,10 @@ def handle_check_connection(body):
     account = find_account(body.get("accountId"))
     if not account or not account.get("rclone_remote"):
         return 400, {"ok": False, "error": "Save this storage account first."}
+    engine_path = backup_engine_path()
+    if engine_path and runpy.run_path(engine_path)["drives_needing_sign_in"]([account["rclone_remote"]]):
+        return 200, {"ok": False, "error": "Telegram sign-in required for " + account["rclone_remote"]
+                     + ". Sign in without creating an rclone connection."}
     try:
         result = subprocess.run(
             [rclone_bin(), "--config", RCLONE_CONF, "lsd", account["rclone_remote"] + ":"],
@@ -2463,6 +2492,12 @@ class Handler(BaseHTTPRequestHandler):
             return 401, {"ok": False, "error": "Wizard setup required.", "setupRequired": True}
         return 401, {"ok": False, "error": "Login required."}
 
+    def _send_remote_access_closed(self, path):
+        message = "Wizard remote access is closed. Open it on the phone or with a configured Telegram bot."
+        if path.startswith("/api/"):
+            return self._send(403, {"ok": False, "error": message, "code": "remote_access_closed"})
+        return self._send(403, message, "text/plain; charset=utf-8")
+
     def _body(self):
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -2478,7 +2513,7 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         try:
             if not self._wizard_open():
-                return self._send(403, "Wizard remote access is closed. Open it on the phone or with a configured Telegram bot.", "text/plain; charset=utf-8")
+                return self._send_remote_access_closed(path)
             if path in ("/", "/index.html", "/wizard.html"):
                 with open(os.path.join(HERE, "wizard.html"), "rb") as f:
                     return self._send(200, f.read(), "text/html; charset=utf-8")
@@ -2509,6 +2544,16 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/diagnostics":
                 code, payload = handle_diagnostics()
                 return self._send(code, payload)
+            if path == "/api/backup/preview":
+                preview = backup_status().get("restore_preview") or {}
+                name = preview.get("snapshot") or ""
+                if not re.fullmatch(r"pre-restore-[0-9-]+-[a-zA-Z0-9_]+", name):
+                    return self._send(404, {"ok": False, "error": "No restore report is available."})
+                try:
+                    with open(os.path.join(os.path.dirname(BACKUP_BOOT_DIR), name, "restore-preview.json"), "rb") as handle:
+                        return self._send(200, handle.read(), headers={"Content-Disposition": 'attachment; filename="restore-preview.json"'})
+                except OSError:
+                    return self._send(404, {"ok": False, "error": "Could not read the restore report."})
             if path == "/api/precheck":
                 code, payload = handle_precheck()
                 return self._send(code, payload)
@@ -2588,7 +2633,7 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         try:
             if not self._wizard_open():
-                return self._send(403, "Wizard remote access is closed. Open it on the phone or with a configured Telegram bot.", "text/plain; charset=utf-8")
+                return self._send_remote_access_closed(path)
             body = self._body()
             if path == "/api/auth/setup":
                 with SETUP_LOCK:

@@ -378,7 +378,13 @@ def set_cooldown():
         pass
 
 
-def repair():
+def repair(manual=False):
+    restart_warning = ""
+    def report(event_type, message, critical=False):
+        if manual and tg is not None:
+            tg.menu_message(message, reply_markup=tg.back_tools())
+        else:
+            alert(event_type, message, critical)
     # Track repair runs (not raw restarts). Pause only if repair itself ran too often.
     try:
         _rt = json.load(open(REPAIR_TIMES_FILE)) if os.path.exists(REPAIR_TIMES_FILE) else []
@@ -386,7 +392,7 @@ def repair():
         _rt = []
     _rt = [t for t in _rt if time.time() - t < 3600]
     if len(_rt) >= 3:
-        alert("repair_cap", "Immich repaired %d times in 1 hour. Auto-repair paused for %d s. Check Homedroid." % (len(_rt), PAUSE_SECONDS), critical=True)
+        report("repair_cap", "Immich repaired %d times in 1 hour. Auto-repair paused for %d s. Check Homedroid." % (len(_rt), PAUSE_SECONDS), critical=True)
         set_auto_pause()
         log("auto-repair paused for %d s (repair cap exceeded: %d repairs)" % (PAUSE_SECONDS, len(_rt)))
         return
@@ -476,7 +482,7 @@ def repair():
                         m = find_immich_main()
                         if m is not None:
                             log("repair: manual start produced immich pid=%d" % m)
-                            alert("manual_start_ok", "Immich restarted manually (pid=%d)." % m)
+                            report("manual_start_ok", "Immich restarted manually (pid=%d)." % m)
                             break
                 for _ in range(30):
                     ml, _ = find_media_loc()
@@ -487,13 +493,18 @@ def repair():
                 log("repair: media_loc after restart = %s" % ml)
             else:
                 log("repair: no restart detected within timeout")
-                alert("repair_no_restart", "Immich did not restart after repair. Please check Homedroid.", critical=True)
+                restart_warning = "Immich did not restart after repair. Please check Homedroid."
+                if not manual:
+                    report("repair_no_restart", restart_warning, critical=True)
         # 3. move leftover files B -> A
         moved = move_b_to_a()
         if moved:
             log("repair: moved %d files from image folder to app data" % moved)
         log("repair finished")
-        alert("repair_finished", "Immich media-root repair finished. Moved %d files." % moved)
+        result = "Immich media-root repair finished. Moved %d files." % moved
+        if manual and restart_warning:
+            result += "\n" + restart_warning
+        report("repair_finished", result)
     finally:
         clear_flag()
 
@@ -583,7 +594,7 @@ def main():
                 except Exception:
                     pass
                 log("repair triggered via telegram")
-                repair()
+                repair(manual=True)
                 continue
             if os.path.exists(os.path.join(TD_STATE, "restart-trigger")):
                 try:
@@ -591,14 +602,16 @@ def main():
                 except Exception:
                     pass
                 log("restart triggered via telegram")
-                skip_next_change = True
                 # kill immich to let homedroid restart it
                 pg = immich_pgrp()
                 if pg is not None:
                     try:
                         os.killpg(pg, signal.SIGTERM)
+                        skip_next_change = True
                     except Exception:
                         pass
+                if not skip_next_change and tg is not None:
+                    tg.menu_message("Could not request an Immich restart.", reply_markup=tg.back_tools())
                 continue
             proot = find_proot_pid()
             mainp = find_immich_main()
@@ -609,6 +622,8 @@ def main():
 
             if track is not None and track != last_pid:
                 log("immich-server process changed: pid %s -> %s" % (last_pid, track))
+                if skip_next_change and tg is not None:
+                    tg.menu_message("Immich restarted.", reply_markup=tg.back_tools())
                 count_it = last_pid is not None and not skip_next_change
                 skip_next_change = False
                 last_pid = track
