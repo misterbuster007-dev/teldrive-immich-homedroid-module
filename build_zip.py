@@ -23,7 +23,16 @@ try:
                 entry = zipfile.ZipInfo(source.relative_to(SRC).as_posix(), (2026, 12, 25, 0, 0, 0))
                 entry.compress_type = zipfile.ZIP_DEFLATED
                 entry.external_attr = (stat.S_IMODE(source.stat().st_mode) | stat.S_IFREG) << 16
-                archive.writestr(entry, source.read_bytes())
+                data = source.read_bytes()
+                if source.suffix == ".sh" or name in {"update-binary", "updater-script"}:
+                    if b"\r" in data:
+                        raise ValueError(f"{entry.filename} must use Unix line endings")
+                archive.writestr(entry, data)
+        required = {"module.prop", "customize.sh", "env.sh", "rclone-arm64", "teldrive-arm64",
+                    "fusermount3", "cpython-arm64.tar.xz", "META-INF/com/google/android/update-binary"}
+        missing = required - set(archive.namelist())
+        if missing:
+            raise ValueError(f"The ZIP is missing required files: {', '.join(sorted(missing))}")
     temporary_zip.replace(args.output)
 finally:
     temporary_zip.unlink(missing_ok=True)

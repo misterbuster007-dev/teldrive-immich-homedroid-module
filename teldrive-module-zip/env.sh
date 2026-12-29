@@ -1,8 +1,8 @@
 # shellcheck shell=sh
 # Module paths. All runtime data lives under $TD_HOME. The module is self-contained.
 
-export TD_HOME="/data/adb/teldrive-immich"
-export TD_MODDIR="/data/adb/modules/teldrive-immich"
+export TD_HOME="${TD_HOME:-/data/adb/teldrive-immich}"
+export TD_MODDIR="${TD_MODDIR:-/data/adb/modules/teldrive-immich}"
 export TD_STATE="${TD_HOME}/.state"
 export TD_CONFIG="${TD_HOME}/.teldrive/config.toml"
 export TD_RCONF="${TD_HOME}/etc/rclone.conf"
@@ -18,7 +18,7 @@ if [ -s "${TD_STATE}/media_root" ]; then
 fi
 [ -n "${TD_STORAGE}" ] || TD_STORAGE="/data/user/0/dev.homedroid/files/appdata/immich/storage"
 export TD_STORAGE
-export TD_LOG="/data/adb/modules/teldrive-immich/supervisor.log"
+export TD_LOG="${TD_MODDIR}/supervisor.log"
 
 
 export HOME="${TD_HOME}"
