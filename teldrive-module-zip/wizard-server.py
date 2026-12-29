@@ -1542,8 +1542,16 @@ def handle_drive_trash(body, action):
     if action == "list":
         return 200, {"ok": True, "entries": entries}
     item = body.get("id")
-    if body.get("confirmed") is not True or not isinstance(item, str) or item not in {entry["id"] for entry in entries}:
-        return 409, {"ok": False, "error": "This item is no longer in Trash or deletion was not confirmed."}
+    if body.get("confirmed") is not True:
+        return 409, {"ok": False, "error": "Confirm permanent deletion first."}
+    if not isinstance(item, str) or not tg.TRASH_ID.fullmatch(item):
+        return 400, {"ok": False, "error": "Invalid Trash item."}
+    if item not in {entry["id"] for entry in entries}:
+        code, result = handle_drive_trash({"remote": remote, "ids": [item]}, "status")
+        status = result.get("states", {}).get(item)
+        if code == 200 and status in {"deletion_pending", "removed_from_index"}:
+            return 200, {"ok": True, "queued": item}
+        return 409, {"ok": False, "checkId": item, "error": "This item is no longer visible in Trash. Refresh to check its status."}
     try:
         subprocess.run(
             [rclone_bin(), "--config", RCLONE_CONF, "--retries", "1", "backend", "purge", remote + ":", item],
@@ -1735,6 +1743,21 @@ def handle_backup_run():
             return 409, {"ok": False, "error": "Telegram sign-in required for "
                          + ", ".join(missing) + ". Sign in without creating an rclone connection."}
     return _spawn_backup(["run"], "run")
+
+
+def handle_mover_settings(body=None):
+    engine_path = backup_engine_path()
+    if not engine_path:
+        return 503, {"ok": False, "error": "Mover settings are unavailable."}
+    engine = runpy.run_path(engine_path)
+    if body is not None:
+        try:
+            engine["save_mover_upload_limit"](body.get("maxUploads"))
+        except ValueError as exc:
+            return 400, {"ok": False, "error": str(exc)}
+        except OSError:
+            return 500, {"ok": False, "error": "Could not save the mover upload limit."}
+    return 200, {"ok": True, "maxUploads": engine["mover_upload_limit"]()}
 
 
 BOOTSTRAP_MAGIC = b"TDB1"
@@ -2569,6 +2592,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(code, payload)
             if path == "/api/status":
                 return self._send(200, handle_status())
+            if path == "/api/mover/settings":
+                code, payload = handle_mover_settings()
+                return self._send(code, payload)
             if path == "/api/immich-ml":
                 code, payload = handle_ml()
                 return self._send(code, payload)
@@ -2704,6 +2730,10 @@ class Handler(BaseHTTPRequestHandler):
                     code, payload = save_wizard_access(body)
             elif path == "/api/layout":
                 code, payload = handle_save_layout(body)
+            elif path == "/api/mover/settings":
+                if self.headers.get_content_type() != "application/json":
+                    return self._send(400, {"ok": False, "error": "JSON request required."})
+                code, payload = handle_mover_settings(body)
             elif path == "/api/login/start":
                 code, payload = handle_login_start(body)
             elif path == "/api/login/code":

@@ -14,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import defaultdict, deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from rclone_mount import verify_mounted_file
 
@@ -215,6 +217,69 @@ def scan_pending():
     return pending
 
 
+def move_pending(pending, active, limit, journal, bytes_by_mount, save_journal, save_sizes):
+    """Keep assignment and journal writes on the scheduler thread."""
+    unassigned = deque()
+    retry = defaultdict(deque)
+    for order, (src, size) in enumerate(pending):
+        rel = os.path.relpath(src, UPLOAD)
+        item = (order, src, size, rel)
+        recorded = journal.get(rel)
+        if isinstance(recorded, list) and len(recorded) == 2:
+            retry[tuple(recorded)].append(item)
+        elif not recorded:
+            unassigned.append(item)
+
+    stalled = set()
+    running = {}
+    with ThreadPoolExecutor(max_workers=min(limit, len(active))) as workers:
+        while True:
+            busy = {entry[1] for entry in running.values()}
+            for _ in range(limit - len(running)):
+                while True:
+                    available = [account for account in active if account[2] not in busy and account[2] not in stalled]
+                    saved = [account for account in available if retry[account[1:]]]
+                    first = min(saved, key=lambda a: retry[a[1:]][0][0], default=None)
+                    if unassigned and (first is None or unassigned[0][0] < retry[first[1:]][0][0]) and available:
+                        _, mount, remote = min(available, key=lambda a: bytes_by_mount.get(a[1], 0))
+                        _, src, size, rel = unassigned.popleft()
+                    elif first:
+                        _, mount, remote = first
+                        _, src, size, rel = retry[first[1:]].popleft()
+                    else:
+                        break
+                    try:
+                        original = os.stat(src, follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(original.st_mode) or original.st_size != size:
+                        continue
+                    if rel not in journal:
+                        journal[rel] = [mount, remote]
+                        save_journal()
+                    future = workers.submit(move_verified, src, rel, mount, remote, original)
+                    running[future] = (mount, remote, size, rel)
+                    busy.add(remote)
+                    break
+            if not running:
+                return
+            completed, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in completed:
+                mount, remote, size, rel = running.pop(future)
+                try:
+                    future.result()
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    if isinstance(error, subprocess.TimeoutExpired):
+                        stalled.add(remote)
+                    log("Local original kept; will retry %s." % rel)
+                    continue
+                journal.pop(rel, None)
+                save_journal()
+                log("moved %s to %s" % (rel, remote))
+                bytes_by_mount[mount] = bytes_by_mount.get(mount, 0) + size
+                save_sizes()
+
+
 def main():
     rotate(LOG)
     if not os.path.isfile(ACCOUNTS):
@@ -325,36 +390,12 @@ def main():
                 json.dump(journal, handle)
             os.replace(MOVE_JOURNAL + ".tmp", MOVE_JOURNAL)
 
-        stalled = set()
-        for src, size in pending:
-            rel = os.path.relpath(src, UPLOAD)
-            try:
-                original = os.stat(src, follow_symlinks=False)
-                if not stat.S_ISREG(original.st_mode) or original.st_size != size:
-                    continue
-                choices = [account for account in active if account[1] not in stalled]
-                recorded = journal.get(rel)
-                if recorded:
-                    choices = [account for account in choices if list(account[1:]) == recorded]
-                if not choices:
-                    continue
-                _, mount, remote = min(choices, key=lambda account: bytes_by_mount.get(account[1], 0))
-                if not recorded:
-                    journal[rel] = [mount, remote]
-                    save_journal()
-                try:
-                    move_verified(src, rel, mount, remote, original)
-                except subprocess.TimeoutExpired:
-                    stalled.add(mount)
-                    raise
-                journal.pop(rel, None)
-                save_journal()
-                log("moved %s to %s" % (rel, remote))
-                bytes_by_mount[mount] = bytes_by_mount.get(mount, 0) + size
-                with open(SIZE_CACHE_FILE, "w", encoding="utf-8") as handle:
-                    json.dump({"ts": time.time(), "bytes": bytes_by_mount}, handle)
-            except (OSError, ValueError, subprocess.SubprocessError):
-                log("Local original kept; will retry %s." % rel)
+        def save_sizes():
+            engine["_save_private_state"](SIZE_CACHE_FILE, json.dumps({"ts": time.time(), "bytes": bytes_by_mount}))
+
+        if pending:
+            move_pending(pending, active, engine["mover_upload_limit"](), journal, bytes_by_mount,
+                         save_journal, save_sizes)
     finally:
         try:
             if lock_fh is not None:

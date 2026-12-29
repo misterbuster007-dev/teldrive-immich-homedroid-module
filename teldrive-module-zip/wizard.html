@@ -250,6 +250,15 @@
     <p class="warn">After you add, remove or change an account, use <b>Preview</b>, then <b>Apply</b>. Apply moves or copies files and fixes the Immich links. It can take a long time.</p>
     <div id="applyMsg" class="msg"></div>
     <pre id="applyOut" class="hidden"></pre>
+    <details id="moverSettings" class="box">
+      <summary>Mover upload limit</summary>
+      <div class="row">
+        <label>Simultaneous uploads <input id="moverLimit" type="number" min="1" max="10" value="1" /></label>
+        <button id="moverLimitSave" disabled>Save upload limit</button>
+      </div>
+      <p>The limit applies across all split drives. Each drive handles one mover upload at a time.</p>
+      <p id="moverLimitMessage" class="msg" role="status"></p>
+    </details>
     <details id="trashCard" class="box">
       <summary>Trash</summary>
       <div class="row">
@@ -257,10 +266,12 @@
         <button id="trashRefresh">Refresh Trash</button>
       </div>
       <p class="warn">Items are permanently removed after Teldrive finishes cleaning up their indexed Telegram chunks.</p>
+      <label id="trashSelectAllRow" class="hidden"><input id="trashSelectAll" type="checkbox" /> Select all items on this drive</label>
       <div id="trashRows"></div>
       <button id="trashDelete" disabled>Permanently delete selected</button>
       <p id="trashMessage" class="msg" role="status"></p>
       <ul id="trashProgress" aria-label="Cleanup status"></ul>
+      <button id="trashClearFinished" class="hidden">Clear finished entries</button>
     </details>
   </section>
 
@@ -1092,9 +1103,15 @@ let trashBusy = false;
 let trashTimer;
 
 function updateTrashButtons() {
-  $("trashDelete").disabled = trashBusy || !$("trashRows").querySelector("input:checked");
+  const items = [...$("trashRows").querySelectorAll("input")];
+  const checked = items.filter(input => input.checked).length;
+  $("trashDelete").disabled = trashBusy || !checked;
   $("trashDrive").disabled = trashBusy;
   $("trashRefresh").disabled = trashBusy;
+  $("trashSelectAllRow").classList.toggle("hidden", !items.length);
+  $("trashSelectAll").disabled = trashBusy || !items.length;
+  $("trashSelectAll").checked = !!items.length && checked === items.length;
+  $("trashSelectAll").indeterminate = checked > 0 && checked < items.length;
 }
 
 async function checkTrashCleanup(remote) {
@@ -1103,6 +1120,7 @@ async function checkTrashCleanup(remote) {
   const receipts = trashReceipts.get(remote) || new Map();
   if (!receipts.size) {
     $("trashProgress").replaceChildren();
+    $("trashClearFinished").classList.add("hidden");
     return;
   }
   const result = await api("/api/trash/status", { ids: [...receipts.keys()], remote }).catch(() => null);
@@ -1113,11 +1131,15 @@ async function checkTrashCleanup(remote) {
     deletion_pending: "Telegram chunk cleanup queued",
     trashed: "Still in Trash",
   };
-  $("trashProgress").replaceChildren(...Array.from(receipts, ([id, name]) => {
+  $("trashProgress").replaceChildren(...Array.from(receipts, ([id, receipt]) => {
     const item = document.createElement("li");
-    item.textContent = name + " · " + (labels[states[id]] || "Cleanup status unavailable");
+    receipt.finished = states[id] === "removed_from_index";
+    const state = labels[states[id]];
+    const stillFailed = receipt.error && !receipt.finished && states[id] !== "deletion_pending";
+    item.textContent = receipt.name + " · " + (stillFailed ? receipt.error : state || "Cleanup status unavailable");
     return item;
   }));
+  $("trashClearFinished").classList.toggle("hidden", ![...receipts.values()].some(entry => entry.finished));
   if ([...receipts.keys()].some(id => states[id] !== "removed_from_index" && states[id] !== "trashed")) {
     trashTimer = setTimeout(() => checkTrashCleanup(remote), 8000);
   }
@@ -1145,6 +1167,7 @@ async function loadDriveTrash() {
     list.append(row);
   }
   showMsg($("trashMessage"), result.entries.length ? "Select the items you want to permanently delete." : "Trash is empty.");
+  updateTrashButtons();
   if (!trashBusy) checkTrashCleanup(remote);
 }
 
@@ -1164,6 +1187,17 @@ $("trashCard").ontoggle = async () => {
 };
 $("trashDrive").onchange = loadDriveTrash;
 $("trashRefresh").onclick = loadDriveTrash;
+$("trashSelectAll").onchange = () => {
+  for (const input of $("trashRows").querySelectorAll("input")) input.checked = $("trashSelectAll").checked;
+  updateTrashButtons();
+};
+$("trashClearFinished").onclick = () => {
+  const remote = $("trashDrive").value;
+  const receipts = trashReceipts.get(remote);
+  if (!receipts) return;
+  for (const [id, receipt] of receipts) if (receipt.finished) receipts.delete(id);
+  checkTrashCleanup(remote);
+};
 $("trashDelete").onclick = async () => {
   const remote = $("trashDrive").value;
   const selected = [...$("trashRows").querySelectorAll("input:checked")];
@@ -1177,20 +1211,15 @@ $("trashDelete").onclick = async () => {
   trashBusy = true;
   updateTrashButtons();
   for (const input of $("trashRows").querySelectorAll("input")) input.disabled = true;
-  const errors = [];
   try {
     for (const { value: id, dataset: { name } } of selected) {
       showMsg($("trashMessage"), "Queuing " + name + " for permanent deletion…");
       const result = await api("/api/trash/purge", { remote, id, confirmed: true }).catch(() => null);
-      if (result?.ok) receipts.set(result.queued, name);
-      else {
-        receipts.set(result?.checkId || id, name);
-        errors.push(name + " · " + (result?.error || "Could not confirm deletion."));
-      }
+      const tracked = result?.queued || result?.checkId || id;
+      receipts.set(tracked, { name, error: result?.ok ? "" : result?.error || "Could not confirm deletion." });
     }
     trashReceipts.set(remote, receipts);
     await loadDriveTrash();
-    if (errors.length) showMsg($("trashMessage"), errors.join("\n"), "bad");
   } finally {
     trashBusy = false;
     for (const input of $("trashRows").querySelectorAll("input")) input.disabled = false;
@@ -1646,6 +1675,9 @@ async function initAuth() {
       if (location.hash === "#trashCard") {
         $("trashCard").open = true;
         $("trashCard").scrollIntoView();
+      } else if (location.hash === "#bkpOpenRestore") {
+        $("bkpOpenRestore").click();
+        $("bkpOpenRestore").scrollIntoView();
       }
     }
     if (!appTimer) appTimer = setInterval(() => refresh(), 5000);
@@ -1709,6 +1741,30 @@ enterSubmits($("authSetupPw"), $("authSetupBtn"));
 enterSubmits($("authSetupPw2"), $("authSetupBtn"));
 enterSubmits($("authLoginUser"), $("authLoginBtn"));
 enterSubmits($("authLoginPw"), $("authLoginBtn"));
+enterSubmits($("moverLimit"), $("moverLimitSave"));
+
+$("moverSettings").ontoggle = async () => {
+  if (!$("moverSettings").open) return;
+  $("moverLimitSave").disabled = true;
+  const result = await api("/api/mover/settings").catch(() => null);
+  if (!result?.ok) return showMsg($("moverLimitMessage"), result?.error || "Could not load mover settings.", "bad");
+  $("moverLimit").value = result.maxUploads;
+  $("moverLimitSave").disabled = false;
+};
+$("moverLimitSave").onclick = async () => {
+  const limit = $("moverLimit");
+  if (!limit.value || !limit.checkValidity()) return limit.reportValidity();
+  $("moverLimitSave").disabled = true;
+  try {
+    const result = await api("/api/mover/settings", { maxUploads: Number(limit.value) });
+    showMsg($("moverLimitMessage"), result.ok ? "Saved. The next mover run will use this limit." : result.error,
+      result.ok ? "ok" : "bad");
+  } catch {
+    showMsg($("moverLimitMessage"), "Could not save the mover upload limit.", "bad");
+  } finally {
+    $("moverLimitSave").disabled = false;
+  }
+};
 
 initAuth();
 </script>

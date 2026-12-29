@@ -1648,7 +1648,7 @@ def wizard_access_reply(restore=False, trash=False):
         until = tg.open_wizard_window()
     except OSError:
         return "Could not open wizard access.", {"inline_keyboard": [[back]]}
-    url = tg.wizard_url() + ("#trashCard" if trash else "#backupCard" if restore else "")
+    url = tg.wizard_url() + ("#trashCard" if trash else "#bkpOpenRestore" if restore else "")
     keyboard = {"inline_keyboard": [
         [{"text": "Open wizard", "url": url}],
         [{"text": "Close wizard access opened by bot", "callback_data": "wizard_close"}, back],
