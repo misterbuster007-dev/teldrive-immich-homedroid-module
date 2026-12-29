@@ -289,9 +289,35 @@ def logs_menu():
 def drives_menu():
     # Sub-menu shown after tapping Drives: account list or go back.
     return {"inline_keyboard": [
-        [{"text": "Accounts", "callback_data": "accounts"}],
+        [{"text": "Accounts", "callback_data": "accounts"},
+         {"text": "Trash", "callback_data": "drive_trash"}],
         [{"text": "Back", "callback_data": "tools"}],
     ]}
+
+
+TRASH_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
+
+
+def drive_trash(remote, binary, config):
+    """Return the trash entries exposed by the configured rclone remote."""
+    try:
+        result = subprocess.run(
+            [binary, "--config", config, "--retries", "1", "backend", "trash-list", remote + ":"],
+            capture_output=True, timeout=15, check=True,
+        )
+        entries = json.loads(result.stdout)
+        if entries is None:
+            return []
+        if not isinstance(entries, list):
+            raise ValueError("Unexpected trash response.")
+        return [
+            {"id": row["id"], "name": str(row.get("name") or row["id"]),
+             "kind": "folder" if row.get("kind") == "folder" else "file"}
+            for row in entries if isinstance(row, dict) and isinstance(row.get("id"), str)
+            and TRASH_ID.fullmatch(row["id"])
+        ]
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("Could not read Teldrive Trash for " + remote + ".") from exc
 
 
 def accounts_menu():

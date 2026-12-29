@@ -250,6 +250,18 @@
     <p class="warn">After you add, remove or change an account, use <b>Preview</b>, then <b>Apply</b>. Apply moves or copies files and fixes the Immich links. It can take a long time.</p>
     <div id="applyMsg" class="msg"></div>
     <pre id="applyOut" class="hidden"></pre>
+    <details id="trashCard" class="box">
+      <summary>Trash</summary>
+      <div class="row">
+        <label>Drive <select id="trashDrive"></select></label>
+        <button id="trashRefresh">Refresh Trash</button>
+      </div>
+      <p class="warn">Items are permanently removed after Teldrive finishes cleaning up their indexed Telegram chunks.</p>
+      <div id="trashRows"></div>
+      <button id="trashDelete" disabled>Permanently delete selected</button>
+      <p id="trashMessage" class="msg" role="status"></p>
+      <ul id="trashProgress" aria-label="Cleanup status"></ul>
+    </details>
   </section>
 
   <section id="loginCard">
@@ -1075,6 +1087,118 @@ function renderBackupDestinations(table, destinations, config) {
   refreshBulkControls();
 }
 
+const trashReceipts = new Map();
+let trashBusy = false;
+let trashTimer;
+
+function updateTrashButtons() {
+  $("trashDelete").disabled = trashBusy || !$("trashRows").querySelector("input:checked");
+  $("trashDrive").disabled = trashBusy;
+  $("trashRefresh").disabled = trashBusy;
+}
+
+async function checkTrashCleanup(remote) {
+  clearTimeout(trashTimer);
+  if (!$("trashCard").open || $("trashDrive").value !== remote) return;
+  const receipts = trashReceipts.get(remote) || new Map();
+  if (!receipts.size) {
+    $("trashProgress").replaceChildren();
+    return;
+  }
+  const result = await api("/api/trash/status", { ids: [...receipts.keys()], remote }).catch(() => null);
+  if (!$("trashCard").open || $("trashDrive").value !== remote) return;
+  const states = result?.states || {};
+  const labels = {
+    removed_from_index: "Indexed cleanup finished",
+    deletion_pending: "Telegram chunk cleanup queued",
+    trashed: "Still in Trash",
+  };
+  $("trashProgress").replaceChildren(...Array.from(receipts, ([id, name]) => {
+    const item = document.createElement("li");
+    item.textContent = name + " · " + (labels[states[id]] || "Cleanup status unavailable");
+    return item;
+  }));
+  if ([...receipts.keys()].some(id => states[id] !== "removed_from_index" && states[id] !== "trashed")) {
+    trashTimer = setTimeout(() => checkTrashCleanup(remote), 8000);
+  }
+}
+
+async function loadDriveTrash() {
+  const remote = $("trashDrive").value;
+  const list = $("trashRows");
+  list.replaceChildren();
+  updateTrashButtons();
+  if (!remote) return showMsg($("trashMessage"), "No drives configured.");
+  showMsg($("trashMessage"), "Reading Trash…");
+  const result = await api("/api/trash/list", { remote }).catch(() => null);
+  if ($("trashDrive").value !== remote) return;
+  if (!result?.ok) return showMsg($("trashMessage"), result?.error || "Could not read Trash.", "bad");
+  for (const entry of result.entries) {
+    const row = document.createElement("label");
+    row.className = "field";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = entry.id;
+    box.dataset.name = entry.name;
+    box.onchange = updateTrashButtons;
+    row.append(box, " " + entry.name + (entry.kind === "folder" ? " (folder)" : ""));
+    list.append(row);
+  }
+  showMsg($("trashMessage"), result.entries.length ? "Select the items you want to permanently delete." : "Trash is empty.");
+  if (!trashBusy) checkTrashCleanup(remote);
+}
+
+$("trashCard").ontoggle = async () => {
+  if (!$("trashCard").open) {
+    clearTimeout(trashTimer);
+    return;
+  }
+  const result = await api("/api/backup").catch(() => null);
+  if (!$("trashCard").open || !result?.ok) return;
+  const select = $("trashDrive");
+  const previous = select.value;
+  const drives = result.destinations.filter(drive => drive.id !== "bot");
+  select.replaceChildren(...drives.map(drive => new Option(drive.label, drive.id)));
+  if (drives.some(drive => drive.id === previous)) select.value = previous;
+  await loadDriveTrash();
+};
+$("trashDrive").onchange = loadDriveTrash;
+$("trashRefresh").onclick = loadDriveTrash;
+$("trashDelete").onclick = async () => {
+  const remote = $("trashDrive").value;
+  const selected = [...$("trashRows").querySelectorAll("input:checked")];
+  if (trashBusy || !selected.length) return;
+  const receipts = trashReceipts.get(remote) || new Map();
+  if (receipts.size + selected.length > 200) {
+    return showMsg($("trashMessage"), "Select fewer than 200 items in this review.", "bad");
+  }
+  if (!confirm("Permanently delete " + selected.length + " Trash items on "
+               + $("trashDrive").selectedOptions[0].textContent + "? This cannot be undone.")) return;
+  trashBusy = true;
+  updateTrashButtons();
+  for (const input of $("trashRows").querySelectorAll("input")) input.disabled = true;
+  const errors = [];
+  try {
+    for (const { value: id, dataset: { name } } of selected) {
+      showMsg($("trashMessage"), "Queuing " + name + " for permanent deletion…");
+      const result = await api("/api/trash/purge", { remote, id, confirmed: true }).catch(() => null);
+      if (result?.ok) receipts.set(result.queued, name);
+      else {
+        receipts.set(result?.checkId || id, name);
+        errors.push(name + " · " + (result?.error || "Could not confirm deletion."));
+      }
+    }
+    trashReceipts.set(remote, receipts);
+    await loadDriveTrash();
+    if (errors.length) showMsg($("trashMessage"), errors.join("\n"), "bad");
+  } finally {
+    trashBusy = false;
+    for (const input of $("trashRows").querySelectorAll("input")) input.disabled = false;
+    updateTrashButtons();
+    checkTrashCleanup(remote);
+  }
+};
+
 function bkpCollect() {
   const selected = field => Array.from(
     $("bkpDests").querySelectorAll('input[name="' + field + '"]:checked'), input => input.value
@@ -1520,6 +1644,10 @@ async function initAuth() {
     if (status && !status.error && !status.firstRun) {
       loadBackups();
       loadEncryption();
+      if (location.hash === "#trashCard") {
+        $("trashCard").open = true;
+        $("trashCard").scrollIntoView();
+      }
     }
     if (!appTimer) appTimer = setInterval(() => refresh(), 5000);
   } else {

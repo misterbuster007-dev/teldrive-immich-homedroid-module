@@ -1517,6 +1517,45 @@ def backup_bootstraps():
         return []
 
 
+def handle_drive_trash(body, action):
+    remote = body.get("remote")
+    configured = {d["id"] for d in backup_destinations()} - {"bot"}
+    if not isinstance(remote, str) or remote not in configured:
+        return 400, {"ok": False, "error": "Choose a configured drive."}
+    if action == "status":
+        ids = body.get("ids")
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 200 or any(
+                not isinstance(item, str) or not tg.TRASH_ID.fullmatch(item) for item in ids):
+            return 400, {"ok": False, "error": "Invalid cleanup record IDs."}
+        engine_path = backup_engine_path()
+        if not engine_path:
+            return 503, {"ok": False, "error": "Cleanup status is unavailable."}
+        engine = runpy.run_path(engine_path)
+        states = engine["drive_trash_status"](remote, ids)
+        if states is None:
+            return 503, {"ok": False, "error": "Could not verify the indexed cleanup yet."}
+        return 200, {"ok": True, "states": states}
+    try:
+        entries = tg.drive_trash(remote, rclone_bin(), RCLONE_CONF)
+    except RuntimeError as exc:
+        return 502, {"ok": False, "error": str(exc)}
+    if action == "list":
+        return 200, {"ok": True, "entries": entries}
+    item = body.get("id")
+    if body.get("confirmed") is not True or not isinstance(item, str) or item not in {entry["id"] for entry in entries}:
+        return 409, {"ok": False, "error": "This item is no longer in Trash or deletion was not confirmed."}
+    try:
+        subprocess.run(
+            [rclone_bin(), "--config", RCLONE_CONF, "--retries", "1", "backend", "purge", remote + ":", item],
+            capture_output=True, check=True, timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return 504, {"ok": False, "checkId": item, "error": "Deletion did not respond. Check its cleanup status before retrying."}
+    except (OSError, subprocess.SubprocessError):
+        return 502, {"ok": False, "error": "Teldrive could not queue this item for permanent deletion."}
+    return 202, {"ok": True, "queued": item}
+
+
 def handle_backup_get():
     cfg = backup_cfg()
     cfg.pop("bootstrap_password", None)
@@ -2696,6 +2735,10 @@ class Handler(BaseHTTPRequestHandler):
                 code, payload = handle_encryption_save(body)
             elif path == "/api/backup/config":
                 code, payload = handle_backup_save(body)
+            elif path in ("/api/trash/list", "/api/trash/status", "/api/trash/purge"):
+                if self.headers.get_content_type() != "application/json":
+                    return self._send(400, {"ok": False, "error": "JSON request required."})
+                code, payload = handle_drive_trash(body, path.rsplit("/", 1)[1])
             elif path == "/api/backup/run":
                 code, payload = handle_backup_run()
             elif path == "/api/backup/restore":

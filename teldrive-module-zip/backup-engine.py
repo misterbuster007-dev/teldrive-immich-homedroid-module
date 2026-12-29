@@ -1104,6 +1104,38 @@ def rotate_local(keep, logfn):
 
 # ---------- commands ----------
 
+def drive_trash_status(remote, ids):
+    """Report what the local Teldrive index says about a queued deletion."""
+    try:
+        with open(TD_CONFIG, encoding="utf-8") as handle:
+            config = handle.read()
+        db = parse_db_url(config) or {}
+        schema = _ident(tomllib.loads(config).get("database", {}).get("schema", "teldrive"), "schema")
+        rclone = configparser.ConfigParser(interpolation=None)
+        rclone.read(TD_RCONF, encoding="utf-8")
+        key = rclone.get(remote, "api_key", fallback="")
+        psql = _pg_tool("psql")
+        if not key or not psql or db.get("host") not in {"127.0.0.1", "localhost"}:
+            return None
+        digest = hashlib.sha256(key.encode()).hexdigest()
+        values = ", ".join(f"({_sql_lit(item)}::uuid)" for item in ids)
+        sql = f"""
+            SELECT d.id, COALESCE(f.status::text, 'removed_from_index')
+            FROM (VALUES {values}) AS d(id)
+            JOIN {schema}.api_keys k ON k.secret_hash = decode('{digest}', 'hex')
+              AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now())
+            LEFT JOIN {schema}.files f ON f.id = d.id AND f.user_id = k.user_id
+        """
+        rc, output, _ = _psql(psql, db["db"], db["user"], db.get("password") or _read_id(STATE_PG_PASS),
+                               sql=sql, timeout=8)
+        if rc:
+            return None
+        states = dict(line.split("|", 1) for line in output.splitlines())
+        return states if set(states) == set(ids) else None
+    except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError, configparser.Error):
+        return None
+
+
 def drives_needing_sign_in(remotes):
     """Return drives with a valid rclone key but no recorded Telegram client."""
     remotes = sorted(set(remotes) - {"bot"})

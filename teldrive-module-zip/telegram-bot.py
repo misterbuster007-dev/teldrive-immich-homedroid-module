@@ -10,6 +10,7 @@ import re
 import runpy
 import tempfile
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
 TD_STATE = os.environ.get("TD_STATE", os.path.join(TD_HOME, ".state"))
@@ -1460,14 +1461,15 @@ def bk_status():
     return st
 
 
-def bk_destinations():
+def bk_destinations(include_splits=False):
     dests = [("bot", "Telegram bot chat (bootstrap)")]
     try:
         d = json.load(open(os.path.join(TD_HOME, "accounts.json")))
         for a in d.get("accounts", []):
-            if a.get("role") == "backup" and a.get("rclone_remote"):
+            role = a.get("role")
+            if a.get("rclone_remote") and (role == "backup" or (include_splits and role == "split")):
                 dests.append((a["rclone_remote"],
-                              "%s (backup account)" % (a.get("label") or a.get("id") or a["rclone_remote"])))
+                              "%s (%s account)" % (a.get("label") or a.get("id") or a["rclone_remote"], role)))
     except Exception:
         pass
     return dests
@@ -1633,19 +1635,41 @@ def bk_maybe_nightly():
         log("nightly backup started")
 
 
-def wizard_access_reply(restore=False):
-    back = {"text": "Back", "callback_data": "backup" if restore else "menu"}
+def wizard_access_reply(restore=False, trash=False):
+    back = {"text": "Back", "callback_data": "drive_trash" if trash else "backup" if restore else "menu"}
     try:
         until = tg.open_wizard_window()
     except OSError:
         return "Could not open wizard access.", {"inline_keyboard": [[back]]}
-    url = tg.wizard_url() + ("#backupCard" if restore else "")
+    url = tg.wizard_url() + ("#trashCard" if trash else "#backupCard" if restore else "")
     keyboard = {"inline_keyboard": [
         [{"text": "Open wizard", "url": url}],
         [{"text": "Close wizard access opened by bot", "callback_data": "wizard_close"}, back],
     ]}
     return "Wizard access is open until %s. Sign in with your wizard login." % (
         time.strftime("%H:%M", time.localtime(until))), keyboard
+
+
+def drive_trash_reply():
+    binary = os.environ.get("TD_RCLONE") or os.path.join(TD_HOME, "bin", "rclone")
+    config = os.environ.get("TD_RCONF") or os.path.join(TD_HOME, "etc", "rclone.conf")
+    drives = [(remote, label) for remote, label in bk_destinations(include_splits=True) if remote != "bot"]
+
+    def summary(drive):
+        remote, label = drive
+        try:
+            count = len(tg.drive_trash(remote, binary, config))
+            return f"{label}: {count} visible trash entries"
+        except RuntimeError:
+            return f"{label}: could not read Trash"
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        lines = list(pool.map(summary, drives))
+    keyboard = {"inline_keyboard": [
+        [{"text": "Open Trash in wizard", "callback_data": "wizard_trash"}],
+        [{"text": "Refresh", "callback_data": "drive_trash"}, {"text": "Back", "callback_data": "mounts"}],
+    ]}
+    return "\n".join(["Teldrive Trash", *(lines or ["No drives configured."])]), keyboard
 
 
 def handle_command(chat_id, text, message_id):
@@ -1852,6 +1876,8 @@ def handle_callback(chat_id, cb):
         show(mid, "Drives:\n" + mounts_text(), tg.drives_menu())
     elif data == "accounts":
         show(mid, "Accounts:\n" + accounts_text(), tg.accounts_menu())
+    elif data == "drive_trash":
+        show(mid, *drive_trash_reply())
     elif data == "validate":
         show(mid, validate_text(), tg.back_tools())
     elif data == "unlock":
@@ -1876,8 +1902,8 @@ def handle_callback(chat_id, cb):
     elif data == "repair":
         set_confirm("repair")
         show(mid, "Reply /repair within 60 seconds to confirm the Immich repair.", tg.back_tools())
-    elif data in ("wizard", "bkp_wizard"):
-        note, keyboard = wizard_access_reply(restore=data == "bkp_wizard")
+    elif data in ("wizard", "bkp_wizard", "wizard_trash"):
+        note, keyboard = wizard_access_reply(restore=data == "bkp_wizard", trash=data == "wizard_trash")
         show(mid, note, keyboard)
     elif data == "wizard_close":
         try:
