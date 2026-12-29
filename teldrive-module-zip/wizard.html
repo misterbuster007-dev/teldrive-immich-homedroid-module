@@ -280,11 +280,12 @@
     </details>
   </section>
 
-  <section id="loginCard">
-    <h2>2. Log in with Telegram</h2>
+  <div id="accountLoginHome"></div>
+  <section id="loginCard" class="hidden">
+    <h3>Telegram sign-in</h3>
     <div class="row">
       <label for="accountSel" class="hidden">Account</label>
-      <select id="accountSel"></select>
+      <select id="accountSel" class="hidden"></select>
       <span id="accState" class="pill"></span>
     </div>
     <div id="phoneStep">
@@ -293,7 +294,7 @@
         <button id="sendCode" class="primary">Send Telegram code</button>
       </div>
       <p class="warn">Use the phone number of the selected Telegram account in full form, with the country code. Telegram sends the login code to your Telegram app.</p>
-      <label><input id="loginSessionOnly" type="checkbox" /> Sign in without creating an rclone connection</label>
+      <input id="loginSessionOnly" type="checkbox" class="hidden" />
     </div>
     <div id="codeStep" class="hidden">
       <div class="row">
@@ -315,7 +316,6 @@
         <dt>User ID</dt><dd id="uId"></dd>
         <dt>Role</dt><dd id="uRole"></dd>
       </dl>
-      <p class="warn">Logged in. The session token stays in the helper memory only. Login also creates the real rclone remote for this account. To add another account, select it above and log in again.</p>
     </div>
   </section>
 
@@ -470,6 +470,7 @@ const $ = (id) => document.getElementById(id);
 let status = null;
 let localAccounts = [];   // {id, label, role, telegram_username, mount, rclone_remote}
 let rowsDirty = false;
+let loginRowIndex = -1;
 const accountChecks = new Map();
 function blankRow(role) {
   return { id: "", label: "", role, telegram_username: "", mount: "", rclone_remote: "" };
@@ -676,6 +677,8 @@ function initialRowsFromStatus() {
 
 function renderRows() {
   const box = $("accountRows");
+  const login = $("loginCard");
+  $("accountLoginHome").appendChild(login);
   box.innerHTML = "";
   localAccounts.forEach((a, i) => {
     const row = document.createElement("div");
@@ -688,20 +691,38 @@ function renderRows() {
         '<option value="backup"' + (a.role === "backup" ? " selected" : "") +
           (localAccounts.length === 1 ? " disabled" : "") + '>backup (full copy)</option>' +
       '</select>' +
-      '<input class="short" type="text" data-i="' + i + '" value="' + esc(a.telegram_username) + '" placeholder="@username (optional)">';
+      '<input class="short" type="text" data-i="' + i + '" value="' + esc(a.telegram_username) + '" placeholder="@username"' +
+        (a.id && a.telegram_username ? ' readonly aria-label="Connected Telegram username"' : ' aria-label="Telegram username"') + '>';
     if (localAccounts.length > 1) {
-      html += '<button data-del="' + i + '">Remove</button>';
+      html += '<button data-del="' + i + '">' + (a.id ? 'Plan retirement' : 'Discard row') + '</button>';
     }
     html += '</div>';
     row.innerHTML = html;
     box.appendChild(row);
-    if (a.id) {
+    if (!a.id) {
+      const connect = document.createElement("button");
+      connect.textContent = "Connect account";
+      connect.onclick = () => connectStorageAccount(i);
+      row.appendChild(connect);
+    } else {
       const actions = document.createElement("div");
       actions.className = "row";
       const check = document.createElement("button");
       check.textContent = "Test connection";
       const repair = document.createElement("button");
       repair.textContent = "Repair connection";
+      const reconnect = document.createElement("button");
+      reconnect.textContent = "Reconnect Telegram";
+      reconnect.onclick = () => openAccountSignIn(a.id, true, i);
+      const replace = document.createElement("button");
+      replace.textContent = "Replace account";
+      replace.onclick = () => {
+        rowsDirty = true;
+        localAccounts[i] = {...blankRow(a.role), replaceId: a.id};
+        renderRows();
+        box.querySelector('input.short[data-i="' + i + '"]').focus();
+        showMsg($("layoutMsg"), "Enter the replacement username and choose Connect account. The active drive stays in use until you apply the change.");
+      };
       const message = document.createElement("span");
       message.textContent = accountChecks.get(a.id) || "Connection unchecked";
       check.onclick = async () => {
@@ -715,21 +736,15 @@ function renderRows() {
         }
       };
       repair.onclick = () => {
-        $("accountSel").value = a.id;
-        $("realAccount").value = a.id;
-        render();
-        if (status.user && status.user.accountId === a.id) {
-          $("runReal").click();
-        } else {
-          $("loginSessionOnly").checked = false;
-          $("loginCard").scrollIntoView();
-          showMsg($("loginMsg"), "Sign in to this Telegram account to repair its connection.");
-        }
+        openAccountSignIn(a.id, false, i);
+        if (status.user?.accountId === a.id) replaceAccountKey(a.id);
       };
-      actions.append(check, repair, message);
+      actions.append(check, reconnect, repair, replace, message);
       row.appendChild(actions);
     }
+    if (loginRowIndex === i) row.appendChild(login);
   });
+  login.classList.toggle("hidden", !box.contains(login));
   box.querySelectorAll("input.short").forEach((el) => {
     el.oninput = () => { rowsDirty = true; localAccounts[+el.dataset.i].telegram_username = el.value.trim().replace(/^@+/, ""); };
     enterSubmits(el, $("saveLayout"));
@@ -740,9 +755,12 @@ function renderRows() {
   box.querySelectorAll("button[data-del]").forEach((el) => {
     el.onclick = () => {
       rowsDirty = true;
+      const account = localAccounts[+el.dataset.del];
+      loginRowIndex = -1;
       localAccounts.splice(+el.dataset.del, 1);
       if (localAccounts.length === 1) localAccounts[0].role = "split";
       renderRows();
+      if (account.id) showMsg($("layoutMsg"), "Retirement added to your edits. Save the draft, then preview and apply it.");
     };
   });
 }
@@ -754,7 +772,40 @@ $("addAcc").onclick = () => {
   renderRows();
 };
 
+function openAccountSignIn(accountId, sessionOnly, rowIndex) {
+  loginRowIndex = rowIndex;
+  renderRows();
+  render();
+  $("accountSel").value = accountId;
+  $("realAccount").value = accountId;
+  $("loginSessionOnly").checked = sessionOnly;
+  render();
+  $("phone").focus();
+  showMsg($("loginMsg"), sessionOnly ? "Sign in again to renew this account's session." : "Sign in to connect this storage account.");
+}
+
+async function replaceAccountKey(accountId) {
+  showMsg($("loginMsg"), "Creating and testing the connection for this account…");
+  const result = await api("/api/create-remote", {accountId});
+  const verified = result.ok && result.verified;
+  showMsg($("loginMsg"), verified ? "Connection repaired." : result.error || "Could not verify the connection.",
+    verified ? "ok" : "bad");
+}
+
+async function connectStorageAccount(index) {
+  const {telegram_username, role, replaceId} = localAccounts[index];
+  if (!telegram_username) return showMsg($("layoutMsg"), "Enter the Telegram username first.", "bad");
+  showMsg($("layoutMsg"), "Preparing Telegram sign-in. A new allowed user may require Teldrive to restart.");
+  const result = await api("/api/connect-account", {telegram_username, role, replaceId});
+  if (!result.ok) return showMsg($("layoutMsg"), result.error || "Could not start the connection.", "bad");
+  status.connectingAccount = result.account;
+  openAccountSignIn(result.account.id, false, index);
+}
+
 $("saveLayout").onclick = async () => {
+  if (localAccounts.some(a => !a.id)) {
+    return showMsg($("layoutMsg"), "Connect each new account before saving storage changes.", "bad");
+  }
   for (const a of localAccounts) {
     if (a.telegram_username && !/^[A-Za-z0-9_]{2,32}$/.test(a.telegram_username)) {
       return showMsg($("layoutMsg"), "Bad username: " + a.telegram_username + ". Use letters, numbers and _ only.", "bad");
@@ -810,7 +861,7 @@ function render() {
     ? "Telegram sign-in required for " + missingSessions.join(", ") + ". Sign in without creating an rclone connection."
     : "";
 
-  const accts = status.accounts || [];
+  const accts = [...(status.accounts || []), ...(status.connectingAccount ? [status.connectingAccount] : [])];
   const sel = $("accountSel");
   const cur = sel.value;
   sel.innerHTML = "";
@@ -956,7 +1007,7 @@ $("verifyCode").onclick = async () => {
   const r = await api("/api/login/code", { code });
   if (!r.ok) return showMsg($("loginMsg"), r.error || "Code failed.", "bad");
   $("code").value = "";
-  await refresh();
+  await refresh(!!r.accountConnected);
   if (r.needPassword) return showMsg($("loginMsg"), "Password needed. Enter the two-step password.", "ok");
   let text = "Logged in as " + (r.user && r.user.username ? r.user.username : "Telegram user") + ".";
   if (r.autoRemote) text += " Remote " + r.autoRemote + " created and tested.";
@@ -972,7 +1023,7 @@ $("verifyPw").onclick = async () => {
   const r = await api("/api/login/password", { password });
   $("password").value = "";
   if (!r.ok) return showMsg($("loginMsg"), r.error || "Password failed.", "bad");
-  await refresh();
+  await refresh(!!r.accountConnected);
   let text = "Logged in as " + (r.user && r.user.username ? r.user.username : "Telegram user") + ".";
   if (r.autoRemote) text += " Remote " + r.autoRemote + " created and tested.";
   else if (r.preservedRemote) text += " Existing rclone connection kept.";

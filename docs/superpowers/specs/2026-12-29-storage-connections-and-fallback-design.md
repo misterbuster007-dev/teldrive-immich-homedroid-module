@@ -1,0 +1,34 @@
+# Storage connections and Immich read fallback
+
+## Goal
+
+Connect, replace, and retire Telegram accounts through the wizard without leaving an old rclone key attached to a new account. Give each offloaded Immich original a stable local path and automatically serve a verified backup copy when its split drive cannot serve it.
+
+## Approaches
+
+- **Stable read mount (selected).** Provide a read-only filesystem path to Immich while the existing split mounts and rclone jobs handle storage. The reader chooses verified copies per file. This supports open files and video seeks, subject to a disposable Android compatibility test.
+- **Managed symlink switching.** A health check could repoint links after an outage. It reuses more code, but does not help an already open file and requires changing links on each outage and recovery. Keep the existing symlinks for rollback during migration.
+
+## Account workflow
+
+- Treat a Telegram storage account as one unit: verified account identity, managed session, managed key, remote/mount, and role. First connect the account; then include it in a proposed storage change. The wizard asks for credentials as part of Connect, without asking the user to save a layout to start sign-in.
+- The current Remove button deletes a row from the editor, and adding a new third row can reuse the old remote name. Repeating **Remove → Add** must never reuse the previous account's key. Row order is display only. Removing an unfinished entry discards it immediately. On a connected account, use **Retire account** and show whether it is still active, being retired, or retired. If the intent is to keep the role filled, offer **Replace account** from that same action.
+- **Connect account** signs in to Telegram, verifies the account identity, provisions and tests its rclone key, and saves the connection with its Split or Backup role. A failed sign-in, key creation, or check leaves the current layout active. One ready split is enough to complete first-run storage setup; backups are optional.
+- Show the connected identity and its role. **Reconnect** renews only that account's session and keeps its key. **Replace** stages the replacement with a distinct remote and verifies its identity before it can receive data. Keep the old remote usable during migration. Do not treat a matching row number or a successful listing as identity proof.
+- **Replace** and **Retire** show what will copy, how many files lack a readable source, and the proposed result. A new backup seeds from the splits, with an existing verified replica available for files missing from a split. A split replacement copies to a healthy destination from the old split or a verified backup. During normal replacement, preserve the current mapping until the replacement copy is verified. For a permanently lost account, allow retirement without access to it after explicit confirmation of the affected files and potential loss. Keep unresolved Immich records and non-secret location information so later recovery remains possible. After confirmed retirement, remove the managed mount, remote configuration, and account entry, and revoke the wizard-managed credentials where supported. Report any remote revocation that could not be completed. Preserve user-created keys for other clients and channel data unless specifically selected for deletion.
+- Preview is part of the action. Applying must be retryable after interruption. Recovery and planned changes reuse the existing copy, verification, and layout safeguards, with the wizard reporting progress and incomplete work.
+
+## Stable reads and replica verification
+
+- Keep Immich's library records and upload paths. For new offloads, publish the logical file and a verified primary before replacing the local original with a correctly labeled link to the stable mount. Never replace a local original before the Immich user can read its stable path.
+- Store one logical file entry per existing upload-relative path with its expected content identity and known locations. Use the existing copy catalog where possible. If there is no suitable persistent catalog, use one local transactional manifest with export/import for recovery. A backup is eligible only after matching the original through a content checksum or full byte verification; a filename, size, or directory listing alone is insufficient. Replaced or missing remote objects lose eligibility. Older files can be enrolled after verification.
+- Read the primary first. On missing data, I/O failure, or a bounded timeout, try another verified location at the requested offset. Handle video seeks and failures during an open stream without mixing versions. Try additional verified copies when present. If none are readable, report the affected file and the reason. Keep account health checks and retries bounded so an outage does not block unrelated reads.
+- A read fallback never promotes a backup, changes write placement, or retires a split. A missing Telegram session makes that split ineligible for new writes. Continue normal moves on healthy splits. If none are available, keep originals local and surface the outage. A retry already tied to an unavailable drive stays safe until the connection returns or retirement resolves the assignment. A permanent rebuild or role change requires approval through its preview.
+- An unavailable Teldrive server or database can make every location unavailable. This design does not add a separate server or another backup destination.
+
+## Delivery and tests
+
+1. Prove a disposable read-only mount works on the Xiaomi with the Immich app UID and SELinux context. Check real photo reads, video range reads, a bounded failure on one source, fallback while a file is open, and two failed sources. Try an existing supported mount approach before adding a filesystem dependency. If the mount cannot satisfy these checks, stop and review the design before changing live links.
+2. Wire existing mover and media copy paths to the stable read catalog. Cover interrupted writes, stale or incorrect replicas, two backup drives, concurrent reads, and original-file safety. Keep transfer settings and scheduled recovery backup behavior.
+3. Connect the wizard actions to staged credentials and the existing layout machinery. Exercise first setup, same-account reauth, key mismatch, planned replacement, sudden split loss, missing backup files, interrupted apply, and retry. A successful account listing with the wrong identity must fail.
+4. Test migration and recovery before any live rollout. Save a snapshot of old links and layout, migrate a disposable batch without changing its Immich database paths, and verify that rolling back restores the original links and their SELinux labels. Include the catalog in existing encrypted recovery backups. Old bundles retain their legacy link behavior until migrated. Test restore and rollback across reboot. Confirm the full plan before choosing a live rollout.

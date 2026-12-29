@@ -492,6 +492,9 @@ def config_exists():
 
 
 def find_account(acc_id):
+    connecting = STATE.get("connectingAccount")
+    if connecting and connecting["id"] == acc_id:
+        return connecting
     pending = load_accounts(layout_proposal()).get("accounts", [])
     for a in pending + load_accounts().get("accounts", []):
         if a.get("id") == acc_id:
@@ -656,6 +659,56 @@ def layout_proposal():
     return os.path.join(TD_STATE, "layout-pending.json")
 
 
+def begin_storage_connection(body):
+    with LAYOUT_REQUEST_LOCK:
+        if os.path.exists(layout_proposal() + ".applying"):
+            return 409, {"ok": False, "error": "Finish the current storage change first."}
+        username = (body.get("telegram_username") or "").strip().lstrip("@")
+        role = body.get("role")
+        if not USERNAME_RE.fullmatch(username) or role not in ("split", "backup"):
+            return 400, {"ok": False, "error": "Choose a Telegram username and storage role."}
+        active = load_accounts().get("accounts", [])
+        accounts = load_accounts(layout_proposal()).get("accounts", []) or active
+        replace_id = body.get("replaceId")
+        old = next((a for a in accounts if a["id"] == replace_id), None)
+        if replace_id and not old:
+            return 409, {"ok": False, "error": "Refresh the storage accounts and select the account to replace."}
+        if len(accounts) >= MAX_ACCOUNTS and not old:
+            return 409, {"ok": False, "error": "Replace or retire an account before connecting another."}
+        if any((a.get("telegram_username") or "").casefold() == username.casefold()
+               for a in accounts if a["id"] != replace_id):
+            return 409, {"ok": False, "error": "This Telegram account is already in the storage layout."}
+        if old and username.casefold() == (old.get("telegram_username") or "").casefold():
+            return 409, {"ok": False, "error": "Use Reconnect Telegram for the same account."}
+        if not any(a["role"] == "split" for a in accounts if a["id"] != replace_id) and role != "split":
+            return 400, {"ok": False, "error": "At least one account must have the split role."}
+        account_id = "account-" + uuid.uuid4().hex
+        account = {"id": account_id, "label": "Connect @" + username, "role": role,
+                   "telegram_username": username, "rclone_remote": "teldrive-" + account_id,
+                   "replaceId": replace_id}
+        names = [a["telegram_username"] for a in active + accounts if a.get("telegram_username")]
+        _, warning, _ = update_allowed_users(list(dict.fromkeys(names + [username])))
+        if warning:
+            return 409, {"ok": False, "error": warning}
+        STATE["connectingAccount"] = account
+        return 200, {"ok": True, "account": account}
+
+
+def finish_storage_connection(account):
+    with LAYOUT_REQUEST_LOCK:
+        current = load_accounts(layout_proposal()).get("accounts", []) or load_accounts().get("accounts", [])
+        replace_id = account.get("replaceId")
+        if replace_id and not any(a["id"] == replace_id for a in current):
+            return 409, {"ok": False, "error": "The account being replaced changed during sign-in."}
+        rows = [account if a["id"] == replace_id else a for a in current]
+        if not replace_id:
+            rows.append(account)
+        code, result = save_layout_draft({"accounts": rows})
+        if code == 200:
+            STATE.pop("connectingAccount", None)
+        return code, result
+
+
 def handle_save_layout(body):
     with LAYOUT_REQUEST_LOCK:
         return save_layout_draft(body)
@@ -673,12 +726,23 @@ def save_layout_draft(body):
     old = load_accounts()
     old_accs = old.get("accounts", [])
     old_by_id = {a.get("id"): a for a in old_accs}
+    staged = config_exists() and bool(old_accs)
+    draft = load_accounts(layout_proposal()).get("accounts", []) if staged else []
+    known_by_id = {a.get("id"): a for a in draft + old_accs}
+    connecting = STATE.get("connectingAccount")
+    if connecting:
+        known_by_id[connecting["id"]] = connecting
     if any(not isinstance(item, dict) or
            (item.get("id") and (not isinstance(item["id"], str) or
                                not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", item["id"])))
            for item in raw):
         return 400, {"ok": False, "error": "Invalid account identifier."}
-    used_ids = {item["id"] for item in raw if item.get("id")}
+    requested_ids = [item["id"] for item in raw if item.get("id")]
+    if len(set(requested_ids)) != len(requested_ids):
+        return 400, {"ok": False, "error": "A storage account appears more than once."}
+    if staged and any(acc_id not in known_by_id for acc_id in requested_ids):
+        return 409, {"ok": False, "error": "Refresh the storage accounts and try again."}
+    used_ids = set(requested_ids)
     accounts = []
     for i, item in enumerate(raw):
         if not isinstance(item, dict):
@@ -690,15 +754,16 @@ def save_layout_draft(body):
         if username and not USERNAME_RE.match(username):
             return 400, {"ok": False, "error": "Bad Telegram username: " + username}
         acc_id = item.get("id")
-        if not acc_id or acc_id in [a["id"] for a in accounts]:
-            acc_id = chr(97 + i) if i < 26 else "acc%d" % (i + 1)
+        if not acc_id:
+            acc_id = "account-" + uuid.uuid4().hex if staged else chr(97 + i)
             while acc_id in used_ids:
                 acc_id = acc_id + "x"
             used_ids.add(acc_id)
-        if not username and acc_id in old_by_id:
-            username = old_by_id[acc_id].get("telegram_username", "")
-        previous_username = old_by_id.get(acc_id, {}).get("telegram_username", "")
-        if config_exists() and previous_username and username.lower() != previous_username.lower():
+        previous = known_by_id.get(acc_id, {})
+        previous_username = previous.get("telegram_username", "")
+        if not username:
+            username = previous_username
+        if staged and previous_username and username.lower() != previous_username.lower():
             return 400, {"ok": False, "error": "Add the new Telegram account on a separate row to keep the current drive connected."}
         accounts.append({
             "id": acc_id,
@@ -706,7 +771,7 @@ def save_layout_draft(body):
             "role": role,
             "mount": "",
             "telegram_username": username,
-            "rclone_remote": "teldrive-" + acc_id,
+            "rclone_remote": previous.get("rclone_remote") or ("teldrive-" + acc_id),
         })
     if not any(a["role"] == "split" for a in accounts):
         return 400, {"ok": False, "error": "At least one account must have the split role."}
@@ -739,7 +804,6 @@ def save_layout_draft(body):
         "accounts": accounts,
         "backup": old.get("backup", {"enabled": False, "target_remote": "", "target_path": "", "schedule": "weekly"}),
     }
-    staged = config_exists() and bool(old_accs)
     if staged:
         os.makedirs(TD_STATE, exist_ok=True)
         save_accounts(data, layout_proposal())
@@ -775,6 +839,7 @@ def handle_status():
         "teldriveBin": teldrive_bin(),
         "layout": lay,
         "layoutPending": bool(pending.get("accounts")),
+        "connectingAccount": STATE.get("connectingAccount"),
         "layoutLabel": LAYOUTS.get(lay, {}).get("label", "Custom"),
         "moverSignInDrives": tg.mover_sign_in_drives(TD_STATE),
         "accounts": [
@@ -809,6 +874,8 @@ def handle_login_start(body):
     acc = find_account(body.get("accountId") or "")
     if not acc:
         return 400, {"ok": False, "error": "Unknown account."}
+    if acc is STATE.get("connectingAccount") and body.get("sessionOnly") is True:
+        return 400, {"ok": False, "error": "A new storage account needs its own rclone connection."}
     try:
         status, payload = http_json(
             "POST", "/v1/auth/telegram/start",
@@ -919,13 +986,31 @@ def refresh_me(auto_create=False, session_only=False):
         result["autoRemoteError"] = "Could not read the rclone configuration."
         return 200, result
     if config.has_section(remote):
-        result["preservedRemote"] = remote
+        issue = connection_identity_issue(acc)
+        if issue:
+            result["autoRemoteError"] = issue
+        elif acc is STATE.get("connectingAccount"):
+            finish_code, saved = finish_storage_connection(acc)
+            if finish_code == 200:
+                result["autoRemote"] = remote
+                result["accountConnected"] = True
+            else:
+                result["autoRemoteError"] = saved.get("error")
+        else:
+            result["preservedRemote"] = remote
         return 200, result
     username = payload.get("username")
     if username:
         save_username(account_id, username)
     code, provisioned = handle_create_remote({"accountId": account_id})
     if code == 200 and provisioned.get("ok") and provisioned.get("verified"):
+        if acc is STATE.get("connectingAccount"):
+            finish_code, saved = finish_storage_connection(acc)
+            if finish_code == 200:
+                result["accountConnected"] = True
+            else:
+                result["autoRemoteError"] = saved.get("error")
+                return 200, result
         result["autoRemote"] = provisioned.get("remote")
     else:
         result["autoRemoteError"] = provisioned.get("error") or "Could not verify the new rclone connection."
@@ -2167,6 +2252,10 @@ def start_layout_job(body):
             fingerprint = hashlib.sha256(f.read()).hexdigest()
     except FileNotFoundError:
         return 400, {"ok": False, "error": "Save a storage draft first."}
+    for account in load_accounts(proposal).get("accounts", []):
+        issue = connection_identity_issue(account)
+        if issue:
+            return 409, {"ok": False, "error": (account.get("label") or account["id"]) + ": " + issue}
     if not plan and not (APPLY_JOB.get("plan") and APPLY_JOB.get("fingerprint") == fingerprint
                          and proc is not None and proc.poll() == 0):
         return 409, {"ok": False, "error": "Preview this storage draft successfully before applying it."}
@@ -2448,10 +2537,34 @@ def _delete_keys_by_name(name):
         pass
 
 
+def connection_identity_issue(account):
+    remote = account.get("rclone_remote", "")
+    expected = account.get("telegram_username") or ""
+    if not expected:
+        return "Choose the Telegram username and connect this storage account."
+    config = configparser.ConfigParser(interpolation=None)
+    try:
+        config.read(RCLONE_CONF, encoding="utf-8")
+        key = config.get(remote, "api_key", fallback="")
+        if not key:
+            return "Connect this storage account first."
+        status, user = http_json("GET", "/v1/me", headers={"X-API-Key": key}, timeout=8)
+    except (OSError, ValueError, configparser.Error):
+        return "Could not verify the storage account connection."
+    if status != 200 or not isinstance(user, dict):
+        return "Could not verify the storage account connection. Sign in or repair it."
+    if (user.get("username") or "").casefold() != expected.casefold():
+        return "The connection belongs to a different Telegram account. Repair it before continuing."
+    return None
+
+
 def handle_check_connection(body):
     account = find_account(body.get("accountId"))
     if not account or not account.get("rclone_remote"):
         return 400, {"ok": False, "error": "Save this storage account first."}
+    issue = connection_identity_issue(account)
+    if issue:
+        return 200, {"ok": False, "error": issue}
     engine_path = backup_engine_path()
     if engine_path and runpy.run_path(engine_path)["drives_needing_sign_in"]([account["rclone_remote"]]):
         return 200, {"ok": False, "error": "Telegram sign-in required for " + account["rclone_remote"]
@@ -2728,6 +2841,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(403, {"ok": False, "error": "Manage remote access from the phone."})
                 with SETUP_LOCK:
                     code, payload = save_wizard_access(body)
+            elif path == "/api/connect-account":
+                code, payload = begin_storage_connection(body)
             elif path == "/api/layout":
                 code, payload = handle_save_layout(body)
             elif path == "/api/mover/settings":

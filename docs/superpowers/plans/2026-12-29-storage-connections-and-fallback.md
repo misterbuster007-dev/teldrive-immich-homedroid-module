@@ -1,0 +1,82 @@
+# Storage Connections and Immich Read Fallback Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox syntax for tracking.
+
+**Goal:** Give Immich one stable path per original, automatically read verified backup copies, and make storage account lifecycle actions safe and clear.
+
+**Architecture:** Keep the existing mover, rclone transfer jobs, Immich records, and layout apply machinery. Put a small read resolver behind a private local mount, with a durable catalog of verified locations. Stage account connections separately until identity and the proposed layout are verified.
+
+**Tech Stack:** Python standard library, SQLite, existing Android rclone/FUSE, Magisk, wizard HTML/JavaScript, Homedroid Immich.
+
+**Spec:** [Approved design](../specs/2026-12-29-storage-connections-and-fallback-design.md)
+
+## Global Constraints
+
+- The live Xiaomi now serves another user. The approved device probe uses disposable local files in a private mount namespace. Do not mount inside the live library, stop services, write to Telegram, change credentials, or deploy as part of this test.
+- Skip a split with a missing session before submitting writes. Continue on healthy splits. With none available, preserve the phone originals. Read fallback does not make a backup eligible for writes.
+- Keep existing Immich database paths, copy schedules, and recovery schedules. Preserve the old links and layout for rollback until migration is verified.
+- A replica must have a matching content identity. Names, file sizes, and successful listings alone cannot establish that. No automatic permanence, promotion, or account retirement.
+- Preserve existing account keys on same-account reauth. A new account gets a new identity and remote, including when it occupies a previously used row number.
+
+## Review Focus
+
+- A live primary disconnects mid-video. Task 1 tests range offsets and an already-open file.
+- A same-name, same-size replica has different bytes. Task 2 tests rejection.
+- The only split with a journaled pending upload loses its session. Task 3 tests preservation and safe reassignment after retirement.
+- A replacement login succeeds but its retained key belongs to a different account. Task 4 tests refusal before Apply.
+- A restore is interrupted while links and catalog state are being installed. Task 5 tests reopening the library with the original links.
+
+### Task 1: Prove the stable path on the Xiaomi with dummy files
+
+**Probe result:** The installed rclone mounted a loopback dummy source in a private Xiaomi mount namespace. A full file read passed as the Immich UID. An uncached range read on the same open file switched to the verified backup after the primary was disabled. With both sources disabled, the read failed and did not use an incorrect same-size copy. The scratch SELinux impersonation was blocked, so actual Immich photo and video reads remain unverified. No live library paths were used.
+
+**Files:** Create an isolated fixture at `tests/storage/test_stable_read_probe.py`. Use the installed rclone and fusermount3 without modifying the module.
+
+**Interfaces:** `stable_path/<relative path>` is readable by the Immich UID. The disposable range server supports listing, HEAD and GET with byte ranges over loopback. It accepts primary and backup fixture sources and a fault switch for each.
+
+- [ ] On the PC, build fixtures for two identical byte streams, a truncated stream, and an unavailable source. Assert that reading at offsets 0, middle, and EOF returns the expected bytes and that a remote error never appears as EOF.
+- [ ] Run the fixture against the existing direct split-path behavior and confirm no alternate source can be read after loss of the primary.
+- [ ] Try the existing rclone HTTP mount against a minimal loopback range server in a private mount namespace. Use a uniquely named scratch tree outside Immich storage. The server selects a matching fixture source before returning bytes. Use bounded reads and limit the test to dummy files.
+- [ ] Test on Xiaomi with a dummy image and seekable video as the Immich UID. Verify SELinux and mount visibility for Immich's process namespace, or record any identity or namespace gap. Hold an open file descriptor, fault the primary, and check the next uncached read. Also check video seeks, a timeout, two unavailable copies, and unaffected files. Dump aggregate diagnostics only. Remove the scratch tree and stop only the test processes.
+- [ ] Record the result in the job log. A pass requires fallback through the same mounted path with correct bytes. If rclone caching, Android permissions, or a mid-read failure prevents this, stop before integrating and document the failing case. Do not treat a successful root read or cached read as a pass.
+
+### Task 2: Catalog verified copies and expose stable reads
+
+**Files:** Create `teldrive-module-zip/media_read_catalog.py` and `teldrive-module-zip/media_read_server.py` after Task 1 selects the mount technique. Modify `teldrive-module-zip/teldrive-immich.sh`, `service.sh`, and `customize.sh` as required for the new service and ZIP contents.
+
+**Interfaces:** `VerifiedLocation` contains account ID, remote path, and verified object identity. `put_primary(relative_path, content_identity, location)` publishes the primary. `put_replica(relative_path, content_identity, location)` rejects a different identity. `read_range(relative_path, offset, length)` returns bytes from verified locations or raises a bounded read error.
+
+- [ ] Add tests for a same-size mismatch, stale version identity, primary failure after open, two backup locations with only one readable, concurrent reads, and both sources missing. Assert returned ranges are identical to the expected bytes.
+- [ ] Implement a transactional catalog behind those operations. Use a strong hash of the original and a remote version or equivalent evidence to detect replacements. Verify full bytes when the backend cannot supply comparable hashes. Keep verification outside the read fast path.
+- [ ] Wire the proven mount and start/stop it in the module with a dedicated scratch/cache path. Fail startup if the stable path would resolve to an ordinary empty directory. Confirm a fresh start and restart with a disposable catalog.
+
+### Task 3: Integrate mover, copy verification, and outage handling
+
+**Files:** Modify `teldrive-module-zip/immich-teldrive-mover.py`, `rclone_mount.py`, and `immich-teldrive-orphan-sweep.sh`.
+
+**Interfaces:** The mover calls Task 2 to publish the primary before linking and publishes replicas after verification. The sweeper consults catalogued remote paths and existing upload links. Existing symlink handling remains usable until migration.
+
+- [ ] Test an expired/missing-session split next to a healthy one. Assert no write is sent to the ineligible split and healthy writes continue. With no eligible splits, assert all originals remain. On confirmed retirement, test reassigning a local journaled original to a healthy split without removing the original before verification.
+- [ ] Verify and register the primary's content identity, then atomically replace the local original with a labeled link to the stable mount after the Immich user can read it. Continue to accept legacy links.
+- [ ] Keep existing backup copy jobs and record a replica only after it matches. Confirm a failed or partial copy cannot serve reads. Verify the orphan sweep protects files referenced through the stable mount, including files with an unavailable primary.
+
+### Task 4: Connect, replace, and retire in the wizard
+
+**Files:** Modify `teldrive-module-zip/wizard-server.py`, `wizard.html`, and `layout-apply.py`.
+
+**Interfaces:** A staged connection binds the app account ID, verified Telegram user ID, role, and remote ID. Apply consumes a verified staged connection and a preview. The current connection stays usable while a replacement is prepared.
+
+- [ ] Test first-run Connect with one split, same-account Reconnect retaining its key, a successful login with a stale wrong-owner key, and Remove followed by Add in the same row. Assert wrong-owner Apply is refused and the previous active layout survives.
+- [ ] Wrap existing login and key creation in Connect and Reconnect actions. Use a new remote on Replace. Ensure verified ownership is checked again before Apply.
+- [ ] Use the current layout preview/copy/apply machinery for Replace and Retire. Show source, destination, recoverable and missing counts, and progress. Test a retry after interruption and a failed replacement with an intact old mapping.
+- [ ] Test permanently lost split retirement without its session. Require explicit acknowledgement of missing files, preserve their Immich records, retain their known locations, and resolve or keep safe any pending local originals. Verify the replacement backup seeds from healthy splits and verified replicas.
+
+### Task 5: Migration, encrypted recovery, and rollback
+
+**Files:** Modify `teldrive-module-zip/backup-engine.py` and `layout-apply.py`. Use the existing recovery bundle and installer.
+
+**Interfaces:** The encrypted config bundle carries the catalog snapshot together with the symlink manifest. Older bundles without a catalog retain direct split links. Migration snapshots the old links and catalog before switching.
+
+- [ ] Test legacy links/bundles, partial stable link conversion, and interruption between catalog and link updates. Assert rollback can restore the old mapping and destination SELinux labels without changing Immich paths.
+- [ ] Wire catalog export/import and staged migration. Activate links only after the stable path is readable by the Immich UID. Verify retry and rollback across reboot on dummy files.
+- [ ] Build and test the exact ZIP in isolation. Record the Android test, source and ZIP hash, rollback steps, and the behavior of a read when all accounts or Teldrive are unavailable. Live migration and release require a separate rollout decision after reviewing the isolated results.
