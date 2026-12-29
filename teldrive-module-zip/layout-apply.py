@@ -36,6 +36,8 @@ import time
 
 from rclone_mount import verify_mounted_file
 from storage_retirement import cleanup_retired_accounts, retirement_records
+from media_read_catalog import CatalogError, MediaCatalog, version_for_stat
+from media_read_mount import STABLE_NAME
 
 TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
 
@@ -202,11 +204,80 @@ def rejigger_links():
             if len(parts) != 2:
                 continue
             mount = parts[0]
+            if mount == STABLE_NAME:
+                yield p, mount, parts[1]
+                continue
             marker = "/" + mount + "/" + REMOTE_PATH + "/"
             if marker not in ("/" + rest):
                 continue
             rel = rest.split("/" + REMOTE_PATH + "/", 1)[1]
             yield p, mount, rel
+
+
+def reconcile_stable_links(paths, old_splits, splits, backups, known_missing, approved_missing):
+    remaining = {a["id"]: a for a in splits + backups}
+    retired = {a["id"] for a in old_splits if a["id"] not in remaining or remaining[a["id"]]["role"] != "split"}
+    if not paths or not retired:
+        return 0, {}
+    catalog_path = os.path.join(STATE_DIR, "media-catalog.sqlite")
+    if not os.path.isfile(catalog_path):
+        log("BLOCKED: the stable media catalog is missing. Restore it before retiring a split.")
+        return 1, {}
+    catalog = MediaCatalog(catalog_path)
+    split_by_id = {a["id"]: a for a in splits}
+    readable_remotes = {a["rclone_remote"] for a in old_splits + splits + backups}
+    failed, missing = 0, {}
+    for rel in sorted(set(paths)):
+        file = catalog.get_file(rel)
+        locations = catalog.locations(rel)
+        if not file or not locations:
+            if known_missing.get(rel) == STABLE_NAME:
+                continue
+            log("BLOCKED: stable original has no verified locations: " + rel)
+            failed += 1
+            continue
+        if not any(loc["account"] in retired and loc["kind"] == "primary" for loc in locations):
+            continue
+        sources = [loc for loc in locations if loc["remote"] in readable_remotes
+                   and remote_ok(loc["remote"]) and remote_path_exists(loc["remote"], REMOTE_PATH + "/" + loc["relpath"])]
+        if not sources:
+            if PLAN:
+                log("RETIREMENT_MISSING " + json.dumps(rel))
+            elif rel in approved_missing:
+                missing[rel] = STABLE_NAME
+                log("Retired without a readable copy: " + rel)
+            else:
+                log("BLOCKED: stable original has no readable copy: " + rel)
+                failed += 1
+            continue
+        existing = next((loc for loc in sources if loc["account"] in split_by_id
+                         and loc["remote"] == split_by_id[loc["account"]]["rclone_remote"]), None)
+        targets = sorted(splits, key=lambda a: a["id"])
+        index = int.from_bytes(hashlib.sha256(os.fsencode(rel)).digest()[:8], "big")
+        target = split_by_id[existing["account"]] if existing else targets[index % len(targets)]
+        target_rel = existing["relpath"] if existing else rel
+        if PLAN:
+            log(f"Stable original {rel}: verify on {target['id']}, keeping its Immich path")
+            continue
+        source = sources[0]
+        src_path = f"{source['remote']}:{REMOTE_PATH}/{source['relpath']}"
+        dst_path = f"{target['rclone_remote']}:{REMOTE_PATH}/{target_rel}"
+        try:
+            if not existing and rclone(["copyto", src_path, dst_path, "--immutable", "--checksum"]).returncode:
+                raise OSError("copy failed")
+            result = rclone(["hashsum", "SHA-256", dst_path, "--download"])
+            hashes = result.stdout.split()
+            if result.returncode or not hashes or hashes[0].lower() != file["sha256"]:
+                raise OSError("destination content does not match")
+            mount = os.path.join(STORAGE, target["mount"])
+            path = os.path.join(mount, REMOTE_PATH, target_rel)
+            verify_mounted_file(RCLONE, mount, path, file["size"])
+            catalog.put_primary(rel, file["sha256"], file["size"], target["id"],
+                                target["rclone_remote"], target_rel, version_for_stat(os.stat(path)))
+        except (OSError, CatalogError, subprocess.SubprocessError) as error:
+            log(f"BLOCKED: could not secure stable original {rel}: {error}")
+            failed += 1
+    return failed, missing
 
 
 def set_link(link_path, target_abs):
@@ -281,7 +352,7 @@ def main():
 
     # Snapshot of symlinks before changes.
     links = list(rejigger_links())
-    todo = [(p, m, rel) for (p, m, rel) in links if m not in split_mounts]
+    todo = [(p, m, rel) for (p, m, rel) in links if m not in split_mounts and m != STABLE_NAME]
     log("links=%d, need re-point=%d, splits=%s, backups=%s"
         % (len(links), len(todo), [a["id"] for a in splits], [a["id"] for a in backups]))
 
@@ -291,7 +362,9 @@ def main():
     known_missing = load(MISSING_ORIGINALS)
     approved_path = os.environ.get("TD_LAYOUT_CONFIRM_MISSING")
     approved_missing = set(load(approved_path).get("files", [])) if approved_path else set()
-    newly_missing = {}
+    stable_paths = [rel for _, mount, rel in links if mount == STABLE_NAME]
+    failed, newly_missing = reconcile_stable_links(stable_paths, old_splits, splits, backups,
+                                                   known_missing, approved_missing)
     for link_path, mount, rel in todo:
         old = old_by_mount.get(mount)
         if not old:

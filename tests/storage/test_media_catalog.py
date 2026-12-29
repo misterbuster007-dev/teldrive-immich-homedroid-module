@@ -121,6 +121,27 @@ class MediaCatalogTest(unittest.TestCase):
         self.assertIn("acc-a", message)
         self.assertIn("acc-b", message)
 
+    def test_hung_primary_does_not_consume_backup_read_budget(self):
+        self.add_primary()
+        self.add_replica("acc-b", self.root_b)
+        service = self.service(timeout=0.25)
+        original = service._read_location
+        entered = threading.Event()
+        release = threading.Event()
+        def held_read(path, location, offset, length):
+            if location["account"] == "acc-a":
+                entered.set()
+                release.wait(2)
+            return original(path, location, offset, length)
+        service._read_location = held_read
+        started = time.monotonic()
+        try:
+            self.assertEqual(service.read_range("u/f.bin", 250_000, 10), self.data[250_000:250_010])
+            self.assertTrue(entered.is_set())
+            self.assertLess(time.monotonic() - started, 0.6)
+        finally:
+            release.set()
+
     def test_concurrent_reads_return_identical_ranges(self):
         self.add_primary()
         self.add_replica("acc-b", self.root_b)
@@ -210,10 +231,8 @@ class MediaCatalogTest(unittest.TestCase):
             self.assertEqual(body, self.data[100:200])
 
             (self.root_b / rel).unlink()
-            try:
-                request("GET", "/u/f.bin", {"Range": "bytes=1-2"})
-            except (http.client.IncompleteRead, ConnectionError):
-                pass
+            status, _headers, _body = request("GET", "/u/f.bin", {"Range": "bytes=1-2"})
+            self.assertEqual(status, 503)
 
             status, _headers, _body = request("GET", "/u/missing.bin")
             self.assertEqual(status, 404)
@@ -223,6 +242,19 @@ class MediaCatalogTest(unittest.TestCase):
 
 
 class StableMountTest(unittest.TestCase):
+    def test_existing_mount_with_old_server_port_is_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = media_read_mount.StableManager(str(root), str(root), str(root), str(root / "accounts"))
+            (root / "media-read-mounted-port").write_text("1234")
+            with mock.patch.object(media_read_mount, "is_rclone_mount", side_effect=[True, False, True]), \
+                    mock.patch.object(media_read_mount, "_stop_mount") as stop, \
+                    mock.patch.object(media_read_mount.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+                manager._ensure_stable_mount(5678)
+            stop.assert_called_once_with(str(root / media_read_mount.STABLE_NAME))
+            self.assertIn("http://127.0.0.1:5678/", run.call_args.args[0])
+            self.assertEqual((root / "media-read-mounted-port").read_text(), "5678")
+
     def test_build_roots_maps_splits_and_backups(self):
         accounts = {"accounts": [
             {"id": "a", "role": "split", "mount": "teldrive-a", "rclone_remote": "teldrive-a"},

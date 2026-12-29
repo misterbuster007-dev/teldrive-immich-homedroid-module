@@ -113,8 +113,11 @@ def _read_pid(path):
     try:
         with open(path, encoding="utf-8") as handle:
             pid = int(handle.read().strip())
-        os.kill(pid, 0)
-        return pid
+        if pid > 1:
+            with open(f"/proc/{pid}/cmdline", "rb") as handle:
+                args = handle.read().split(b"\0")
+            if any(os.path.basename(arg) == b"media_read_server.py" for arg in args):
+                return pid
     except (OSError, ValueError):
         return None
 
@@ -247,8 +250,18 @@ class StableManager:
 
     def _ensure_stable_mount(self, port):
         path = stable_dir(self.storage)
+        port_marker = os.path.join(self.state, "media-read-mounted-port")
         if is_rclone_mount(path):
-            return
+            try:
+                with open(port_marker, encoding="utf-8") as handle:
+                    old_port = handle.read().strip()
+            except OSError:
+                old_port = ""
+            if old_port == str(port):
+                return
+            _stop_mount(path)
+            if is_rclone_mount(path):
+                raise RuntimeError("The stable mount still points to an old read server")
         if os.path.islink(path):
             raise RuntimeError("The stable path is a link, not a directory")
         os.makedirs(path, exist_ok=True)
@@ -281,6 +294,8 @@ class StableManager:
             raise RuntimeError("The stable rclone mount did not start")
         for _ in range(100):
             if is_rclone_mount(path):
+                with open(port_marker, "w", encoding="utf-8") as handle:
+                    handle.write(str(port))
                 return
             time.sleep(0.1)
         raise RuntimeError("The stable path is not an rclone mount")
@@ -322,7 +337,7 @@ class StableManager:
         pid = _read_pid(self.pid_file)
         if pid:
             self._kill_pid(pid)
-        for name in ("media-read-server.pid", "media-read-port", "media-read-roots.digest"):
+        for name in ("media-read-server.pid", "media-read-port", "media-read-roots.digest", "media-read-mounted-port"):
             try:
                 os.unlink(os.path.join(self.state, name))
             except OSError:

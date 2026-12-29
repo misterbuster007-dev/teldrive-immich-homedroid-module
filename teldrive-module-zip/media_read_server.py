@@ -113,6 +113,12 @@ class MediaRangeHandler(http.server.BaseHTTPRequestHandler):
         }
         if partial:
             headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        try:
+            first = self.service.read_range(rel, start, min(CHUNK, length)) if send_body and length else b""
+        except ReadError as error:
+            self._report(f"read failed path={rel} offset={start}: {error}")
+            self._send_bytes(503, b"No verified copy is currently readable\n")
+            return
         self.send_response(206 if partial else 200)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Content-Length", str(length))
@@ -121,16 +127,8 @@ class MediaRangeHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         if not send_body or length == 0:
             return
-        try:
-            # Read the first chunk before the headers are committed to the stream.
-            offset = start
-            remaining = length
-            first = self.service.read_range(rel, offset, min(CHUNK, remaining))
-        except ReadError as error:
-            self._report(f"read failed path={rel} offset={start}: {error}")
-            # The 200/206 headers are already queued; close without a full body.
-            self.close_connection = True
-            return
+        offset = start
+        remaining = length
         try:
             self.wfile.write(first)
             offset += len(first)
@@ -226,6 +224,7 @@ def main():
         server.serve_forever(poll_interval=0.5)
     finally:
         server.server_close()
+        server.service.close()
 
 
 if __name__ == "__main__":

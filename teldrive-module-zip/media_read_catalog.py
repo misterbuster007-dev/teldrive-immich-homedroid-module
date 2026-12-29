@@ -8,7 +8,10 @@ matches the original. A location becomes stale when its file version changes.
 import os
 import re
 import sqlite3
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as ReadTimeout
+from contextlib import contextmanager
 
 SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 ACCOUNT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -66,10 +69,15 @@ class MediaCatalog:
                 );
             """)
 
+    @contextmanager
     def _connect(self):
         conn = sqlite3.connect(self.path, timeout=15)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _validate_identity(self, sha256, size):
         if not isinstance(sha256, str) or not SHA256_RE.fullmatch(sha256):
@@ -247,6 +255,12 @@ class MediaReadService:
         self.catalog = catalog
         self.roots = dict(roots)
         self.timeout = timeout
+        self._workers = {account: ThreadPoolExecutor(max_workers=4) for account in self.roots}
+        self._slots = {account: threading.BoundedSemaphore(4) for account in self.roots}
+
+    def close(self):
+        for executor in self._workers.values():
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def _path_for(self, location):
         if location["account"] not in self.roots or not self.roots[location["account"]]:
@@ -294,13 +308,29 @@ class MediaReadService:
             raise ReadError("No verified copy readable: " + path)
         reasons = []
         deadline = time.monotonic() + self.timeout
-        for location in locations:
+        for index, location in enumerate(locations):
             name = location["account"]
-            if time.monotonic() > deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 reasons.append(f"{name}: timeout")
                 break
+            slots = self._slots.get(name)
+            if slots is None or not slots.acquire(blocking=False):
+                reasons.append(f"{name}: unavailable or busy")
+                continue
+            # A hung FUSE request cannot consume the time or workers reserved for
+            # a different account. Its slot is retained until the syscall exits.
             try:
-                return self._read_location(path, location, offset, length)
+                future = self._workers[name].submit(self._read_location, path, location, offset, length)
+            except RuntimeError:
+                slots.release()
+                reasons.append(f"{name}: reader stopped")
+                continue
+            future.add_done_callback(lambda _, reservation=slots: reservation.release())
+            try:
+                return future.result(timeout=remaining / (len(locations) - index))
+            except ReadTimeout:
+                reasons.append(f"{name}: timeout")
             except (OSError, CatalogError, ValueError) as error:
                 reasons.append(f"{name}: {error}")
         raise ReadError("No verified copy readable: " + path + " (" + "; ".join(reasons) + ")")

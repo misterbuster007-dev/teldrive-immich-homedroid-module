@@ -30,6 +30,10 @@
 
 **Probe result:** The installed rclone mounted a loopback dummy source in a private Xiaomi mount namespace. A full file read passed as the Immich UID. An uncached range read on the same open file switched to the verified backup after the primary was disabled. With both sources disabled, the read failed and did not use an incorrect same-size copy. The scratch SELinux impersonation was blocked, so actual Immich photo and video reads remain unverified. No live library paths were used.
 
+**Immich video probe:** The candidate's range server and catalog ran on the Xiaomi in the Immich API mount namespace with two local copies of one generated 25-second clip. Only the disposable user's uploaded video was linked to the test mount. Original playback worked with the dummy primary disabled, and seeking from about 5 seconds to 13 seconds let playback continue past 17 seconds. The phone recorded 75 reads from the verified backup and 77 earlier primary reads. The test video went to Trash, the dummy mount and scratch files were removed, and the production stable mount and existing library links were kept out of the test.
+
+**Review fixes:** Reconnect the stable mount after the loopback server port changes. Give each source a bounded read budget and reserve worker capacity separately for each account. Include stable-path originals in retirement previews and verify replacement bytes before publishing the replacement location.
+
 **Files:** Create an isolated fixture at `tests/storage/test_stable_read_probe.py`. Use the installed rclone and fusermount3 without modifying the module.
 
 **Interfaces:** `stable_path/<relative path>` is readable by the Immich UID. The disposable range server supports listing, HEAD and GET with byte ranges over loopback. It accepts primary and backup fixture sources and a fault switch for each.
