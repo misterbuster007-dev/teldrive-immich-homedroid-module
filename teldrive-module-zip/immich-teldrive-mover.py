@@ -136,12 +136,24 @@ def _file_version(st):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
+MOVE_TIMEOUT_MIN = 600
+MOVE_TIMEOUT_MAX = 4 * 3600
+MOVE_MIN_BYTES_PER_SECOND = 1024 * 1024
+
+
+def move_timeout(size):
+    """Give each upload a limit: at least 1 MiB/s, plus start-up time."""
+    seconds = MOVE_TIMEOUT_MIN + size // MOVE_MIN_BYTES_PER_SECOND
+    return max(MOVE_TIMEOUT_MIN, min(seconds, MOVE_TIMEOUT_MAX))
+
+
 def move_verified(src, relative, mount, remote, original):
     """Keep the original until rclone committed it and Immich can reach its mount."""
     remote_path = f"{remote}:immich/upload/{relative}"
     runner = [RCLONE, "--config", RCONF]
     subprocess.run(runner + ["copyto", "--immutable", "--checksum", src, remote_path],
-                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   timeout=move_timeout(original.st_size))
     output = subprocess.check_output(runner + ["lsjson", "--stat", remote_path],
                                      stderr=subprocess.DEVNULL, timeout=25)
     if json.loads(output).get("Size") != original.st_size:
