@@ -1037,6 +1037,13 @@ def _local_version():
     return "?"
 
 
+def main_menu_text():
+    label = "Teldrive module " + _local_version()
+    if not _is_unlocked():
+        label += "\nUnlock the phone to finish startup."
+    return label
+
+
 def _update_check():
     import urllib.request as _u
     req = _u.Request(REPO_API, headers={"User-Agent": "teldrive-module"})
@@ -1703,7 +1710,7 @@ def handle_command(chat_id, text, message_id):
         return
 
     if cmd == "/start" or cmd == "/help":
-        tg.menu_message(help_text(), reply_markup=tg.main_menu())
+        tg.menu_message(main_menu_text() + "\n\n" + help_text(), reply_markup=tg.main_menu())
         return
 
     if cmd == "/updatenow":
@@ -1986,7 +1993,7 @@ def handle_callback(chat_id, cb):
         set_confirm("bkp_restore")
         show(mid, "Reply /backuprestore within 60 seconds to restore the latest backup. This overwrites the database.", backup_menu())
     elif data == "menu":
-        show(mid, "Menu", tg.main_menu())
+        show(mid, main_menu_text(), tg.main_menu())
     elif data == "digest":
         show(mid, digest_text(), digest_menu())
     elif data == "sendlog":

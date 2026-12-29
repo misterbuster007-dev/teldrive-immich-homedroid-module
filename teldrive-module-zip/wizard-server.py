@@ -1774,25 +1774,27 @@ def decrypt_bootstrap_bytes(blob, password):
     return _xor_stream_backup(cipher, key, nonce)
 
 def read_restore_bootstrap(body):
-    boot = body.get("bootstrap")
-    if isinstance(body.get("bootstrapEnc"), str):
-        try:
-            raw = base64.b64decode(body.get("bootstrapEnc"))
-        except Exception:
-            return 400, {"ok": False, "error": "Bad encrypted bootstrap data."}
-        pw = str(body.get("password") or "").strip()
-        try:
-            dec = decrypt_bootstrap_bytes(raw, pw)
-        except Exception as e:
-            return 400, {"ok": False, "error": str(e)}
-        try:
-            boot = json.loads(dec.decode("utf-8"))
-        except Exception:
-            return 400, {"ok": False, "error": "Decrypted file is not valid JSON."}
-    if not isinstance(boot, dict):
-        return 400, {"ok": False, "error": "Upload a bootstrap JSON file."}
-    if boot.get("format") != "teldrive-backup-bootstrap/1":
-        return 400, {"ok": False, "error": "Not a Teldrive bootstrap file."}
+    unsupported = {"ok": False, "error": "Unsupported file. Choose an encrypted Teldrive recovery file (.enc)."}
+    encoded = body.get("bootstrapEnc")
+    if not isinstance(encoded, str):
+        return 400, unsupported
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return 400, unsupported
+    if len(raw) < 52 or not raw.startswith(BOOTSTRAP_MAGIC):
+        return 400, unsupported
+    password = str(body.get("password") or "").strip()
+    if not password:
+        return 400, {"ok": False, "error": "Enter the backup password."}
+    try:
+        boot = json.loads(decrypt_bootstrap_bytes(raw, password).decode("utf-8"))
+    except json.JSONDecodeError:
+        return 400, unsupported
+    except ValueError:
+        return 400, {"ok": False, "error": "Wrong backup password or damaged recovery file."}
+    if not isinstance(boot, dict) or boot.get("format") != "teldrive-backup-bootstrap/1":
+        return 400, unsupported
     return 200, boot
 
 

@@ -182,7 +182,7 @@
         </select>
       </label>
       <div id="frBootstrapUpload">
-        <label class="field">Bootstrap file <input id="frBootFile" type="file" accept=".json,.enc,application/json" /></label>
+        <label class="field">Recovery file <input id="frBootFile" type="file" accept=".enc" /></label>
       </div>
       <div id="frBootstrapSaved" class="hidden">
         <label class="field">Backup run <select id="frBootDate"><option value="">Latest</option></select></label>
@@ -1475,19 +1475,18 @@ $("frInspectBoot").onclick = async () => {
     body = { bootstrapEnc: downloaded.bootstrapEnc, password };
   } else {
     const file = $("frBootFile").files[0];
-    if (!file) return showMsg($("frRestoreMsg"), "Select the bootstrap file first.", "bad");
-    let boot = null;
-    try { boot = JSON.parse(await file.text()); } catch {}
-    if (boot) body = { bootstrap: boot };
-    else {
-      if (!password) return showMsg($("frRestoreMsg"), "Enter the bootstrap password.", "bad");
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      let raw = "";
-      for (let offset = 0; offset < bytes.length; offset += 16384) {
-        raw += String.fromCharCode(...bytes.subarray(offset, offset + 16384));
-      }
-      body = { bootstrapEnc: btoa(raw), password };
+    if (!file) return showMsg($("frRestoreMsg"), "Select the encrypted recovery file first.", "bad");
+    const header = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+    if (file.size < 52 || String.fromCharCode(...header) !== "TDB1") {
+      return showMsg($("frRestoreMsg"), "Unsupported file. Choose an encrypted Teldrive recovery file (.enc).", "bad");
     }
+    if (!password) return showMsg($("frRestoreMsg"), "Enter the backup password.", "bad");
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let raw = "";
+    for (let offset = 0; offset < bytes.length; offset += 16384) {
+      raw += String.fromCharCode(...bytes.subarray(offset, offset + 16384));
+    }
+    body = { bootstrapEnc: btoa(raw), password };
   }
   const result = await api("/api/backup/inspect", body);
   if (!result.ok) return showMsg($("frRestoreMsg"), result.error || "Could not read the backup.", "bad");
