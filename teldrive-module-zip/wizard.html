@@ -185,7 +185,7 @@
         <label class="field">Bootstrap file <input id="frBootFile" type="file" accept=".json,.enc,application/json" /></label>
       </div>
       <div id="frBootstrapSaved" class="hidden">
-        <label class="field">Backup date <select id="frBootDate"><option value="">Latest</option></select></label>
+        <label class="field">Backup run <select id="frBootDate"><option value="">Latest</option></select></label>
         <a id="frSavedDownload" href="/api/backup/bootstrap">Download selected recovery file</a>
       </div>
       <div id="frBootstrapBot" class="hidden">
@@ -309,7 +309,10 @@
       <p>Zero removes local bundles after an off-phone recovery copy has been verified.</p>
       <label><input id="bkpGenerated" type="checkbox" /> Also copy thumbnails and generated videos to backup drives</label>
     </details>
-    <div id="bkpDests" class="row"></div>
+    <table>
+      <thead><tr><th scope="col">Destination</th><th scope="col">Recovery file</th><th scope="col">Backup bundle</th></tr></thead>
+      <tbody id="bkpDests"></tbody>
+    </table>
     <div class="row">
       <label>Online Postgres URL (optional) <input id="bkpOnlineUrl" type="text" placeholder="postgres://user:pass@host:5432/db" style="width:100%" /></label>
     </div>
@@ -319,13 +322,13 @@
     </div>
     <div class="row">
       <button id="bkpSave" class="primary">Save backup settings</button>
-      <button id="bkpRun">Back up now</button>
+      <button id="bkpRun">Save and back up now</button>
       <button id="bkpDownload" class="secondary">Download bootstrap file</button>
     </div>
     <div id="bkpMsg" class="msg"></div>
     <pre id="bkpOut" class="hidden"></pre>
     <div class="box">
-      <button id="bkpOpenRestore">Open restore</button>
+      <button id="bkpOpenRestore" class="primary">Restore from backup</button>
       <div id="bkpRestoreHost"></div>
     </div>
   </section>
@@ -942,17 +945,27 @@ async function loadBackups() {
   $("bkpImmich").checked = cfg.immich !== false;
   $("bkpOnlineUrl").value = cfg.online_db_url || "";
   const sel = cfg.destinations || ["bot"];
+  const recovery = cfg.recovery_destinations ?? sel;
   const box = $("bkpDests");
-  box.innerHTML = "";
+  box.replaceChildren();
   bkpDestList.forEach((d) => {
-    const lab = document.createElement("label");
-    const cb = document.createElement("input");
-    cb.type = "checkbox";
-    cb.value = d.id;
-    cb.checked = sel.indexOf(d.id) !== -1;
-    lab.appendChild(cb);
-    lab.appendChild(document.createTextNode(" " + d.label));
-    box.appendChild(lab);
+    const row = box.insertRow();
+    const name = document.createElement("th");
+    name.scope = "row";
+    name.textContent = d.label;
+    row.append(name);
+    for (const [field, label, selected] of [
+      ["recovery_destinations", "Recovery file", recovery],
+      ["destinations", "Backup bundle", sel],
+    ]) {
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.name = field;
+      cb.value = d.id;
+      cb.checked = selected.includes(d.id);
+      cb.setAttribute("aria-label", d.label + " " + label);
+      row.insertCell().append(cb);
+    }
   });
   const st = r.status || {};
   const mediaState = $("bkpMediaState");
@@ -976,21 +989,26 @@ async function loadBackups() {
   }
 }
 function bkpCollect() {
-  const dests = [];
-  $("bkpDests").querySelectorAll("input:checked").forEach((c) => dests.push(c.value));
+  const selected = field => Array.from(
+    $("bkpDests").querySelectorAll('input[name="' + field + '"]:checked'), input => input.value
+  );
   return {
     nightly: $("bkpNightly").checked,
     hour: parseInt($("bkpHour").value, 10) || 0,
     keep: Number($("bkpKeep").value),
     copy_generated: $("bkpGenerated").checked,
     immich: $("bkpImmich").checked,
-    destinations: dests,
+    destinations: selected("destinations"),
+    recovery_destinations: selected("recovery_destinations"),
     online_db_url: $("bkpOnlineUrl").value.trim(),
     bootstrap_password: $("bkpBootPass").value
   };
 }
-$("bkpSave").onclick = async () => {
+async function saveBackupSettings() {
   const c = bkpCollect();
+  if (!c.destinations.length || !c.recovery_destinations.length) {
+    return showMsg($("bkpMsg"), "Choose at least one recovery file destination and one backup bundle destination.", "bad");
+  }
   if (c.bootstrap_password !== $("bkpBootPassConfirm").value) {
     return showMsg($("bkpMsg"), "The bootstrap passwords do not match.", "bad");
   }
@@ -1000,8 +1018,12 @@ $("bkpSave").onclick = async () => {
   if (!r.ok) return showMsg($("bkpMsg"), r.error || "Save failed.", "bad");
   $("bkpBootPass").value = "";
   $("bkpBootPassConfirm").value = "";
+  return true;
+}
+$("bkpSave").onclick = async () => {
+  if (!await saveBackupSettings()) return;
   showMsg($("bkpMsg"), "Backup settings saved.", "ok");
-  loadBackups();
+  await loadBackups();
 };
 let reauthStep = null;
 function displayDriveLogin(challenge, anchor) {
@@ -1064,10 +1086,18 @@ async function bkpPoll() {
   setTimeout(bkpPoll, 2000);
 }
 $("bkpRun").onclick = async () => {
-  const r = await api("/api/backup/run", {});
-  if (!r.ok && !r.started) return showMsg($("bkpMsg"), r.error || "Failed.", "bad");
-  showMsg($("bkpMsg"), "Backup running. Keep this page open...");
-  bkpPoll();
+  $("bkpRun").disabled = true;
+  $("bkpSave").disabled = true;
+  try {
+    if (!await saveBackupSettings()) return;
+    const r = await api("/api/backup/run", {});
+    if (!r.started && !r.running) return showMsg($("bkpMsg"), r.error || "Backup could not start.", "bad");
+    showMsg($("bkpMsg"), r.message || "Backup running.");
+    bkpPoll();
+  } finally {
+    $("bkpRun").disabled = false;
+    $("bkpSave").disabled = false;
+  }
 };
 $("bkpDownload").onclick = async () => {
   const r = await fetch("/api/backup/bootstrap", { credentials: "same-origin" });
@@ -1170,11 +1200,15 @@ function showBootstrapSource() {
   })) $(id).classList.toggle("hidden", name !== source);
 }
 async function openRestoreSources() {
+  const job = await api("/api/backup/status").catch(() => null);
+  if (job?.running && (job.kind === "restore" || job.status?.reauth)) watchRestore();
   const backup = await api("/api/backup");
-  const dates = new Set((backup.bootstraps || []).map(name => /^teldrive-bootstrap-([0-9]{8})\.(?:json|enc)$/.exec(name)?.[1]).filter(Boolean));
+  const dates = new Set((backup.bootstraps || []).map(name => /^teldrive-bootstrap-([0-9]{8}(?:-[0-9]{6}(?:-[1-9][0-9]*)?)?)\.(?:json|enc)$/.exec(name)?.[1]).filter(Boolean));
   const select = $("frBootDate");
   select.replaceChildren(new Option("Latest", ""));
-  for (const date of [...dates].sort().reverse()) select.add(new Option(date, date));
+  for (const date of [...dates].sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))) {
+    select.add(new Option(date, date));
+  }
   $("frBootstrapSource").value = backup.botConfigured ? "bot" : "upload";
   showBootstrapSource();
 }
@@ -1232,7 +1266,8 @@ $("frInspectBoot").onclick = async () => {
   $("frRestoreImmichField").classList.toggle("hidden", !result.hasImmich);
   $("frRestoreGeneratedField").classList.toggle("hidden", !result.hasImmich || !result.hasGenerated);
   $("frRestoreBtn").disabled = !available;
-  showMsg($("frRestoreMsg"), available ? "Choose where to get the backup bundle." : "No recorded backup source is connected.");
+  const prompt = available ? "Choose where to get the backup bundle." : "No recorded backup source is connected.";
+  showMsg($("frRestoreMsg"), result.backupId ? "Backup " + result.backupId + ". " + prompt : prompt);
 };
 $("frRestoreBtn").onclick = async () => {
   if (!checkedBootstrap || !confirm("Restore this backup? This can overwrite existing databases and settings.")) return;
@@ -1245,18 +1280,33 @@ $("frRestoreBtn").onclick = async () => {
     $("frRestoreBtn").disabled = false;
     return showMsg($("frRestoreMsg"), r.error || r.message || "Failed.", "bad");
   }
-  showMsg($("frRestoreMsg"), "Restore running...");
-  async function pollRestore() {
-    const job = await api("/api/backup/status");
-    displayDriveLogin(job.running && job.status?.reauth, $("frRestoreMsg"));
-    if (job.running) return setTimeout(pollRestore, 2000);
-    const restore = job.status || {};
-    showMsg($("frRestoreMsg"), job.error || restore.message || "Restore stopped.", restore.ok ? "ok" : "bad");
-    if (restore.ok) await initAuth();
-    else $("frRestoreBtn").disabled = false;
-  }
-  setTimeout(pollRestore, 2000);
+  watchRestore();
 };
+
+let watchingRestore = false;
+function watchRestore() {
+  if (watchingRestore) return;
+  watchingRestore = true;
+  $("frRestoreBtn").disabled = true;
+  showMsg($("frRestoreMsg"), "Restore running...");
+  pollRestore();
+}
+
+async function pollRestore() {
+  const job = await api("/api/backup/status").catch(() => null);
+  if (!job) return setTimeout(pollRestore, 2000);
+  const challenge = job.running && job.status?.reauth;
+  displayDriveLogin(challenge, $("frRestoreMsg"));
+  if (job.running) {
+    showMsg($("frRestoreMsg"), challenge ? "Telegram sign-in required." : "Restore running...");
+    return setTimeout(pollRestore, 2000);
+  }
+  watchingRestore = false;
+  const restore = job.status || {};
+  showMsg($("frRestoreMsg"), job.error || restore.message || "Restore stopped.", restore.ok ? "ok" : "bad");
+  if (restore.ok) await initAuth();
+  else $("frRestoreBtn").disabled = !checkedBootstrap;
+}
 
 // Wizard login (first-use setup, login screen, session cookie)
 let appTimer = null;

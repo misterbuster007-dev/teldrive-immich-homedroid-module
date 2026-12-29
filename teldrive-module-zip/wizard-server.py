@@ -1496,7 +1496,7 @@ def backup_status():
 
 
 def backup_destinations():
-    dests = [{"id": "bot", "label": "Telegram bot chat (backup bundle and bootstrap)"}]
+    dests = [{"id": "bot", "label": "Telegram bot"}]
     try:
         for a in load_accounts().get("accounts", []):
             if a.get("rclone_remote"):
@@ -1543,7 +1543,7 @@ def handle_bootstrap_source(body):
         engine = runpy.run_path(engine_path)
         if source == "saved":
             date = str(body.get("date") or "")
-            if date and not re.fullmatch(r"[0-9]{8}", date):
+            if date and not re.fullmatch(r"[0-9]{8}(?:-[0-9]{6}(?:-[1-9][0-9]*)?)?", date):
                 return 400, {"ok": False, "error": "Invalid backup date."}
             stem = "teldrive-bootstrap-" + date if date else "latest"
             candidates = [os.path.join(BACKUP_BOOT_DIR, stem + ext) for ext in (".enc", ".json")]
@@ -1578,7 +1578,7 @@ def handle_bootstrap_source(body):
             return 400, {"ok": False, "error": "The source did not return a supported encrypted recovery file."}
         return 200, {"ok": True, "bootstrapEnc": base64.b64encode(content).decode("ascii")}
     except (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
-        labels = {"bot": "Could not read the pinned recovery file from Telegram. Check the bot and backup chat.",
+        labels = {"bot": "Could not load a recovery file from the bot. Check the backup chat, or upload the encrypted recovery file from that chat.",
                   "online": "Could not reach the online PostgreSQL backup.",
                   "saved": "Could not read the recovery file saved on the phone."}
         return 400, {"ok": False, "error": labels.get(source, "Could not load a recovery file.")}
@@ -1586,6 +1586,22 @@ def handle_bootstrap_source(body):
 
 def handle_backup_save(body):
     cfg = backup_cfg()
+    if "destinations" in body or "recovery_destinations" in body:
+        allowed = {d["id"] for d in backup_destinations()}
+        previous_bundles = cfg["destinations"]
+        for field, label, previous in (
+            ("destinations", "backup bundle", previous_bundles),
+            ("recovery_destinations", "recovery file", cfg.get("recovery_destinations", previous_bundles)),
+        ):
+            selected = body.get(field, previous)
+            if not isinstance(selected, list) or not selected:
+                return 400, {"ok": False, "error": f"Choose at least one {label} destination."}
+            if any(not isinstance(value, str) or value not in allowed for value in selected):
+                return 400, {"ok": False, "error": f"Choose a configured {label} destination."}
+            cfg[field] = list(dict.fromkeys(selected))
+        if not str(body.get("bootstrap_password") or "").strip() and not os.path.isfile(
+                os.path.join(TD_STATE, "bootstrap-pass.txt")):
+            return 400, {"ok": False, "error": "Set a recovery file password before saving destinations."}
     if "nightly" in body:
         cfg["nightly"] = bool(body.get("nightly"))
     if "immich" in body:
@@ -1621,20 +1637,6 @@ def handle_backup_save(body):
             cfg["keep"] = k
         except Exception:
             return 400, {"ok": False, "error": "Keep local copies must be 0 to 60."}
-    if "destinations" in body:
-        allowed = {d["id"] for d in backup_destinations()}
-        dests = [str(d) for d in (body.get("destinations") or []) if str(d) in allowed]
-        if not dests:
-            return 400, {"ok": False, "error": "Pick at least one destination."}
-        cfg["destinations"] = dests
-        if "bot" in dests:
-            pw = str(body.get("bootstrap_password") or "").strip()
-            if not pw and not os.path.isfile(os.path.join(TD_STATE, "bootstrap-pass.txt")):
-                return 400, {"ok": False, "error": "Set a bootstrap password before backing up to the Telegram bot."}
-        if "online_db_url" in body and str(body.get("online_db_url") or "").strip():
-            pw = str(body.get("bootstrap_password") or "").strip()
-            if not pw and not os.path.isfile(os.path.join(TD_STATE, "bootstrap-pass.txt")):
-                return 400, {"ok": False, "error": "Set a bootstrap password for the online bootstrap."}
     os.makedirs(TD_STATE, mode=0o700, exist_ok=True)
     tmp = BACKUP_CONF + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -1761,7 +1763,7 @@ def handle_backup_inspect(body):
     generated = isinstance(copies, dict) and any(
         isinstance(folders, dict) and (folders.keys() & {"thumbs", "encoded-video"}) for folders in copies.values()
     )
-    return 200, {"ok": True, "sources": sources, "hasGenerated": bool(generated),
+    return 200, {"ok": True, "backupId": boot.get("date"), "sources": sources, "hasGenerated": bool(generated),
                  "hasImmich": "immich.sql.gz.enc" in (boot.get("files") or {})}
 
 
@@ -1815,7 +1817,7 @@ def handle_backup_job_status():
         out = ""
     if len(out) > 8000:
         out = out[-8000:]
-    return 200, {"running": running, "status": st, "output": out}
+    return 200, {"running": running, "kind": BACKUP_JOB.get("kind"), "status": st, "output": out}
 
 
 def handle_backup_reauth(body):
@@ -1876,6 +1878,38 @@ def handle_unlock_cred_clear():
         pass
     return 200, {"ok": True, "message": "Unlock credential removed."}
 
+def teldrive_read_failures(path):
+    """Report recent Telegram part-read failures without changing the index."""
+    report = {"missingChunkCandidates": [], "sessionFailures": 0, "timeouts": 0}
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(max(0, os.fstat(handle.fileno()).st_size - 256 * 1024))
+            if handle.tell():
+                handle.readline()
+            lines = handle.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return report
+    seen = set()
+    for line in reversed(lines):
+        if "stream.parts_fetch_failed" not in line:
+            continue
+        upper = line.upper()
+        if any(reason in upper for reason in ("AUTH_KEY_UNREGISTERED", "SESSION_REVOKED",
+                                               "SESSION_EXPIRED", "AUTH_KEY_INVALID", "UNAUTHORIZED")):
+            report["sessionFailures"] += 1
+            continue
+        if "TIMEOUT" in upper or "DEADLINE EXCEEDED" in upper or "FLOOD_WAIT" in upper:
+            report["timeouts"] += 1
+            continue
+        reason = next((value for value in ("MESSAGE_IDS_EMPTY", "MESSAGE_ID_INVALID", "parts.mismatch")
+                       if value in line), None)
+        match = re.search(r'\bfile_id[=:]\s*"?([0-9a-fA-F-]{36})\b', line)
+        if reason and match and match[1] not in seen and len(seen) < 50:
+            seen.add(match[1])
+            report["missingChunkCandidates"].append({"fileId": match[1], "reason": reason})
+    return report
+
+
 def handle_diagnostics():
     mounts = []
     try:
@@ -1904,6 +1938,7 @@ def handle_diagnostics():
         "teldrivePidFile": pid_file,
         "teldrivePidAlive": is_alive(pid_file),
         "teldriveUp": teldrive_up(),
+        "teldriveReadFailures": teldrive_read_failures(os.path.join(TD_HOME, "teldrive.log")),
         "restartFlag": os.path.isfile(RESTART_FLAG),
         "authConfigured": _read_auth() is not None,
         "mounts": mounts,
@@ -2495,7 +2530,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/backup/bootstrap":
                 qs = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
                 date = (qs.get("date") or [""])[0]
-                name = "teldrive-bootstrap-%s" % date if re.fullmatch(r"[0-9]{8}", date) else "latest"
+                if date and not re.fullmatch(r"[0-9]{8}(?:-[0-9]{6}(?:-[1-9][0-9]*)?)?", date):
+                    return self._send(400, {"ok": False, "error": "Invalid backup ID."})
+                name = "teldrive-bootstrap-%s" % date if date else "latest"
                 candidates = [os.path.join(BACKUP_BOOT_DIR, name + extension) for extension in (".json", ".enc")]
                 src = max((candidate for candidate in candidates if os.path.isfile(candidate)),
                           key=os.path.getmtime, default=None)

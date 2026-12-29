@@ -1407,7 +1407,8 @@ def backup_text():
     st = bk_status()
     lines = ["Backups: %s" % (("ON (nightly at %02d:00)" % int(cfg.get("hour", 3)))
                               if cfg.get("nightly") else "OFF")]
-    lines.append("Destinations: " + (", ".join(cfg.get("destinations") or []) or "none"))
+    lines.append("Backup bundle: " + (", ".join(cfg["destinations"]) or "none"))
+    lines.append("Recovery file: " + (", ".join(cfg.get("recovery_destinations", cfg["destinations"])) or "none"))
     lines.append("Keep local copies: %d" % int(cfg.get("keep", 0)))
     lines.append("Immich database: " + ("yes" if cfg.get("immich", True) else "no"))
     if st.get("last_run"):
@@ -1431,9 +1432,14 @@ def backup_menu():
     rows.append([{"text": "Back up now", "callback_data": "bkp_run"},
                  {"text": "Refresh", "callback_data": "backup"}])
     for did, label in bk_destinations():
-        on = did in (cfg.get("destinations") or [])
-        rows.append([{"text": ("%s %s" % ("[x]" if on else "[ ]", label)),
-                      "callback_data": "bkp_dest:" + did}])
+        recovery = did in cfg.get("recovery_destinations", cfg["destinations"])
+        bundle = did in cfg["destinations"]
+        rows.append([
+            {"text": "%s %s recovery" % ("[x]" if recovery else "[ ]", label),
+             "callback_data": "bkp_recovery:" + did},
+            {"text": "%s %s bundle" % ("[x]" if bundle else "[ ]", label),
+             "callback_data": "bkp_dest:" + did},
+        ])
     h = int(cfg.get("hour", 3))
     rows.append([{"text": "Hour -1", "callback_data": "bkp_hour:-1"},
                  {"text": "%02d:00" % h, "callback_data": "backup"},
@@ -1467,19 +1473,19 @@ def bk_toggle_nightly():
     bk_save_cfg(cfg)
 
 
-def bk_toggle_dest(did):
+def bk_toggle_dest(did, field):
     cfg = bk_load_cfg()
     allowed = [d[0] for d in bk_destinations()]
     if did not in allowed:
         return
-    ds = cfg.get("destinations") or []
+    cfg.setdefault("recovery_destinations", list(cfg["destinations"]))
+    ds = cfg[field]
     if did in ds:
         if len(ds) == 1:
             return
         ds.remove(did)
     else:
         ds.append(did)
-    cfg["destinations"] = ds
     bk_save_cfg(cfg)
 
 
@@ -1812,8 +1818,10 @@ def handle_callback(chat_id, cb):
     elif data == "bkp_run":
         err = bk_start("run")
         show(mid, (err or "Backup started.") + "\n\n" + backup_text(), backup_menu())
-    elif data.startswith("bkp_dest:"):
-        bk_toggle_dest(data.split(":", 1)[1])
+    elif data.startswith(("bkp_dest:", "bkp_recovery:")):
+        action, destination = data.split(":", 1)
+        field = "recovery_destinations" if action == "bkp_recovery" else "destinations"
+        bk_toggle_dest(destination, field)
         show(mid, backup_text(), backup_menu())
     elif data.startswith("bkp_hour:"):
         try:
