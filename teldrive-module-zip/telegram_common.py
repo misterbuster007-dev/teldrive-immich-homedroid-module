@@ -90,14 +90,14 @@ def edit_message(message_id, text, reply_markup=None):
         return False
 
 
-def menu_message(text, reply_markup=None, message_id=None):
-    """Keep interactive results in one bot message per configured chat."""
+def menu_message(text, reply_markup=None, message_id=None, *, fresh=False):
+    """Keep interactive results in the current bot message, or open a fresh menu."""
     _, chat_id = load_creds()
     if not chat_id:
         return None
     path = os.path.join(TD_STATE, "telegram-menu.json")
-    current = message_id
-    if current is None:
+    current = None if fresh else message_id
+    if current is None and not fresh:
         try:
             with open(path, encoding="utf-8") as handle:
                 cached = json.load(handle)
@@ -108,7 +108,7 @@ def menu_message(text, reply_markup=None, message_id=None):
     keyboard = main_menu() if reply_markup is None else reply_markup
     if current and edit_message(current, text, reply_markup=keyboard):
         pass
-    elif message_id is not None:
+    elif message_id is not None and not fresh:
         return None
     else:
         current = send_message(text, reply_markup=keyboard, return_message_id=True)

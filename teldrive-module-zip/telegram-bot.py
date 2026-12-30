@@ -1710,7 +1710,8 @@ def handle_command(chat_id, text, message_id):
         return
 
     if cmd == "/start" or cmd == "/help":
-        tg.menu_message(main_menu_text() + "\n\n" + help_text(), reply_markup=tg.main_menu())
+        tg.menu_message(main_menu_text() + "\n\n" + help_text(), reply_markup=tg.main_menu(),
+                        fresh=cmd == "/start")
         return
 
     if cmd == "/updatenow":

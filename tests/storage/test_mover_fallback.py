@@ -47,6 +47,31 @@ class MoverStableLinkTest(unittest.TestCase):
         self.mover = load_mover(self.home, self.state, self.storage)
         self.data = hashlib.shake_256(b"mover fixture").digest(200_000)
 
+    def test_reuses_only_verified_local_backups_missing_from_split_backup(self):
+        names = ["match.mp4", "different.mp4", "already.mp4", "smaller.mp4", "missing-hash.mp4"]
+        rows = [{"Path": name, "Size": 100, "Hashes": {"teldrive": "a" * 64}} for name in names]
+        early = [rows[0], dict(rows[1], Hashes={"teldrive": "b" * 64}), rows[2],
+                 dict(rows[3], Size=50), dict(rows[4], Hashes={})]
+        copies = []
+
+        def fake_run(args, **kwargs):
+            if "lsjson" in args:
+                root = args[-1]
+                result = {"a:immich/upload": rows,
+                          "c:immich-local/upload": early,
+                          "c:immich/upload": [rows[2]]}[root]
+                return mock.Mock(stdout=json.dumps(result).encode())
+            self.assertIn("copyto", args)
+            copies.append(args[args.index("copyto") + 1:])
+            return mock.Mock(stdout=b"")
+
+        with mock.patch.object(self.mover.subprocess, "run", fake_run):
+            self.assertEqual(self.mover.reuse_local_backup("a", "c"), 1)
+        self.assertEqual(len(copies), 1)
+        self.assertEqual(copies[0][:2], ["c:immich-local/upload/match.mp4", "c:immich/upload/match.mp4"])
+        self.assertIn("--immutable", copies[0])
+        self.assertEqual(copies[0][copies[0].index("--max-transfer") + 1], "1B")
+
     def _fake_rclone(self, copy_result=None):
         dest_holder = {}
 

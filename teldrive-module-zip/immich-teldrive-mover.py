@@ -337,6 +337,53 @@ def eligible_splits(active, backups, missing):
             [account for account in backups if account[1] not in missing])
 
 
+def reuse_local_backup(source, backup):
+    """Promote matching early backups with a same-remote copy before bulk transfer."""
+    runner = [RCLONE, "--config", RCONF, "--retries", "1",
+              "--timeout", "10m", "--contimeout", "1m"]
+    split = source + ":immich/upload"
+    early = backup + ":immich-local/upload"
+    target = backup + ":immich/upload"
+
+    def run(args, timeout):
+        return subprocess.run(runner + args, capture_output=True, check=True, timeout=timeout).stdout
+
+    def listing(root, *flags):
+        return {item["Path"]: item for item in
+                json.loads(run(["lsjson", "-R", "--files-only", *flags, root], 120))}
+
+    try:
+        early_files = listing(early, "--hash", "--hash-type", "teldrive")
+        if not early_files:
+            return 0
+        split_files = listing(split, "--hash", "--hash-type", "teldrive")
+        try:
+            target_files = listing(target)
+        except subprocess.CalledProcessError:
+            target_files = {}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+    reused = 0
+    for path, item in early_files.items():
+        original = split_files.get(path, {})
+        size = item["Size"]
+        digest = (item.get("Hashes") or {}).get("teldrive")
+        if (size <= 1 or original.get("Size") != size or path in target_files
+                or not digest or digest != (original.get("Hashes") or {}).get("teldrive")):
+            continue
+        try:
+            safe_relative(path)
+            # A same-backend copy can reuse the existing object. A streamed fallback
+            # must fail here and leave the ordinary bulk copy to handle the file.
+            run(["copyto", f"{early}/{path}", f"{target}/{path}", "--immutable",
+                 "--max-transfer", "1B", "--cutoff-mode", "HARD", "--stats", "0"], 120)
+        except (CatalogError, OSError, ValueError, subprocess.SubprocessError):
+            continue
+        reused += 1
+    return reused
+
+
 def verify_backup_replicas(backups, catalog, root_for=None):
     """Register a backup copy only after its full bytes match the enrolled checksum."""
     if root_for is None:
@@ -599,6 +646,9 @@ def main():
                 try:
                     for _bid, bremote in backups:
                         for _sid, _m, sremote in splits:
+                            reused = reuse_local_backup(sremote, bremote)
+                            if reused:
+                                log("reused %d local backup file(s) on %s" % (reused, bremote))
                             p = subprocess.run(
                                 [RCLONE, "--config", RCONF, "copy",
                                  sremote + ":immich/upload", bremote + ":immich/upload",
