@@ -18,6 +18,7 @@ TD_CONFIG = os.environ.get("TD_CONFIG", os.path.join(TD_HOME, ".teldrive", "conf
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import telegram_common as tg
+import storage_progress
 
 LOG = os.path.join(TD_HOME, "telegram-bot.log")
 LOCK = os.path.join(TD_STATE, "telegram-bot.pid")
@@ -875,6 +876,27 @@ def _count_upload():
     return real, links
 
 
+def _progress_bar(percent):
+    filled = max(0, min(10, int(round(max(0.0, min(100.0, float(percent or 0))) / 10.0))))
+    return "[" + "█" * filled + "░" * (10 - filled) + "]"
+
+
+def _storage_progress(accounts):
+    try:
+        storage = os.environ.get("TD_STORAGE") or os.environ.get("IMMICH_STORAGE")
+        if not storage:
+            try:
+                storage = open(os.path.join(TD_STATE, "media_root")).read().strip()
+            except Exception:
+                storage = "/data/user/0/dev.homedroid/files/appdata/immich/storage"
+        conf = os.environ.get("TD_RCONF") or os.path.join(TD_HOME, "etc", "rclone.conf")
+        return storage_progress.load(
+            accounts, TD_CONFIG, conf, TD_STATE, storage,
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "backup-engine.py"))
+    except Exception:
+        return None
+
+
 def mover_text():
     moved = failed = timeouts = 0
     last = ""
@@ -908,22 +930,34 @@ def mover_text():
         lines.append("Last local media copy: " + time.strftime("%Y-%m-%d %H:%M", time.localtime(media_copy)))
     # Map mount folder names to account names and remotes.
     names = {}
+    accounts_list = []
     try:
         p = os.path.join(TD_HOME, "accounts.json")
         dacc = json.load(open(p))
-        for a in dacc.get("accounts", []):
+        accounts_list = dacc.get("accounts", [])
+        for a in accounts_list:
             if a.get("mount"):
                 names[a["mount"]] = (a.get("label") or a.get("id") or "?", a.get("rclone_remote") or "?")
     except Exception:
         pass
-    try:
-        d = json.load(open(MOVER_SIZES_FILE))
-        for k, v in sorted((d.get("bytes") or {}).items()):
-            label, remote = names.get(k, (k, k))
-            lines.append("%s (%s): %.1f GB" % (label, remote, float(v) / 1073741824.0))
-        lines.append("Sizes cached %d min ago" % int((time.time() - d.get("ts", 0)) / 60))
-    except Exception:
-        pass
+    progress = _storage_progress(accounts_list)
+    if progress and not progress.get("error"):
+        primary = progress.get("primary") or {}
+        lines.append("Primary total: %d files (%.1f GB)" %
+                     (int(primary.get("files") or 0), float(primary.get("bytes") or 0) / 1073741824.0))
+        local = progress.get("local")
+        if local is not None:
+            lines.append("Phone upload queue: %d files (%.1f MB)" %
+                         (int(local.get("files") or 0), float(local.get("bytes") or 0) / 1048576.0))
+    else:
+        try:
+            d = json.load(open(MOVER_SIZES_FILE))
+            for k, v in sorted((d.get("bytes") or {}).items()):
+                label, remote = names.get(k, (k, k))
+                lines.append("%s (%s): %.1f GB" % (label, remote, float(v) / 1073741824.0))
+            lines.append("Sizes cached %d min ago" % int((time.time() - d.get("ts", 0)) / 60))
+        except Exception:
+            pass
     # Backup accounts: show size and last copy result per primary.
     _backup_sizes = {}
     try:
@@ -933,20 +967,34 @@ def mover_text():
     except Exception:
         pass
     try:
-        p = os.path.join(TD_HOME, "accounts.json")
-        dacc = json.load(open(p))
-        primaries = [(a.get("rclone_remote") or "") for a in dacc.get("accounts", []) if a.get("role") == "primary" and a.get("rclone_remote")]
-        for a in dacc.get("accounts", []):
+        if not accounts_list:
+            p = os.path.join(TD_HOME, "accounts.json")
+            dacc = json.load(open(p))
+            accounts_list = dacc.get("accounts", [])
+        primaries = [(a.get("rclone_remote") or "") for a in accounts_list if a.get("role") == "primary" and a.get("rclone_remote")]
+        for a in accounts_list:
             if a.get("role") != "backup":
                 continue
             label = a.get("label") or a.get("id") or "?"
             remote = a.get("rclone_remote") or "?"
-            # Size line like the primary accounts.
-            _sz = _backup_sizes.get(remote)
-            if isinstance(_sz, int):
-                lines.append("%s (%s): %.1f GB" % (label, remote, float(_sz) / 1073741824.0))
+            stat = (progress or {}).get("accounts", {}).get(a.get("id")) if progress else None
+            primary_total = (progress or {}).get("primary", {}).get("files", 0) if progress else 0
+            if stat and stat.get("available"):
+                lines.append("%s (%s): %.1f GB · %d files" %
+                             (label, remote, float(stat.get("bytes") or 0) / 1073741824.0,
+                              int(stat.get("files") or 0)))
+                if primary_total:
+                    percent = float(stat.get("percent") or 0)
+                    lines.append("  %s %.1f%% · missing %d files (%.1f GB)" %
+                                 (_progress_bar(percent), percent,
+                                  int(stat.get("missingFiles") or 0),
+                                  float(stat.get("missingBytes") or 0) / 1073741824.0))
             else:
-                lines.append("%s (%s): size not cached yet" % (label, remote))
+                _sz = _backup_sizes.get(remote)
+                if isinstance(_sz, int):
+                    lines.append("%s (%s): %.1f GB" % (label, remote, float(_sz) / 1073741824.0))
+                else:
+                    lines.append("%s (%s): size not cached yet" % (label, remote))
             # Last copy result per primary account.
             _log_path = os.path.join(TD_HOME, "immich-teldrive-backup.log")
             _results = {}
@@ -1032,6 +1080,10 @@ def _refresh_sizes():
         with open(BACKUP_SIZES_FILE, "w") as f:
             json.dump({"ts": time.time(), "bytes": backup_bytes}, f)
     except Exception:
+        pass
+    try:
+        os.remove(os.path.join(TD_STATE, "storage-progress.json"))
+    except OSError:
         pass
     return "Sizes refreshed."
 

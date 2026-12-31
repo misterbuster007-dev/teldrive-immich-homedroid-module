@@ -48,6 +48,10 @@
   .storageAccountSummary { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:44px; cursor:pointer; }
   .storageAccountSummary small { display:block; font-weight:normal; }
   #accountRows .accRow > .row { margin-top:10px; }
+  .accountProgress { flex-basis:100%; font-size:.82rem; opacity:.9; margin-top:4px; }
+  .progressTrack { height:8px; border-radius:999px; background:#8883; overflow:hidden; margin-bottom:4px; }
+  .progressFill { height:100%; background:var(--ok); border-radius:999px; }
+  .progressText { font-variant-numeric:tabular-nums; }
   .box { border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin-top: 10px; }
   details summary { cursor: pointer; font-weight: 600; }
   details[open] summary { margin-bottom: 6px; }
@@ -708,6 +712,43 @@ function renderRows() {
     title.className = "storageAccountSummary";
     title.innerHTML = '<span><strong>' + esc(alias) + '</strong><small>' + role +
       '</small></span><span class="pill ' + (health?.ok && !needsReconnect ? "ok" : "") + '">' + state + '</span>';
+    const progress = status.storageProgress;
+    const stat = progress?.accounts?.[account.id];
+    const primaryTotal = progress?.primary || {files: 0, bytes: 0};
+    const progressBox = document.createElement("div");
+    progressBox.className = "accountProgress";
+    if (stat?.available) {
+      const fileCount = Number(stat.files || 0).toLocaleString();
+      if (account.role === "primary") {
+        progressBox.textContent = fileCount + " files · " + formatBytes(stat.bytes);
+        if (progress.local) {
+          progressBox.textContent += " · Phone queue: " + Number(progress.local.files || 0).toLocaleString() +
+            " files (" + formatBytes(progress.local.bytes) + ")";
+        }
+      } else {
+        const percent = Math.max(0, Math.min(100, Number(stat.percent || 0)));
+        const track = document.createElement("div");
+        track.className = "progressTrack";
+        const fill = document.createElement("div");
+        fill.className = "progressFill";
+        fill.style.width = percent + "%";
+        track.appendChild(fill);
+        progressBox.appendChild(track);
+        const detail = document.createElement("div");
+        detail.className = "progressText";
+        if (primaryTotal.files) {
+          detail.textContent = percent.toFixed(1) + "% of primary · missing " +
+            Number(stat.missingFiles || 0).toLocaleString() + " files (" + formatBytes(stat.missingBytes) +
+            ") · " + fileCount + " files · " + formatBytes(stat.bytes);
+        } else {
+          detail.textContent = fileCount + " files · " + formatBytes(stat.bytes);
+        }
+        progressBox.appendChild(detail);
+      }
+    } else if (progress) {
+      progressBox.textContent = account.role === "backup" ? "Coverage not available yet" : "Drive size not available yet";
+    }
+    title.appendChild(progressBox);
     row.appendChild(title);
     row.ontoggle = () => {
       if (row.open) expandedAccount = account.id;
@@ -936,7 +977,8 @@ async function refresh(refreshRows) {
   }
   initialRowsFromStatus();
   const signature = JSON.stringify([localAccounts, status.layoutPending, status.layoutApplying,
-                                   status.moverSignInDrives, status.teldriveUp]);
+                                   status.moverSignInDrives, status.teldriveUp,
+                                   status.storageProgress?.ts, status.storageProgress?.primary]);
   if (refreshRows || storageRowsSignature !== signature) {
     storageRowsSignature = signature;
     renderRows();

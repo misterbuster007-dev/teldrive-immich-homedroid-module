@@ -32,6 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from telegram_common import last_media_copy
 from storage_retirement import cleanup_retired_accounts, retirement_records
+import storage_progress
 
 # Bind all interfaces by default so Tailscale and the local network can reach it.
 # The wizard login protects every API route.
@@ -887,6 +888,10 @@ def handle_status():
         "connectingAccount": STATE.get("connectingAccount"),
         "layoutLabel": LAYOUTS.get(lay, {}).get("label", "Custom"),
         "moverSignInDrives": tg.mover_sign_in_drives(TD_STATE),
+        "storageProgress": (storage_progress.load(
+            active.get("accounts", []), CONFIG_FILE, RCLONE_CONF, TD_STATE,
+            IMMICH_STORAGE, os.path.join(HERE, "backup-engine.py"))
+            if config_exists() and active.get("accounts") else None),
         "accounts": [
             {
                 "id": a.get("id"),
