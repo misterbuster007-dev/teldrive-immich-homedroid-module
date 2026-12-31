@@ -126,6 +126,10 @@ class MediaCatalog:
                     kind=excluded.kind, remote=excluded.remote, relpath=excluded.relpath,
                     size=excluded.size, version=excluded.version, verified_at=excluded.verified_at
             """, (path, account, "primary", remote, relpath, size, version, now))
+            conn.execute("""
+                UPDATE locations SET kind='replica'
+                WHERE path=? AND account<>? AND kind='primary'
+            """, (path, account))
 
     def put_replica(self, path, sha256, size, account, remote, relpath, version):
         """Accept a verified replica only when its identity matches the original."""

@@ -7,9 +7,11 @@ import json
 import os
 import subprocess
 import urllib.parse
+from collections import Counter
 
 from media_read_catalog import safe_relative
-from replica_index import publish_replica
+from replica_batch import existing_single_receipts, forward_files
+from replica_index import publish_replica, publish_replicas
 from telegram_replication import ReplicationError, forward_with_receipt, provision_bot_channel
 
 
@@ -108,17 +110,9 @@ SELECT coalesce(json_agg(row_to_json(candidate)), '[]') FROM (
     entries = destination_entries()
     receipts = os.path.join(state, "telegram-forward-receipts.sqlite")
     keys = {remote: config.get(remote, "api_key") for remote in (source, destination)}
-    count = 0
-    for candidate in sources:
-        if paused():
-            break
-        path = candidate["path"]
-        safe_relative(path)
-        if path in entries:
-            continue
-        if verified_source is not None and not verified_source(path.removeprefix("immich/upload/")):
-            continue
-        parent, name = path.rsplit("/", 1)
+
+    def parent_entry(parent):
+        nonlocal entries
         if parent not in entries:
             subprocess.run(
                 [rclone, "--config", config_path, "--retries", "1",
@@ -128,13 +122,82 @@ SELECT coalesce(json_agg(row_to_json(candidate)), '[]') FROM (
             entries = destination_entries()
         if parent not in entries or entries[parent]["kind"] != "folder":
             raise ReplicationError("The replica folder is unavailable.")
+        return entries[parent]["id"]
+
+    def provision(source_channel, chat_id, bot, backup):
+        remote = source if chat_id == _channel_id(source_channel) else destination
+        provision_bot_channel(state, source_host, keys[remote],
+                              -chat_id - 10**12, bot, backup=backup)
+
+    def eligible(path):
+        return path not in entries and (
+            verified_source is None or verified_source(path.removeprefix("immich/upload/"))
+        )
+
+    def publish_batch(batch, forwarded):
+        nonlocal entries
+        replicas = []
+        folders = set()
+        for _, path, _, _ in batch:
+            safe_relative(path)
+            folders.add(path.rsplit("/", 1)[0])
+        missing = folders - entries.keys()
+        for folder in sorted(missing):
+            subprocess.run(
+                [rclone, "--config", config_path, "--retries", "1",
+                 "mkdir", destination + ":" + folder],
+                capture_output=True, check=True, timeout=60,
+            )
+        if missing:
+            entries = destination_entries()
+        for source_file, path, part_no, message in batch:
+            parent, name = path.rsplit("/", 1)
+            replicas.append((source_file, parent_entry(parent), name,
+                             [(part_no, source_channel, message, forwarded[message])]))
+        results = publish_replicas(query, destination_id, channel, replicas)
+        if not all(results):
+            return False
+        for _, path, _, _ in batch:
+            entries[path] = {"kind": "file"}
+        return True
+
+    count = 0
+    by_channel = {}
+    for candidate in sources:
+        if len(candidate["parts"]) == 1:
+            part_no, source_channel, message = candidate["parts"][0]
+            row = (candidate["id"], candidate["path"], part_no, message)
+            by_channel.setdefault(source_channel, []).append(row)
+    for source_channel, candidates in by_channel.items():
+        if paused():
+            return count
+        source_chat, destination_chat = _channel_id(source_channel), _channel_id(channel)
+        earlier = existing_single_receipts(receipts, source_chat, destination_chat)
+        frequency = Counter(row[3] for row in candidates)
+        remaining = [row for row in candidates if frequency[row[3]] == 1
+                     and row[3] not in earlier and eligible(row[1])]
+        while not paused():
+            copied = forward_files(
+                receipts, source_chat, destination_chat, remaining, None, limit=100,
+                publish_batch=publish_batch, source_is_backup=verified_source is not None,
+                provision=lambda chat_id, bot, backup: provision(source_channel, chat_id, bot, backup),
+            )
+            if not copied:
+                break
+            count += copied
+            remaining = [row for row in remaining if row[1] not in entries]
+
+    for candidate in sources:
+        if paused():
+            break
+        path = candidate["path"]
+        safe_relative(path)
+        if not eligible(path):
+            continue
+        parent, name = path.rsplit("/", 1)
+        parent_id = parent_entry(parent)
         mapped = []
         for source_channel, group in itertools.groupby(candidate["parts"], lambda part: part[1]):
-            def provision(chat_id, bot, backup):
-                remote = source if chat_id == _channel_id(source_channel) else destination
-                provision_bot_channel(state, source_host, keys[remote],
-                                      -chat_id - 10**12, bot, backup=backup)
-
             group = list(group)
             for start in range(0, len(group), 100):
                 batch = group[start:start + 100]
@@ -142,11 +205,11 @@ SELECT coalesce(json_agg(row_to_json(candidate)), '[]') FROM (
                     receipts, _channel_id(source_channel), _channel_id(channel),
                     [part[2] for part in batch],
                     source_is_backup=verified_source is not None,
-                    provision=provision,
+                    provision=lambda chat_id, bot, backup: provision(source_channel, chat_id, bot, backup),
                 )
                 mapped.extend((*part, result[part[2]]) for part in batch)
         if publish_replica(query, candidate["id"], destination_id, channel,
-                           entries[parent]["id"], name, mapped):
+                           parent_id, name, mapped):
             count += 1
         else:
             log("Replica index skipped a source that changed or a destination that already exists.")

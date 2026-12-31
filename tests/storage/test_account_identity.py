@@ -38,6 +38,26 @@ class AccountIdentityTest(unittest.TestCase):
         code, _ = self.save({"accounts": [self.a, dict(self.c, telegram_username="replacement")]})
         self.assertEqual(code, 400)
 
+    def test_new_and_single_primary_layouts_cannot_add_a_second_primary(self):
+        wizard = self.save.__globals__
+        wizard["STATE"] = {}
+        second = {"role": "split", "telegram_username": "second"}
+        self.active.write_text(json.dumps({"accounts": []}))
+        self.assertEqual(self.save({"accounts": [self.a, second]})[0], 400)
+        self.active.write_text(json.dumps({"accounts": [self.a, self.c]}))
+        self.assertEqual(wizard["begin_storage_connection"](second)[0], 400)
+        self.assertEqual(self.save({"accounts": [self.a, self.c, second]})[0], 400)
+        self.assertEqual(wizard["begin_storage_connection"](dict(second, replaceId="a"))[0], 200)
+
+    def test_existing_split_layout_can_review_a_switch_to_one_primary(self):
+        second = {"id": "b", "role": "split", "telegram_username": "second", "mount": "teldrive-b"}
+        self.active.write_text(json.dumps({"accounts": [self.a, second, self.c]}))
+        self.assertEqual(self.save({"accounts": [self.a, second, self.c]})[0], 200)
+        code, result = self.save({"accounts": [dict(self.a, role="backup"), dict(second, role="backup"),
+                                               dict(self.c, role="split")]})
+        self.assertEqual(code, 200, result)
+        self.assertEqual([a["role"] for a in result["accounts"]], ["backup", "backup", "split"])
+
     def test_connection_listing_cannot_hide_the_wrong_key_owner(self):
         wizard = self.save.__globals__
         config = self.active.with_name("rclone.conf")

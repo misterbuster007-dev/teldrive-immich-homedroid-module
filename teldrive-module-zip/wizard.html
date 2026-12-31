@@ -244,7 +244,7 @@
       <h3 id="storageConnectTitle">Connect account</h3>
       <div class="row">
         <label>Telegram username <input id="storageUsername" type="text" placeholder="@username" required></label>
-        <label>Role <select id="storageRole"><option value="split">Split</option><option value="backup">Backup</option></select></label>
+        <label>Role <select id="storageRole"><option value="split">Primary</option><option value="backup">Backup</option></select></label>
       </div>
       <div class="row"><button id="cancelConnect" type="button">Back</button><button type="submit" class="primary">Connect account</button></div>
     </form>
@@ -260,8 +260,8 @@
     <details id="moverSettings" class="box">
       <summary>Mover and media copy</summary>
       <div class="row">
-        <label>Total split uploads <input id="moverLimit" type="number" min="1" max="8" required /></label>
-        <label>Uploads per split drive <input id="moverPerDrive" type="number" min="1" max="2" required /></label>
+        <label>Total uploads <input id="moverLimit" type="number" min="1" max="8" required /></label>
+        <label>Uploads per drive <input id="moverPerDrive" type="number" min="1" max="2" required /></label>
       </div>
       <div class="row">
         <label>Backup drive transfers <input id="mediaCopyTransfers" type="number" min="1" max="8" required /></label>
@@ -770,9 +770,18 @@ function openStorageConnection(account = null) {
   storageIntent = {action: account ? "replace" : "add", account};
   $("storageConnectTitle").textContent = account ? "Connect replacement" : "Connect account";
   $("storageUsername").value = "";
-  $("storageRole").value = account?.role || "split";
-  $("storageRole").disabled = !!account;
-  $("storageRole").querySelector('[value="backup"]').disabled = !localAccounts.some(a => a.role === "split");
+  const primaryCount = localAccounts.filter(a => a.role === "split").length;
+  const legacySplit = primaryCount > 1;
+  const role = $("storageRole");
+  const primaryOption = role.querySelector('[value="split"]');
+  primaryOption.textContent = legacySplit ? "Split" : "Primary";
+  primaryOption.hidden = !account && primaryCount === 1;
+  primaryOption.disabled = primaryOption.hidden;
+  const backupOption = role.querySelector('[value="backup"]');
+  backupOption.hidden = primaryCount === 0;
+  backupOption.disabled = backupOption.hidden;
+  role.value = account?.role || (primaryCount === 1 ? "backup" : "split");
+  role.disabled = !!account || !legacySplit;
   $("storageConnect").classList.remove("hidden");
   renderRows();
   $("storageUsername").focus();
@@ -841,7 +850,7 @@ async function makeStoragePrimary(account) {
 
 async function removeStorageAccount(account) {
   if (account.role === "split" && localAccounts.filter(a => a.role === "split").length === 1) {
-    return showMsg($("layoutMsg"), "Replace this account before removing your last split.", "bad");
+    return showMsg($("layoutMsg"), "Replace this account or make a backup primary before removing it.", "bad");
   }
   storageIntent = {action: "remove", account};
   storageJobBusy = true;
@@ -1021,8 +1030,8 @@ async function reviewStorageChange() {
     } else if (intent.action === "add") {
       const added = proposed.find(a => !localAccounts.some(b => b.id === a.id));
       showMsg($("applyMsg"), added?.role === "backup"
-        ? "The new backup will copy files from the split drives."
-        : "The new split will receive new uploads. Existing files stay where they are.", "ok");
+        ? "The new backup will copy files from the active upload drives."
+        : "This account will receive new uploads.", "ok");
     } else {
       const effect = intent.account?.role === "backup"
         ? (proposedBackups ? "The remaining backup connections will stay in use." : "This layout will have no backup drive.")

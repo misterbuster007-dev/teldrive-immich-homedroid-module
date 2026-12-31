@@ -674,6 +674,12 @@ def begin_storage_connection(body):
         old = next((a for a in accounts if a["id"] == replace_id), None)
         if replace_id and not old:
             return 409, {"ok": False, "error": "Refresh the storage accounts and select the account to replace."}
+        if old and role != old["role"]:
+            return 400, {"ok": False, "error": "A replacement keeps the role of the account it replaces."}
+        active_primaries = sum(a["role"] == "split" for a in active)
+        if (not old and role == "split" and active_primaries <= 1
+                and any(a["role"] == "split" for a in accounts)):
+            return 400, {"ok": False, "error": "Add the new account as a backup. Use Make primary to switch."}
         if len(accounts) >= MAX_ACCOUNTS and not old:
             return 409, {"ok": False, "error": "Replace or retire an account before connecting another."}
         if any((a.get("telegram_username") or "").casefold() == username.casefold()
@@ -682,7 +688,7 @@ def begin_storage_connection(body):
         if old and username.casefold() == (old.get("telegram_username") or "").casefold():
             return 409, {"ok": False, "error": "Use Reconnect Telegram for the same account."}
         if not any(a["role"] == "split" for a in accounts if a["id"] != replace_id) and role != "split":
-            return 400, {"ok": False, "error": "At least one account must have the split role."}
+            return 400, {"ok": False, "error": "Connect a primary account first."}
         account_id = "account-" + uuid.uuid4().hex
         account = {"id": account_id, "label": "Connect @" + username, "role": role,
                    "telegram_username": username, "rclone_remote": "teldrive-" + account_id,
@@ -809,8 +815,11 @@ def save_layout_draft(body):
             "telegram_username": username,
             "rclone_remote": previous.get("rclone_remote") or ("teldrive-" + acc_id),
         })
-    if not any(a["role"] == "split" for a in accounts):
-        return 400, {"ok": False, "error": "At least one account must have the split role."}
+    primary_count = sum(a["role"] == "split" for a in accounts)
+    if not primary_count:
+        return 400, {"ok": False, "error": "At least one primary account is required."}
+    if primary_count > 1 and sum(a["role"] == "split" for a in old_accs) <= 1:
+        return 400, {"ok": False, "error": "Use one primary account. Set additional accounts as backups."}
     used_mounts = set()
     for a in accounts:
         prev = old_by_id.get(a["id"])

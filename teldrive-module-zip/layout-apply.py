@@ -24,6 +24,7 @@ Env overrides:
   IMMICH_STORAGE, TD_HOME, TD_RCLONE, TD_RCONF
 """
 import fcntl
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import hashlib
 import json
@@ -201,7 +202,7 @@ def remote_path_exists(remote, path):
         return False
 
 
-def verify_primary_coverage(old_splits, target):
+def verify_primary_coverage(old_splits, target, inventories=None):
     """Require matching sizes and stored hashes before consolidating splits."""
     def inventory(remote):
         output = rclone(["lsjson", "-R", "--files-only", "--hash", "--hash-type", "teldrive",
@@ -213,10 +214,17 @@ def verify_primary_coverage(old_splits, target):
                 for entry in entries if entry["Path"] != ".immich"}
 
     try:
-        destination = inventory(target["rclone_remote"])
+        target_remote = target["rclone_remote"]
+        destination = inventory(target_remote)
+        if inventories is not None:
+            inventories[target_remote] = destination
         checked = missing = 0
         for account in old_splits:
-            for path, identity in inventory(account["rclone_remote"]).items():
+            remote = account["rclone_remote"]
+            original = inventory(remote)
+            if inventories is not None:
+                inventories[remote] = original
+            for path, identity in original.items():
                 checked += 1
                 if not identity[1] or destination.get(path) != identity:
                     missing += 1
@@ -235,11 +243,21 @@ def rejigger_links():
     if not os.path.isdir(UPLOAD):
         return
     storage = os.path.realpath(STORAGE)
-    for root, dirs, files in os.walk(UPLOAD):
-        for name in files:
-            p = os.path.join(root, name)
-            if not os.path.islink(p):
+    pending = [UPLOAD]
+    while pending:
+        root = pending.pop()
+        try:
+            with os.scandir(root) as iterator:
+                entries = list(iterator)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                pending.append(entry.path)
                 continue
+            if not entry.is_symlink():
+                continue
+            p = entry.path
             tgt = os.readlink(p)
             if not os.path.isabs(tgt):
                 tgt = os.path.normpath(os.path.join(root, tgt))
@@ -261,7 +279,8 @@ def rejigger_links():
             yield p, mount, rel
 
 
-def reconcile_stable_links(paths, old_splits, splits, backups, known_missing, approved_missing):
+def reconcile_stable_links(paths, old_splits, splits, backups, known_missing, approved_missing,
+                           inventories=None):
     remaining = {a["id"]: a for a in splits + backups}
     retired = {a["id"] for a in old_splits if a["id"] not in remaining or remaining[a["id"]]["role"] != "split"}
     if not paths or not retired:
@@ -274,6 +293,36 @@ def reconcile_stable_links(paths, old_splits, splits, backups, known_missing, ap
     split_by_id = {a["id"]: a for a in splits}
     readable_remotes = {a["rclone_remote"] for a in old_splits + splits + backups}
     failed, missing = 0, {}
+    verify_jobs = []
+
+    def verify_original(job):
+        rel, file, target, target_rel = job
+        dst_path = f"{target['rclone_remote']}:{REMOTE_PATH}/{target_rel}"
+        try:
+            result = rclone(["hashsum", "SHA-256", dst_path, "--download"])
+            hashes = result.stdout.split()
+            if result.returncode or not hashes or hashes[0].lower() != file["sha256"]:
+                raise OSError("destination content does not match")
+            mount = os.path.join(STORAGE, target["mount"])
+            path = os.path.join(mount, REMOTE_PATH, target_rel)
+            verify_mounted_file(RCLONE, mount, path, file["size"])
+            return version_for_stat(os.stat(path)), None
+        except (OSError, CatalogError, subprocess.SubprocessError) as error:
+            return None, error
+
+    def record_verified(job, result):
+        rel, file, target, target_rel = job
+        version, error = result
+        try:
+            if error is not None:
+                raise error
+            catalog.put_primary(rel, file["sha256"], file["size"], target["id"],
+                                target["rclone_remote"], target_rel, version)
+        except (OSError, CatalogError, subprocess.SubprocessError) as error:
+            log(f"BLOCKED: could not secure stable original {rel}: {error}")
+            return 1
+        return 0
+
     for rel in sorted(set(paths)):
         file = catalog.get_file(rel)
         locations = catalog.locations(rel)
@@ -285,8 +334,12 @@ def reconcile_stable_links(paths, old_splits, splits, backups, known_missing, ap
             continue
         if not any(loc["account"] in retired and loc["kind"] == "primary" for loc in locations):
             continue
-        sources = [loc for loc in locations if loc["remote"] in readable_remotes
-                   and remote_ok(loc["remote"]) and remote_path_exists(loc["remote"], REMOTE_PATH + "/" + loc["relpath"])]
+        sources = [
+            loc for loc in locations if loc["remote"] in readable_remotes and remote_ok(loc["remote"])
+            and (loc["relpath"] in inventories[loc["remote"]]
+                 if inventories is not None and loc["remote"] in inventories
+                 else remote_path_exists(loc["remote"], REMOTE_PATH + "/" + loc["relpath"]))
+        ]
         if not sources:
             if PLAN:
                 log("RETIREMENT_MISSING " + json.dumps(rel))
@@ -306,24 +359,28 @@ def reconcile_stable_links(paths, old_splits, splits, backups, known_missing, ap
         if PLAN:
             log(f"Stable original {rel}: verify on {target['id']}, keeping its Immich path")
             continue
+        job = (rel, file, target, target_rel)
+        if inventories is not None and target_rel in inventories.get(target["rclone_remote"], {}):
+            verify_jobs.append(job)
+            continue
         source = sources[0]
         src_path = f"{source['remote']}:{REMOTE_PATH}/{source['relpath']}"
         dst_path = f"{target['rclone_remote']}:{REMOTE_PATH}/{target_rel}"
         try:
             if not existing and rclone(["copyto", src_path, dst_path, "--immutable", "--checksum"]).returncode:
                 raise OSError("copy failed")
-            result = rclone(["hashsum", "SHA-256", dst_path, "--download"])
-            hashes = result.stdout.split()
-            if result.returncode or not hashes or hashes[0].lower() != file["sha256"]:
-                raise OSError("destination content does not match")
-            mount = os.path.join(STORAGE, target["mount"])
-            path = os.path.join(mount, REMOTE_PATH, target_rel)
-            verify_mounted_file(RCLONE, mount, path, file["size"])
-            catalog.put_primary(rel, file["sha256"], file["size"], target["id"],
-                                target["rclone_remote"], target_rel, version_for_stat(os.stat(path)))
         except (OSError, CatalogError, subprocess.SubprocessError) as error:
             log(f"BLOCKED: could not secure stable original {rel}: {error}")
             failed += 1
+            continue
+        failed += record_verified(job, verify_original(job))
+    if verify_jobs:
+        log(f"Verifying full content for {len(verify_jobs)} originals already on the proposed primary.")
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            for indexed, (job, result) in enumerate(zip(verify_jobs, executor.map(verify_original, verify_jobs)), 1):
+                failed += record_verified(job, result)
+                if indexed % 100 == 0 or indexed == len(verify_jobs):
+                    log(f"Content checks {indexed}/{len(verify_jobs)} complete, {failed} failed.")
     return failed, missing
 
 
@@ -389,7 +446,8 @@ def main():
     promoting_backup = (len(splits) == 1
                         and previous_roles.get(splits[0]["id"]) == "backup")
     consolidation = promoting_backup and all(a["id"] in backup_ids for a in old_splits)
-    if promoting_backup and not verify_primary_coverage(old_splits, splits[0]):
+    inventories = {} if promoting_backup else None
+    if promoting_backup and not verify_primary_coverage(old_splits, splits[0], inventories):
         return 1
     if COMMIT and not PLAN:
         expected = {os.path.join(STORAGE, a["mount"]) for a in splits}
@@ -418,7 +476,7 @@ def main():
     approved_missing = set(load(approved_path).get("files", [])) if approved_path else set()
     stable_paths = [rel for _, mount, rel in links if mount == STABLE_NAME]
     failed, newly_missing = reconcile_stable_links(stable_paths, old_splits, splits, backups,
-                                                   known_missing, approved_missing)
+                                                   known_missing, approved_missing, inventories)
     for link_path, mount, rel in todo:
         old = old_by_mount.get(mount)
         if not old:

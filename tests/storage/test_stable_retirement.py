@@ -65,9 +65,26 @@ class StableRetirementTest(unittest.TestCase):
                              remote_path_exists=lambda *_: True, rclone=rclone, log=lambda _: None,
                              verify_mounted_file=lambda *args: calls.append(args))
             self.assertEqual(reconcile(["video.mp4"], [source], [target], [], {}, set()), (0, {}))
-            self.assertEqual([x["account"] for x in catalog.locations("video.mp4")], ["new", "old"])
+            self.assertEqual([(x["account"], x["kind"]) for x in catalog.locations("video.mp4")],
+                             [("new", "primary"), ("old", "replica")])
             self.assertEqual([call[0] for call in calls[:2]], ["copyto", "hashsum"])
             self.assertEqual(calls[-1][-2:], (str(target_file), 4))
+
+            namespace.update(PLAN=True, remote_path_exists=lambda *_: self.fail("unexpected remote stat"))
+            self.assertEqual(reconcile(["video.mp4"], [target], [source], [target], {}, set(),
+                                       {"teldrive-new": {"video.mp4": (4, digest)}, "teldrive-old": {}}), (0, {}))
+
+            catalog.put_primary("video.mp4", digest, 4, "old", "teldrive-old", "video.mp4", "4:1")
+            calls.clear()
+            namespace["PLAN"] = False
+            inventory = {remote: {"video.mp4": (4, digest)} for remote in ("teldrive-old", "teldrive-new")}
+            self.assertEqual(reconcile(["video.mp4"], [source], [target], [], {}, set(), inventory), (0, {}))
+            self.assertEqual(calls[0], ["hashsum", "SHA-256", "teldrive-new:immich/upload/video.mp4", "--download"])
+            self.assertEqual(len(calls), 2)
+            catalog.put_primary("video.mp4", digest, 4, "old", "teldrive-old", "video.mp4", "4:1")
+            namespace["rclone"] = lambda _: SimpleNamespace(returncode=0, stdout="wrong-digest")
+            self.assertEqual(reconcile(["video.mp4"], [source], [target], [], {}, set(), inventory), (1, {}))
+            self.assertEqual(catalog.locations("video.mp4")[0]["account"], "old")
 
     def test_preview_counts_a_stable_original_on_the_unavailable_retired_split(self):
         with tempfile.TemporaryDirectory() as tmp:
