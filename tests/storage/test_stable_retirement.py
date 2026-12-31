@@ -13,6 +13,34 @@ from media_read_catalog import MediaCatalog
 
 
 class StableRetirementTest(unittest.TestCase):
+    def test_primary_coverage_rejects_missing_or_mismatched_split_files(self):
+        script = runpy.run_path(str(MODULE / "layout-apply.py"))
+        verify = script["verify_primary_coverage"]
+        first = {"rclone_remote": "a"}
+        second = {"rclone_remote": "b"}
+        target = {"rclone_remote": "c"}
+
+        def file(path, digest):
+            return {"Path": path, "Size": 5, "Hashes": {"teldrive": digest}}
+
+        inventories = {
+            "a": [file("first.jpg", "first")],
+            "b": [file("second.jpg", "second")],
+            "c": [file("first.jpg", "first")],
+        }
+
+        def rclone(args, timeout):
+            return SimpleNamespace(
+                returncode=0, stdout=json.dumps(inventories[args[-1].split(":")[0]]),
+            )
+
+        verify.__globals__.update(rclone=rclone, log=lambda _: None)
+        self.assertFalse(verify([first, second], target))
+        inventories["c"].append(file("second.jpg", "same-size-different-file"))
+        self.assertFalse(verify([first, second], target))
+        inventories["c"][-1] = file("second.jpg", "second")
+        self.assertTrue(verify([first, second], target))
+
     def test_retirement_verifies_the_replacement_and_keeps_the_stable_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

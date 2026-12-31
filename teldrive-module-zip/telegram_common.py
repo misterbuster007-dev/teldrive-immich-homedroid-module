@@ -310,12 +310,12 @@ def drive_trash(remote, binary, config):
             return []
         if not isinstance(entries, list):
             raise ValueError("Unexpected trash response.")
-        return [
-            {"id": row["id"], "name": str(row.get("name") or row["id"]),
+        return list({
+            row["id"]: {"id": row["id"], "name": str(row.get("name") or row["id"]),
              "kind": "folder" if row.get("kind") == "folder" else "file"}
             for row in entries if isinstance(row, dict) and isinstance(row.get("id"), str)
             and TRASH_ID.fullmatch(row["id"])
-        ]
+        }.values())
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise RuntimeError("Could not read Teldrive Trash for " + remote + ".") from exc
 

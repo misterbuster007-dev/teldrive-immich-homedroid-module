@@ -4,6 +4,7 @@ import runpy
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 MODULE = Path(__file__).resolve().parents[2] / "teldrive-module-zip"
@@ -83,3 +84,63 @@ class AccountIdentityTest(unittest.TestCase):
         self.assertEqual(self.active.read_bytes(), before)
         self.assertEqual(json.loads(path.read_text())["accounts"][1]["id"], pending["id"])
         self.assertNotIn("connectingAccount", wizard["STATE"])
+
+    def test_cancel_review_leaves_active_account_in_place(self):
+        wizard = self.save.__globals__
+        wizard.update(STATE={}, APPLY_JOB={})
+        before = self.active.read_bytes()
+        self.assertEqual(self.save({"accounts": [self.a]})[0], 200)
+        pending = self.active.with_name("layout-pending.json")
+        self.assertTrue(pending.exists())
+        self.assertEqual(wizard["handle_discard_layout"]()[0], 200)
+        self.assertFalse(pending.exists())
+        self.assertEqual(self.active.read_bytes(), before)
+
+    def test_reconnect_only_rotates_a_rejected_or_missing_key(self):
+        wizard = self.save.__globals__
+        wizard.update(STATE={"access_token": "fixture", "pendingAccountId": "c"})
+        repaired = []
+        wizard["handle_create_remote"] = lambda body: (
+            repaired.append(body["accountId"]) or (200, {"verified": True, "remote": "teldrive-c"}))
+        wizard["http_json"] = lambda *a, **k: (200, {"userId": 10, "username": "retired"})
+        for state in ("ready", "unavailable", "needs_key"):
+            wizard["storage_key_health"] = lambda account: (state, "fixture error")
+            code, result = wizard["refresh_me"](auto_create=True, session_only=True)
+            self.assertEqual(code, 200)
+            if state == "ready":
+                self.assertEqual(result["preservedRemote"], "teldrive-c")
+            elif state == "unavailable":
+                self.assertIn("autoRemoteError", result)
+            else:
+                self.assertEqual(result["autoRemote"], "teldrive-c")
+        self.assertEqual(repaired, ["c"])
+
+    def test_failed_key_probe_keeps_saved_config_and_revokes_candidate(self):
+        wizard = self.save.__globals__
+        config = self.active.with_name("rclone.conf")
+        original = "[teldrive-c]\ntype = teldrive\napi_key = fixture-old\nchunk_size = 512Mi\n"
+        config.write_text(original)
+        requests = []
+
+        def request(method, path, **kwargs):
+            requests.append((method, path))
+            return (201, {"secret": "fixture-new", "id": "candidate"}) if method == "POST" else (204, {})
+
+        wizard.update(RCLONE_CONF=str(config), STATE_DIR=str(config.parent), http_json=request,
+                      STATE={"access_token": "fixture", "user": {"accountId": "c"}})
+        with mock.patch.object(wizard["subprocess"], "run", return_value=mock.Mock(returncode=1)):
+            code, result = wizard["handle_create_remote"]({"accountId": "c"})
+        self.assertEqual(code, 400)
+        self.assertFalse(result["verified"])
+        self.assertEqual(config.read_text(), original)
+        self.assertIn(("DELETE", "/v1/api-keys/candidate"), requests)
+
+    def test_replacing_configured_key_keeps_other_remote_options(self):
+        wizard = self.save.__globals__
+        config = self.active.with_name("rclone.conf")
+        config.write_text("[teldrive-c]\napi_key = fixture-old\nchunk_size = 512Mi\n\n"
+                          "[teldrive-a]\napi_key = fixture-other\n")
+        wizard["RCLONE_CONF"] = str(config)
+        self.assertIsNone(wizard["_write_rclone_remote"]("teldrive-c", "fixture-new"))
+        self.assertIn("api_key = fixture-new\nchunk_size = 512Mi", config.read_text())
+        self.assertIn("[teldrive-a]\napi_key = fixture-other", config.read_text())

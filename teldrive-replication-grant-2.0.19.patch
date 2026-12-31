@@ -1,0 +1,242 @@
+diff --git a/internal/app/app.go b/internal/app/app.go
+index 07f163d..4674985 100644
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -257,6 +257,11 @@ func New(ctx context.Context, cfg config.Config, dependencies Dependencies) (*Ap
+ 		return nil, fmt.Errorf("configure trusted proxies: %w", err)
+ 	}
+ 	mux.Use(httpRequestLogger(dependencies.Logger, requestSecurity))
++	if secret := os.Getenv("TD_FORWARD_PROVISION_SECRET"); len(secret) >= 32 {
++		if grant, ok := telegramAccount.(replicationGranter); ok && cfg.Telegram.Backend == "remote" {
++			mux.Post("/v1/homedroid/replication/grant", replicationGrantHandler(secret, authenticator, sqlcgen.New(pool), grant))
++		}
++	}
+ 	routeApplication(mux, requestSecurity.middleware(browserCSRFMiddleware(sessionRenewalMiddleware(authService, httpServer))), webUI)
+ 
+ 	application := &App{
+diff --git a/internal/app/replication_grant.go b/internal/app/replication_grant.go
+new file mode 100644
+index 0000000..c2dc2bc
+--- /dev/null
++++ b/internal/app/replication_grant.go
+@@ -0,0 +1,84 @@
++package app
++
++import (
++	"context"
++	"crypto/subtle"
++	"encoding/json"
++	"errors"
++	"io"
++	"mime"
++	"net"
++	"net/http"
++	"regexp"
++	"time"
++
++	"github.com/jackc/pgx/v5"
++	"github.com/tgdrive/teldrive/v2/internal/api"
++	"github.com/tgdrive/teldrive/v2/internal/db/sqlcgen"
++)
++
++type replicationGranter interface {
++	GrantReplicationBot(context.Context, int64, int64, int64, string, bool) error
++}
++
++type replicationChannels interface {
++	GetChannelForUser(context.Context, sqlcgen.GetChannelForUserParams) (*sqlcgen.Channel, error)
++}
++
++var replicationBotUsername = regexp.MustCompile("^[A-Za-z0-9_]{5,32}$")
++
++func replicationGrantHandler(secret string, auth api.Authenticator, queries replicationChannels, grant replicationGranter) http.HandlerFunc {
++	return func(w http.ResponseWriter, r *http.Request) {
++		host, _, err := net.SplitHostPort(r.RemoteAddr)
++		ip := net.ParseIP(host)
++		if len(secret) < 32 || err != nil || ip == nil || !ip.IsLoopback() {
++			http.NotFound(w, r)
++			return
++		}
++		if subtle.ConstantTimeCompare([]byte(secret), []byte(r.Header.Get("X-Homedroid-Replication"))) != 1 {
++			http.Error(w, "Forbidden", http.StatusForbidden)
++			return
++		}
++		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
++		if err != nil || mediaType != "application/json" {
++			http.Error(w, "JSON required", http.StatusUnsupportedMediaType)
++			return
++		}
++		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
++		defer cancel()
++		identity, err := auth.AuthenticateAPIKey(ctx, r.Header.Get("X-API-Key"))
++		if err != nil || identity.UserID <= 0 {
++			http.Error(w, "Storage account key required", http.StatusUnauthorized)
++			return
++		}
++		var req struct {
++			ChannelID int64  `json:"channelId"`
++			BotID     int64  `json:"botId"`
++			Username  string `json:"botUsername"`
++			Role      string `json:"role"`
++		}
++		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
++		decoder.DisallowUnknownFields()
++		if decoder.Decode(&req) != nil || decoder.Decode(new(any)) != io.EOF ||
++			req.ChannelID <= 0 || req.BotID <= 0 || !replicationBotUsername.MatchString(req.Username) ||
++			(req.Role != "primary" && req.Role != "backup") {
++			http.Error(w, "Invalid grant request", http.StatusBadRequest)
++			return
++		}
++		if _, err := queries.GetChannelForUser(ctx, sqlcgen.GetChannelForUserParams{
++			UserID: identity.UserID, ChannelID: req.ChannelID,
++		}); err != nil {
++			if errors.Is(err, pgx.ErrNoRows) {
++				http.NotFound(w, r)
++			} else {
++				http.Error(w, "Could not check storage channel", http.StatusServiceUnavailable)
++			}
++			return
++		}
++		if err := grant.GrantReplicationBot(ctx, identity.UserID, req.ChannelID, req.BotID, req.Username, req.Role == "backup"); err != nil {
++			http.Error(w, "Channel owner session could not grant permissions", http.StatusConflict)
++			return
++		}
++		w.WriteHeader(http.StatusNoContent)
++	}
++}
+diff --git a/internal/app/replication_grant_test.go b/internal/app/replication_grant_test.go
+new file mode 100644
+index 0000000..338d8f8
+--- /dev/null
++++ b/internal/app/replication_grant_test.go
+@@ -0,0 +1,82 @@
++package app
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/jackc/pgx/v5"
++	"github.com/tgdrive/teldrive/v2/internal/api"
++	"github.com/tgdrive/teldrive/v2/internal/db/sqlcgen"
++)
++
++type testGrantAuth struct{}
++
++func (testGrantAuth) AuthenticateBearer(context.Context, string) (api.Identity, error) {
++	return api.Identity{}, api.ErrUnauthenticated
++}
++
++func (testGrantAuth) AuthenticateAPIKey(_ context.Context, key string) (api.Identity, error) {
++	if key != "test-key" {
++		return api.Identity{}, api.ErrUnauthenticated
++	}
++	return api.Identity{UserID: 11}, nil
++}
++
++type testGrantChannels struct{}
++
++func (testGrantChannels) GetChannelForUser(_ context.Context, query sqlcgen.GetChannelForUserParams) (*sqlcgen.Channel, error) {
++	if query.UserID != 11 || query.ChannelID != 22 {
++		return nil, pgx.ErrNoRows
++	}
++	return &sqlcgen.Channel{}, nil
++}
++
++type testGrantTarget struct {
++	calls  int
++	backup bool
++}
++
++func (g *testGrantTarget) GrantReplicationBot(_ context.Context, userID, channelID, botID int64, username string, backup bool) error {
++	if userID != 11 || channelID != 22 || botID != 33 || username != "example_bot" {
++		return pgx.ErrNoRows
++	}
++	g.calls++
++	g.backup = backup
++	return nil
++}
++
++func TestHomedroidReplicationGrant(t *testing.T) {
++	secret := strings.Repeat("x", 64)
++	primary := `{"channelId":22,"botId":33,"botUsername":"example_bot","role":"primary"}`
++	for _, tc := range []struct {
++		name, address, header, key, payload string
++		want                                int
++		calls                               int
++		backup                              bool
++	}{
++		{"remote", "192.0.2.9:123", secret, "test-key", primary, 404, 0, false},
++		{"no local secret", "127.0.0.1:123", "", "test-key", primary, 403, 0, false},
++		{"wrong account key", "127.0.0.1:123", secret, "bad", primary, 401, 0, false},
++		{"unregistered channel", "127.0.0.1:123", secret, "test-key", strings.Replace(primary, "22", "44", 1), 404, 0, false},
++		{"extra rights rejected", "127.0.0.1:123", secret, "test-key", strings.TrimSuffix(primary, "}") + `,"deleteMessages":true}`, 400, 0, false},
++		{"primary grant", "127.0.0.1:123", secret, "test-key", primary, 204, 1, false},
++		{"backup grant", "127.0.0.1:123", secret, "test-key", strings.Replace(primary, "primary", "backup", 1), 204, 1, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			target := &testGrantTarget{}
++			request := httptest.NewRequest(http.MethodPost, "/v1/homedroid/replication/grant", strings.NewReader(tc.payload))
++			request.RemoteAddr = tc.address
++			request.Header.Set("Content-Type", "application/json")
++			request.Header.Set("X-Homedroid-Replication", tc.header)
++			request.Header.Set("X-API-Key", tc.key)
++			reply := httptest.NewRecorder()
++			replicationGrantHandler(secret, testGrantAuth{}, testGrantChannels{}, target)(reply, request)
++			if reply.Code != tc.want || target.calls != tc.calls || target.backup != tc.backup {
++				t.Fatalf("status=%d calls=%d backup=%t", reply.Code, target.calls, target.backup)
++			}
++		})
++	}
++}
+diff --git a/internal/telegramstore/replication_grant.go b/internal/telegramstore/replication_grant.go
+new file mode 100644
+index 0000000..95fb364
+--- /dev/null
++++ b/internal/telegramstore/replication_grant.go
+@@ -0,0 +1,42 @@
++package telegramstore
++
++import (
++	"context"
++	"strings"
++
++	"github.com/gotd/td/tg"
++)
++
++// GrantReplicationBot limits the Telegram grant to a broadcast channel owned by
++// this user. It never registers the bot with Teldrive's upload-bot pool.
++func (a *GotdAccount) GrantReplicationBot(ctx context.Context, userID, channelID, botID int64, username string, backup bool) error {
++	if a == nil || a.runner == nil || userID <= 0 || channelID <= 0 || botID <= 0 || username == "" {
++		return ErrInvalidRequest
++	}
++	return a.runner.Run(ctx, userID, OperationManage, func(ctx context.Context, api *tg.Client) error {
++		channel, err := fullChannel(ctx, api, channelID)
++		if err != nil {
++			return err
++		}
++		if !isBroadcastChannel(channel) || !channel.Creator || channel.Left {
++			return ErrInvalidRequest
++		}
++		resolved, err := api.ContactsResolveUsername(ctx, &tg.ContactsResolveUsernameRequest{Username: username})
++		if err != nil {
++			return err
++		}
++		for _, candidate := range resolved.Users {
++			user, ok := candidate.(*tg.User)
++			if !ok || !user.Bot || user.ID != botID || !strings.EqualFold(user.Username, username) {
++				continue
++			}
++			_, err := api.ChannelsEditAdmin(ctx, &tg.ChannelsEditAdminRequest{
++				Channel: channel.AsInput(), UserID: user.AsInput(),
++				AdminRights: tg.ChatAdminRights{Other: true, PostMessages: backup},
++				Rank:        "Replication",
++			})
++			return err
++		}
++		return ErrInvalidRequest
++	})
++}

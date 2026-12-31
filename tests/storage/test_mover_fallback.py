@@ -1,4 +1,5 @@
 import hashlib
+import fcntl
 import importlib.util
 import json
 import os
@@ -77,8 +78,7 @@ class MoverStableLinkTest(unittest.TestCase):
 
         def fake_run(args, **kwargs):
             if "copyto" in args:
-                src = args[args.index("copyto") + 3]
-                target = args[args.index("copyto") + 4]
+                src, target = args[-2:]
                 rel = target.split(":immich/upload/", 1)[1]
                 mount = "teldrive-a"
                 dest = self.storage / mount / "immich" / "upload" / rel
@@ -104,7 +104,7 @@ class MoverStableLinkTest(unittest.TestCase):
         catalog = MediaCatalog(self.mover.CATALOG_FILE)
         seen = []
         fake_run, fake_output = self._fake_rclone()
-        with mock.patch.object(self.mover.subprocess, "run", fake_run), \
+        with mock.patch.object(self.mover, "run_upload", fake_run), \
              mock.patch.object(self.mover.subprocess, "check_output", fake_output), \
              mock.patch.object(self.mover, "verify_mounted_file", lambda *a, **k: None), \
              mock.patch.object(self.mover, "_fix_symlink_label", lambda *a: True), \
@@ -131,7 +131,7 @@ class MoverStableLinkTest(unittest.TestCase):
         original = os.stat(src, follow_symlinks=False)
         catalog = MediaCatalog(self.mover.CATALOG_FILE)
         fake_run, fake_output = self._fake_rclone()
-        with mock.patch.object(self.mover.subprocess, "run", fake_run), \
+        with mock.patch.object(self.mover, "run_upload", fake_run), \
              mock.patch.object(self.mover.subprocess, "check_output", fake_output), \
              mock.patch.object(self.mover, "verify_mounted_file", lambda *a, **k: None), \
              mock.patch.object(self.mover.os, "chown", lambda *a, **k: None), \
@@ -152,7 +152,7 @@ class MoverStableLinkTest(unittest.TestCase):
         src.write_bytes(self.data)
         original = os.stat(src, follow_symlinks=False)
         fake_run, fake_output = self._fake_rclone()
-        with mock.patch.object(self.mover.subprocess, "run", fake_run), \
+        with mock.patch.object(self.mover, "run_upload", fake_run), \
              mock.patch.object(self.mover.subprocess, "check_output", fake_output), \
              mock.patch.object(self.mover, "verify_mounted_file", lambda *a, **k: None), \
              mock.patch.object(self.mover, "_fix_symlink_label", lambda *a: True), \
@@ -160,6 +160,88 @@ class MoverStableLinkTest(unittest.TestCase):
             self.mover.move_verified(src, rel, "teldrive-a", "teldrive-a", original)
         destination = self.storage / "teldrive-a" / "immich" / "upload" / rel
         self.assertEqual(os.readlink(src), os.path.relpath(destination, src.parent))
+
+    def test_upload_progress_keeps_a_slow_process_alive(self):
+        worker = ("import json, sys, time\n"
+                  "for n in range(1, 7):\n"
+                  " print(json.dumps({'stats': {'bytes': n}}), file=sys.stderr, flush=True)\n"
+                  " time.sleep(0.08)\n")
+        self.mover.run_upload([sys.executable, "-c", worker], idle_seconds=0.3)
+
+    def test_upload_timeout_detects_repeated_stats_without_progress(self):
+        worker = ("import sys, time\n"
+                  "while True:\n"
+                  " print('{\"stats\":{\"bytes\":10}}', file=sys.stderr, flush=True)\n"
+                  " time.sleep(0.04)\n")
+        with self.assertRaisesRegex(TimeoutError, "No upload byte progress"):
+            self.mover.run_upload([sys.executable, "-c", worker], idle_seconds=0.25)
+
+    def test_upload_reports_error_and_redacts_credentials(self):
+        worker = ("import json, sys\n"
+                  "print(json.dumps({'level': 'error', 'msg': "
+                  "'session expired for tdk_example at https://private.invalid/a'}), file=sys.stderr)\n"
+                  "sys.exit(4)\n")
+        with self.assertRaisesRegex(OSError, r"rclone exit 4: session expired for \[key\] at \[URL\]"):
+            self.mover.run_upload([sys.executable, "-c", worker], idle_seconds=3)
+
+    def test_backup_runs_while_mover_holds_its_lock(self):
+        self.mover.ACCOUNTS = str(self.home / "accounts.json")
+        Path(self.mover.ACCOUNTS).write_text(json.dumps({"accounts": [
+            {"id": "a", "role": "split", "mount": "teldrive-a", "rclone_remote": "a"},
+            {"id": "c", "role": "backup", "rclone_remote": "c"},
+        ]}))
+        (self.storage / "upload" / ".immich").touch()
+        mounts = f"remote {self.storage}/teldrive-a fuse.rclone rw 0 0\n"
+        def fake_open(path, *args, **kwargs):
+            return mock.mock_open(read_data=mounts)() if path == "/proc/mounts" else open(path, *args, **kwargs)
+        settings = {"copyIntervalSeconds": 300}
+        engine = {"mover_settings": lambda: settings, "drives_needing_sign_in": lambda drives: []}
+        with open(self.mover.LOCK, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with mock.patch.object(self.mover, "open", fake_open, create=True), \
+                 mock.patch.object(self.mover.runpy, "run_path", return_value=engine), \
+                 mock.patch.object(self.mover, "copy_backups", return_value=0) as backup:
+                self.assertEqual(self.mover.main(backup_only=True), 0)
+        backup.assert_called_once_with([("a", "teldrive-a", "a")], [("c", "c")], settings)
+
+    def test_drain_finishes_active_upload_without_starting_another(self):
+        first = self.storage / "upload" / "first.mp4"
+        second = first.with_name("second.mp4")
+        for path in (first, second):
+            path.write_bytes(b"video")
+        started = []
+
+        def finish_current(src, *args, **kwargs):
+            started.append(src)
+            Path(self.mover.STORAGE_DRAIN).touch()
+
+        with mock.patch.object(self.mover, "move_verified", side_effect=finish_current):
+            self.mover.move_pending([(str(first), 5), (str(second), 5)],
+                                    [("a", "teldrive-a", "a")], 1, 1, {}, {},
+                                    lambda: None, lambda: None)
+        self.assertEqual(started, [str(first)])
+        self.assertTrue(second.is_file())
+
+    def test_replication_resumes_after_pause_without_primary_session(self):
+        self.mover.ACCOUNTS = str(self.home / "accounts.json")
+        Path(self.mover.ACCOUNTS).write_text(json.dumps({"accounts": [
+            {"id": "a", "role": "split", "mount": "teldrive-a", "rclone_remote": "a"},
+            {"id": "c", "role": "backup", "rclone_remote": "c"},
+            {"id": "d", "role": "backup", "rclone_remote": "d"},
+        ]}))
+        (self.storage / "upload" / ".immich").touch()
+        pause = Path(self.mover.STORAGE_DRAIN)
+        pause.parent.mkdir(parents=True, exist_ok=True)
+        settings = {"telegramReplication": 1}
+        engine = {"mover_settings": lambda: settings, "drives_needing_sign_in": lambda drives: ["a"]}
+        with mock.patch.object(self.mover.runpy, "run_path", return_value=engine), \
+                mock.patch.object(self.mover, "copy_backups", return_value=0) as backup:
+            pause.touch()
+            self.assertEqual(self.mover.main(backup_only=True), 0)
+            backup.assert_not_called()
+            pause.unlink()
+            self.assertEqual(self.mover.main(backup_only=True), 0)
+        backup.assert_called_once_with([], [("c", "c"), ("d", "d")], settings)
 
     def test_eligible_splits_skip_missing_session_drives(self):
         active = [("a", "teldrive-a", "teldrive-a"), ("b", "teldrive-b", "teldrive-b")]

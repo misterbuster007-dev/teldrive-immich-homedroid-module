@@ -242,6 +242,26 @@ class MediaCatalogTest(unittest.TestCase):
 
 
 class StableMountTest(unittest.TestCase):
+    def test_backup_mount_removes_only_empty_legacy_scaffolding(self):
+        accounts = {"accounts": [
+            {"id": "c", "role": "backup", "rclone_remote": "teldrive-c"},
+            {"id": "d", "role": "backup", "rclone_remote": "teldrive-d"},
+        ]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = media_read_mount.StableManager(str(root), str(root), str(root), str(root / "accounts"))
+            empty = root / ".stable-backups" / "c"
+            occupied = root / ".stable-backups" / "d"
+            for path in (empty, occupied):
+                (path / "immich" / "upload").mkdir(parents=True)
+            kept = occupied / "immich" / "upload" / "keep.txt"
+            kept.write_text("original")
+            with mock.patch.object(media_read_mount, "is_rclone_mount", return_value=False), \
+                    mock.patch.object(media_read_mount.subprocess, "run", return_value=mock.Mock(returncode=1)):
+                manager._ensure_backup_mounts(accounts)
+            self.assertEqual(list(empty.iterdir()), [])
+            self.assertEqual(kept.read_text(), "original")
+
     def test_existing_mount_with_old_server_port_is_replaced(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

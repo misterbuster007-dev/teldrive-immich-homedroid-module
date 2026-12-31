@@ -31,6 +31,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from telegram_common import last_media_copy
+from storage_retirement import cleanup_retired_accounts, retirement_records
 
 # Bind all interfaces by default so Tailscale and the local network can reach it.
 # The wizard login protects every API route.
@@ -714,6 +715,41 @@ def handle_save_layout(body):
         return save_layout_draft(body)
 
 
+def handle_discard_layout():
+    with LAYOUT_REQUEST_LOCK:
+        proposal = layout_proposal()
+        proc = APPLY_JOB.get("proc")
+        if os.path.exists(proposal + ".applying") or (proc is not None and proc.poll() is None):
+            return 409, {"ok": False, "error": "A storage change is still running."}
+        active = load_accounts().get("accounts", [])
+        candidate = STATE.get("connectingAccount")
+        draft = load_accounts(proposal).get("accounts", []) + ([candidate] if candidate else [])
+        staged = [a for a in draft if re.fullmatch(r"account-[a-f0-9]{32}", a.get("id") or "")
+                  and a.get("rclone_remote") == "teldrive-" + a["id"]]
+        try:
+            retired = retirement_records(staged, active, RCLONE_CONF)
+            if retired:
+                engine_path = backup_engine_path()
+                if not engine_path:
+                    return 409, {"ok": False, "error": "Could not clean up the unused connection. Try again."}
+                revoke = runpy.run_path(engine_path)["revoke_retired_storage_key"]
+                for account in retired:
+                    if account.get("key_digest"):
+                        revoke(account, account["key_digest"])
+                cleanup_retired_accounts(retired, active, RCLONE_CONF, lambda _: None, lambda *_: None)
+        except (OSError, ValueError, configparser.Error):
+            return 409, {"ok": False, "error": "Could not clean up the unused connection. Try again."}
+        try:
+            os.unlink(proposal)
+        except FileNotFoundError:
+            pass
+        if candidate:
+            STATE.pop("connectingAccount", None)
+            if (STATE.get("flow") or {}).get("accountId") == candidate["id"]:
+                STATE["flow"] = None
+        return 200, {"ok": True}
+
+
 def save_layout_draft(body):
     if os.path.exists(layout_proposal() + ".applying"):
         return 409, {"ok": False, "error": "Retry the current storage change before editing it."}
@@ -830,7 +866,8 @@ def save_layout_draft(body):
 
 def handle_status():
     pending = load_accounts(layout_proposal())
-    accts = pending if pending.get("accounts") else load_accounts()
+    active = load_accounts()
+    accts = pending if pending.get("accounts") else active
     lay = current_layout(accts)
     return {
         "teldriveUp": teldrive_up(),
@@ -839,6 +876,11 @@ def handle_status():
         "teldriveBin": teldrive_bin(),
         "layout": lay,
         "layoutPending": bool(pending.get("accounts")),
+        "layoutApplying": os.path.isfile(layout_proposal() + ".applying"),
+        "activeAccounts": [
+            {key: a.get(key) for key in ("id", "label", "role", "mount", "telegram_username", "rclone_remote")}
+            for a in active.get("accounts", [])
+        ],
         "connectingAccount": STATE.get("connectingAccount"),
         "layoutLabel": LAYOUTS.get(lay, {}).get("label", "Custom"),
         "moverSignInDrives": tg.mover_sign_in_drives(TD_STATE),
@@ -971,9 +1013,22 @@ def refresh_me(auto_create=False, session_only=False):
         "accountId": STATE.get("pendingAccountId"),
     }
     result = {"ok": True, "user": STATE["user"]}
-    if not auto_create or session_only or not account_id:
+    if not auto_create or not account_id:
         return 200, result
     if not acc:
+        return 200, result
+    if session_only:
+        key_state, issue = storage_key_health(acc)
+        if key_state == "ready":
+            result["preservedRemote"] = acc.get("rclone_remote")
+        elif key_state == "needs_key":
+            _, repaired = handle_create_remote({"accountId": account_id})
+            if repaired.get("verified"):
+                result["autoRemote"] = repaired.get("remote")
+            else:
+                result["autoRemoteError"] = repaired.get("error")
+        else:
+            result["autoRemoteError"] = issue
         return 200, result
     remote = acc.get("rclone_remote") or ("teldrive-" + acc["id"])
     config = configparser.ConfigParser(interpolation=None)
@@ -1845,6 +1900,72 @@ def handle_mover_settings(body=None):
         return 500, {"ok": False, "error": "Could not save mover and media copy settings."}
 
 
+def handle_replication_bot_setup(repair=False):
+    from telegram_replication import ReplicationError, provision_bot_channel, verify_bot_channel
+
+    token, _ = tg.load_creds()
+    if not token:
+        return 409, {"ok": False, "error": "Configure the Homedroid bot first."}
+    try:
+        reply = tg._request("getMe", token, timeout=8)
+        bot = reply.get("result") or {}
+        username = bot.get("username") or ""
+        if (not reply.get("ok") or bot.get("is_bot") is not True
+                or type(bot.get("id")) is not int or not USERNAME_RE.fullmatch(username)):
+            raise ValueError("Invalid bot identity")
+    except (OSError, ValueError, AttributeError):
+        return 503, {"ok": False, "error": "Could not verify the configured Homedroid bot."}
+    link = "https://t.me/" + username + "?startchannel&admin="
+    reports = []
+    remotes = configparser.ConfigParser(interpolation=None)
+    try:
+        remotes.read(RCLONE_CONF, encoding="utf-8")
+    except (OSError, configparser.Error):
+        return 503, {"ok": False, "error": "Could not read the connected storage accounts."}
+    for account in load_accounts().get("accounts", []):
+        account_name = account.get("telegram_username") or account.get("label") or account["id"]
+        report = {"account": account_name, "channels": []}
+        reports.append(report)
+        health, issue = storage_key_health(account)
+        if health != "ready":
+            report["error"] = issue
+            continue
+        key = remotes.get(account.get("rclone_remote", ""), "api_key", fallback="")
+        cursor = ""
+        seen_cursors = set()
+        while cursor not in seen_cursors:
+            seen_cursors.add(cursor)
+            path = "/v1/channels?limit=100"
+            if cursor:
+                path += "&cursor=" + urllib.parse.quote(cursor, safe="")
+            status, page = http_json("GET", path, headers={"X-API-Key": key}, timeout=8)
+            if status != 200 or not isinstance(page, dict) or not isinstance(page.get("items"), list):
+                report["error"] = "Could not list registered channels."
+                break
+            backup = account.get("role") == "backup"
+            for channel in page["items"]:
+                channel_report = {"name": channel.get("name") or str(channel.get("id")),
+                                  "role": "Backup" if backup else "Upload", "ready": False}
+                report["channels"].append(channel_report)
+                try:
+                    verify_bot_channel(token, bot["id"], channel.get("id"), backup=backup)
+                    channel_report["ready"] = True
+                except ReplicationError as error:
+                    channel_report["error"] = str(error)
+                    if repair and type(channel.get("id")) is int:
+                        try:
+                            provision_bot_channel(TD_STATE, TELDRIVE, key, channel["id"], bot, backup=backup)
+                            verify_bot_channel(token, bot["id"], channel["id"], backup=backup)
+                            channel_report.update(ready=True, error=None)
+                        except ReplicationError as grant_error:
+                            channel_report["error"] = str(grant_error)
+            cursor = page.get("nextCursor")
+            if not isinstance(cursor, str) or not cursor:
+                break
+    return 200, {"ok": True, "sourceLink": link + "manage_chat",
+                 "replicaLink": link + "post_messages", "accounts": reports}
+
+
 BOOTSTRAP_MAGIC = b"TDB1"
 
 def _xor_stream_backup(data, key, nonce):
@@ -2327,7 +2448,8 @@ def handle_apply_status():
     if len(out) > 12000:
         out = out[:12000] + "\n..."
     ok = None if running else (rc == 0)
-    return 200, {"running": running, "output": out, "ok": ok, "returncode": rc, "missingOriginals": missing}
+    return 200, {"running": running, "output": out, "ok": ok, "returncode": rc,
+                 "plan": job.get("plan"), "missingOriginals": missing}
 
 
 def _write_rclone_remote(remote, secret):
@@ -2344,14 +2466,21 @@ def _write_rclone_remote(remote, secret):
     except Exception as e:
         return "Cannot read rclone config: %s" % e
     pattern = re.compile(r"(?ms)^\[%s\]\n.*?(?=^\[|\Z)" % re.escape(remote))
-    text = pattern.sub("", text).rstrip() + "\n"
+    existing = pattern.search(text)
     block = (
         "[%s]\n"
         "type = teldrive\n"
         "api_host = %s\n"
         "api_key = %s\n"
     ) % (remote, TELDRIVE, secret)
-    text = text.rstrip() + "\n\n" + block
+    if existing:
+        previous = existing.group()
+        replaced, count = re.subn(r"(?m)^[ \t]*api_key[ \t]*=.*$", lambda _: "api_key = " + secret, previous)
+        if not count:
+            replaced = previous.rstrip() + "\napi_key = " + secret + "\n\n"
+        text = text[:existing.start()] + replaced + text[existing.end():]
+    else:
+        text = text.rstrip() + "\n\n" + block
     tmp = RCLONE_CONF + ".tmp-wizard"
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -2553,38 +2682,43 @@ def _delete_keys_by_name(name):
         pass
 
 
-def connection_identity_issue(account):
+def storage_key_health(account):
     remote = account.get("rclone_remote", "")
     expected = account.get("telegram_username") or ""
     if not expected:
-        return "Choose the Telegram username and connect this storage account."
+        return "unavailable", "Choose the Telegram username and connect this storage account."
     config = configparser.ConfigParser(interpolation=None)
     try:
         config.read(RCLONE_CONF, encoding="utf-8")
         key = config.get(remote, "api_key", fallback="")
         if not key:
-            return "Connect this storage account first."
+            return "needs_key", "The managed key is missing."
         status, user = http_json("GET", "/v1/me", headers={"X-API-Key": key}, timeout=8)
     except (OSError, ValueError, configparser.Error):
-        return "Could not verify the storage account connection."
+        return "unavailable", "Could not verify the storage account connection."
+    if status == 401:
+        return "needs_key", "The managed key was rejected."
     if status != 200 or not isinstance(user, dict):
-        return "Could not verify the storage account connection. Sign in or repair it."
+        return "unavailable", "Could not verify the storage account connection."
     if (user.get("username") or "").casefold() != expected.casefold():
-        return "The connection belongs to a different Telegram account. Repair it before continuing."
-    return None
+        return "needs_key", "The connection belongs to a different Telegram account."
+    return "ready", None
+
+
+def connection_identity_issue(account):
+    return storage_key_health(account)[1]
 
 
 def handle_check_connection(body):
     account = find_account(body.get("accountId"))
     if not account or not account.get("rclone_remote"):
         return 400, {"ok": False, "error": "Save this storage account first."}
-    issue = connection_identity_issue(account)
+    key_state, issue = storage_key_health(account)
     if issue:
-        return 200, {"ok": False, "error": issue}
+        return 200, {"ok": False, "reconnect": key_state == "needs_key", "error": issue}
     engine_path = backup_engine_path()
     if engine_path and runpy.run_path(engine_path)["drives_needing_sign_in"]([account["rclone_remote"]]):
-        return 200, {"ok": False, "error": "Telegram sign-in required for " + account["rclone_remote"]
-                     + ". Sign in without creating an rclone connection."}
+        return 200, {"ok": False, "reconnect": True, "error": "Telegram sign-in required."}
     try:
         result = subprocess.run(
             [rclone_bin(), "--config", RCLONE_CONF, "lsd", account["rclone_remote"] + ":"],
@@ -2593,7 +2727,7 @@ def handle_check_connection(body):
     except (OSError, subprocess.TimeoutExpired):
         return 200, {"ok": False, "error": "The connection test did not finish."}
     if result.returncode:
-        return 200, {"ok": False, "error": "Drive is not reachable. Sign in or repair its connection."}
+        return 200, {"ok": False, "error": "Drive is not reachable."}
     return 200, {"ok": True}
 
 
@@ -2617,24 +2751,32 @@ def handle_create_remote(body):
     if status != 201 or not payload.get("secret"):
         return 400, {"ok": False, "error": "Could not make the API key: " + err_message(payload, status)}
     key_id = payload.get("id")
-    err = _write_rclone_remote(remote, payload["secret"])
-    if err:
-        return 400, {"ok": False, "error": err}
+    error = None
     try:
-        p = subprocess.run(
-            [rclone_bin(), "--config", RCLONE_CONF, "ls", remote + ":"],
-            capture_output=True, text=True, timeout=90,
-        )
-    except Exception as e:
-        return 200, {"ok": True, "remote": remote, "verified": False,
-                     "error": "rclone did not run: " + str(e)}
-    out = (p.stdout or "").strip()
-    errtxt = (p.stderr or "").strip()
-    listing = [ln for ln in out.splitlines() if ln.strip()][:20]
-    if p.returncode != 0:
-        return 200, {"ok": False, "remote": remote, "verified": False,
-                     "error": "rclone test failed: " + (errtxt[-300:] or "exit %d" % p.returncode)}
-    return 200, {"ok": True, "remote": remote, "verified": True, "lines": listing,
+        config = configparser.ConfigParser(interpolation=None)
+        config.read(RCLONE_CONF, encoding="utf-8")
+        if not config.has_section(remote):
+            config[remote] = {"type": "teldrive", "api_host": TELDRIVE}
+        config[remote]["api_key"] = payload["secret"]
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=STATE_DIR) as probe:
+            config.write(probe)
+            probe.flush()
+            p = subprocess.run([rclone_bin(), "--config", probe.name, "--retries", "1", "lsd", remote + ":"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25)
+        if p.returncode:
+            error = "The new key could not list the drive. The saved connection was kept."
+        else:
+            error = _write_rclone_remote(remote, payload["secret"])
+    except (OSError, configparser.Error, subprocess.SubprocessError):
+        error = "Could not verify the new key. The saved connection was kept."
+    if error:
+        if key_id:
+            http_json("DELETE", "/v1/api-keys/" + key_id, token=STATE["access_token"])
+        return 400, {"ok": False, "verified": False, "error": error}
+    mount = acc.get("mount") or ""
+    if acc.get("role") == "split" and re.fullmatch(r"[a-z0-9][a-z0-9_-]*", mount):
+        save_accounts({"mount": mount}, os.path.join(TD_STATE, "refresh-mount-" + mount))
+    return 200, {"ok": True, "remote": remote, "verified": True, "lines": [],
                  "keyId": key_id}
 
 
@@ -2865,6 +3007,8 @@ class Handler(BaseHTTPRequestHandler):
                 if self.headers.get_content_type() != "application/json":
                     return self._send(400, {"ok": False, "error": "JSON request required."})
                 code, payload = handle_mover_settings(body)
+            elif path == "/api/replication/bot-setup":
+                code, payload = handle_replication_bot_setup(repair=body.get("repair") is True)
             elif path == "/api/login/start":
                 code, payload = handle_login_start(body)
             elif path == "/api/login/code":
@@ -2875,6 +3019,8 @@ class Handler(BaseHTTPRequestHandler):
                 code, payload = handle_test_remote(body)
             elif path == "/api/create-remote":
                 code, payload = handle_create_remote(body)
+            elif path == "/api/discard-layout":
+                code, payload = handle_discard_layout()
             elif path == "/api/check-connection":
                 code, payload = handle_check_connection(body)
             elif path == "/api/cleanup":

@@ -44,8 +44,10 @@
   .kv dd { margin: 0; word-break: break-word; }
   .warn { font-size: .85rem; opacity: .75; margin: 8px 0 0; }
   .warn.strong { color: var(--bad); opacity: 1; }
-  .accRow { border: 1px dashed var(--line); border-radius: 8px; padding: 8px; margin: 8px 0; }
-  .accRow .tag { font-weight: 600; min-width: 78px; }
+  .accRow { border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin: 8px 0; }
+  .storageAccountSummary { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:44px; cursor:pointer; }
+  .storageAccountSummary small { display:block; font-weight:normal; }
+  #accountRows .accRow > .row { margin-top:10px; }
   .box { border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin-top: 10px; }
   details summary { cursor: pointer; font-weight: 600; }
   details[open] summary { margin-bottom: 6px; }
@@ -229,28 +231,32 @@
   <div id="mainSections" class="hidden">
 
   <section>
-    <h2>1. Choose your setup</h2>
+    <h2>Storage</h2>
     <div class="row">
       <span id="tdState" class="pill">checking Teldrive...</span>
       <span id="layoutState" class="pill"></span>
     </div>
+    <div class="row">
+      <button id="addAcc" class="primary">Add account</button>
+    </div>
     <div id="accountRows"></div>
-    <div class="row">
-      <button id="addAcc">Add account</button>
-      <button id="saveLayout" class="primary">Save storage draft</button>
-      <button id="refresh">Refresh</button>
-    </div>
-    <p id="moverSignIn" class="warn hidden" role="status"></p>
-    <p class="warn"><b>split</b>: stores files. Each new file goes to the split account with the least data. All split accounts are mounted for Immich. <b>backup</b>: gets a full copy of every file. It is not mounted. You need at least one split account (1 to 10 accounts in total). Type the Telegram username (without @) and save. The wizard adds it to Teldrive's allowed users and restarts Teldrive (about 1 minute).</p>
+    <form id="storageConnect" class="accRow hidden">
+      <h3 id="storageConnectTitle">Connect account</h3>
+      <div class="row">
+        <label>Telegram username <input id="storageUsername" type="text" placeholder="@username" required></label>
+        <label>Role <select id="storageRole"><option value="split">Split</option><option value="backup">Backup</option></select></label>
+      </div>
+      <div class="row"><button id="cancelConnect" type="button">Back</button><button type="submit" class="primary">Connect account</button></div>
+    </form>
     <div id="layoutMsg" class="msg"></div>
-    <div class="row">
-      <button id="planApply">Preview storage change</button>
-      <button id="runApply" class="primary">Apply storage change</button>
+    <div id="storageReview" class="accRow hidden">
+      <h3 id="storageReviewTitle">Review storage change</h3>
+      <p id="storageReviewSummary"></p>
+      <div id="applyMsg" class="msg" role="status"></div>
+      <details id="storageDetails" class="hidden"><summary>File and connection details</summary><pre id="applyOut"></pre></details>
+      <button id="downloadMissingOriginals" class="hidden">Download missing originals list</button>
+      <div class="row"><button id="cancelStorage">Back</button><button id="confirmStorage" class="primary" disabled>Confirm</button></div>
     </div>
-    <p class="warn">After you add, remove or change an account, use <b>Preview</b>, then <b>Apply</b>. Apply moves or copies files and fixes the Immich links. It can take a long time.</p>
-    <div id="applyMsg" class="msg"></div>
-    <pre id="applyOut" class="hidden"></pre>
-    <button id="downloadMissingOriginals" class="hidden">Download missing originals list</button>
     <details id="moverSettings" class="box">
       <summary>Mover and media copy</summary>
       <div class="row">
@@ -260,8 +266,17 @@
       <div class="row">
         <label>Backup drive transfers <input id="mediaCopyTransfers" type="number" min="1" max="8" required /></label>
         <label>Copy interval (minutes) <input id="mediaCopyInterval" type="number" min="0.016666666666666666" max="10080" step="any" required /></label>
+        <label><input id="telegramReplication" type="checkbox" /> Forward encrypted media through the Homedroid bot</label>
       </div>
       <p>Media copies run from one source drive at a time. Set the database and recovery-file schedule in Backups.</p>
+      <button id="replicationBotSetup" type="button">Check forwarding permissions</button>
+      <button id="replicationBotGrant" type="button">Grant forwarding permissions</button>
+      <div id="replicationBotLinks" class="hidden">
+        <p>Open each link as the Telegram account that owns the channel. Select the storage channel and confirm the requested permissions.</p>
+        <a id="replicationSourceLink" target="_blank" rel="noopener noreferrer">Connect primary channel</a>
+        <a id="replicationReplicaLink" target="_blank" rel="noopener noreferrer">Connect backup channel</a>
+        <ul id="replicationChannelStatus"></ul>
+      </div>
       <button id="moverLimitSave" disabled>Save settings</button>
       <p id="moverLimitMessage" class="msg" role="status"></p>
     </details>
@@ -284,6 +299,7 @@
   <div id="accountLoginHome"></div>
   <section id="loginCard" class="hidden">
     <h3>Telegram sign-in</h3>
+    <button id="cancelStorageSignIn" type="button">Back</button>
     <div class="row">
       <label for="accountSel" class="hidden">Account</label>
       <select id="accountSel" class="hidden"></select>
@@ -420,6 +436,7 @@
       <p>The bot sends alerts and answers commands. Get a token from @BotFather and enter your chat ID.</p>
       <div class="row">
         <label>Bot token <input id="tgToken" type="password" placeholder="123456:ABC-DEF..." autocomplete="off" /></label>
+        <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">Create a bot in Telegram</a>
         <label>Chat ID <input id="tgChatId" placeholder="123456789" autocomplete="off" /></label>
         <button id="tgSave" class="primary">Save Telegram config</button>
       </div>
@@ -470,15 +487,11 @@
 const $ = (id) => document.getElementById(id);
 let status = null;
 let localAccounts = [];   // {id, label, role, telegram_username, mount, rclone_remote}
-let rowsDirty = false;
-let loginRowIndex = -1;
 const accountChecks = new Map();
-function blankRow(role) {
-  return { id: "", label: "", role, telegram_username: "", mount: "", rclone_remote: "" };
-}
 
-async function api(path, body) {
+async function api(path, body, signal) {
   const opt = { method: body === undefined ? "GET" : "POST", headers: {} };
+  if (signal) opt.signal = signal;
   if (body !== undefined) {
     opt.headers["Content-Type"] = "application/json";
     opt.body = JSON.stringify(body);
@@ -664,117 +677,110 @@ function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 }
 
+let expandedAccount = null;
+let storageIntent = null;
+let storageJobBusy = false;
+let healthCheckRunning = false;
+let healthCheckedAt = 0;
+let storageRowsSignature = "";
+
 function initialRowsFromStatus() {
-  const accts = (status && status.accounts) || [];
-  localAccounts = accts.map((a) => ({
-    id: a.id, label: a.label, role: a.role,
-    telegram_username: a.telegram_username || "",
-    mount: a.mount || "", rclone_remote: a.rclone_remote || "",
-  }));
-  if (!localAccounts.length) {
-    localAccounts = [blankRow("split")];
-  }
+  localAccounts = status.activeAccounts || status.accounts || [];
 }
 
 function renderRows() {
   const box = $("accountRows");
   const login = $("loginCard");
   $("accountLoginHome").appendChild(login);
-  box.innerHTML = "";
-  localAccounts.forEach((a, i) => {
-    const row = document.createElement("div");
+  box.replaceChildren();
+  for (const account of localAccounts) {
+    const row = document.createElement("details");
     row.className = "accRow";
-    const letter = String.fromCharCode(65 + i);
-    let html = '<div class="row">' +
-      '<span class="tag">Account ' + letter + '</span>' +
-      '<select class="role" data-i="' + i + '">' +
-        '<option value="split"' + (a.role === "split" ? " selected" : "") + '>split (stores files)</option>' +
-        '<option value="backup"' + (a.role === "backup" ? " selected" : "") +
-          (localAccounts.length === 1 ? " disabled" : "") + '>backup (full copy)</option>' +
-      '</select>' +
-      '<input class="short" type="text" data-i="' + i + '" value="' + esc(a.telegram_username) + '" placeholder="@username"' +
-        (a.id && a.telegram_username ? ' readonly aria-label="Connected Telegram username"' : ' aria-label="Telegram username"') + '>';
-    if (localAccounts.length > 1) {
-      html += '<button data-del="' + i + '">' + (a.id ? 'Plan retirement' : 'Discard row') + '</button>';
-    }
-    html += '</div>';
-    row.innerHTML = html;
-    box.appendChild(row);
-    if (!a.id) {
-      const connect = document.createElement("button");
-      connect.textContent = "Connect account";
-      connect.onclick = () => connectStorageAccount(i);
-      row.appendChild(connect);
-    } else {
-      const actions = document.createElement("div");
-      actions.className = "row";
-      const check = document.createElement("button");
-      check.textContent = "Test connection";
-      const repair = document.createElement("button");
-      repair.textContent = "Repair connection";
-      const reconnect = document.createElement("button");
-      reconnect.textContent = "Reconnect Telegram";
-      reconnect.onclick = () => openAccountSignIn(a.id, true, i);
-      const replace = document.createElement("button");
-      replace.textContent = "Replace account";
-      replace.onclick = () => {
-        rowsDirty = true;
-        localAccounts[i] = {...blankRow(a.role), replaceId: a.id};
-        renderRows();
-        box.querySelector('input.short[data-i="' + i + '"]').focus();
-        showMsg($("layoutMsg"), "Enter the replacement username and choose Connect account. The active drive stays in use until you apply the change.");
-      };
-      const message = document.createElement("span");
-      message.textContent = accountChecks.get(a.id) || "Connection unchecked";
-      check.onclick = async () => {
-        check.disabled = true;
-        try {
-          const result = await api("/api/check-connection", {accountId: a.id});
-          message.textContent = result.ok ? "Drive ready" : result.error || "Connection failed";
-          accountChecks.set(a.id, message.textContent);
-        } finally {
-          check.disabled = false;
-        }
-      };
-      repair.onclick = () => {
-        openAccountSignIn(a.id, false, i);
-        if (status.user?.accountId === a.id) replaceAccountKey(a.id);
-      };
-      actions.append(check, reconnect, repair, replace, message);
-      row.appendChild(actions);
-    }
-    if (loginRowIndex === i) row.appendChild(login);
-  });
-  login.classList.toggle("hidden", !box.contains(login));
-  box.querySelectorAll("input.short").forEach((el) => {
-    el.oninput = () => { rowsDirty = true; localAccounts[+el.dataset.i].telegram_username = el.value.trim().replace(/^@+/, ""); };
-    enterSubmits(el, $("saveLayout"));
-  });
-  box.querySelectorAll("select.role").forEach((el) => {
-    el.onchange = () => { rowsDirty = true; localAccounts[+el.dataset.i].role = el.value; };
-  });
-  box.querySelectorAll("button[data-del]").forEach((el) => {
-    el.onclick = () => {
-      rowsDirty = true;
-      const account = localAccounts[+el.dataset.del];
-      loginRowIndex = -1;
-      localAccounts.splice(+el.dataset.del, 1);
-      if (localAccounts.length === 1) localAccounts[0].role = "split";
-      renderRows();
-      if (account.id) showMsg($("layoutMsg"), "Retirement added to your edits. Save the draft, then preview and apply it.");
+    row.open = expandedAccount === account.id;
+    const health = accountChecks.get(account.id);
+    const needsSession = (status.moverSignInDrives || []).includes(account.rclone_remote);
+    const needsReconnect = Boolean(health?.reconnect || (!health?.ok && needsSession));
+    const state = !status.teldriveUp ? "Teldrive unavailable"
+      : needsReconnect ? "Needs sign-in" : health?.ok ? "Connected" : health ? "Unavailable" : "Checking";
+    const singlePrimary = localAccounts.filter(a => a.role === "split").length === 1;
+    const role = account.role === "split" ? (singlePrimary ? "Primary" : "Split") : "Backup";
+    const alias = account.telegram_username ? "@" + account.telegram_username : "Telegram account";
+    const title = document.createElement("summary");
+    title.className = "storageAccountSummary";
+    title.innerHTML = '<span><strong>' + esc(alias) + '</strong><small>' + role +
+      '</small></span><span class="pill ' + (health?.ok && !needsReconnect ? "ok" : "") + '">' + state + '</span>';
+    row.appendChild(title);
+    row.ontoggle = () => {
+      if (row.open) expandedAccount = account.id;
+      else if (expandedAccount === account.id) expandedAccount = null;
     };
-  });
+    const actions = document.createElement("div");
+    actions.className = "row";
+    function addAction(label, handler) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = label;
+      button.disabled = !!storageIntent || status.layoutPending || storageJobBusy;
+      button.onclick = handler;
+      actions.appendChild(button);
+    }
+    if (needsReconnect) addAction("Reconnect", () => {
+      storageIntent = {action: "reconnect", account};
+      openAccountSignIn(account.id, true);
+    });
+    addAction("Replace account", () => openStorageConnection(account));
+    if (account.role === "backup" && localAccounts.some(a => a.role === "split")) {
+      addAction("Make primary", () => makeStoragePrimary(account));
+    }
+    addAction("Remove account", () => removeStorageAccount(account));
+    row.appendChild(actions);
+    if (storageIntent?.action === "reconnect" && storageIntent.account.id === account.id) {
+      row.open = true;
+      row.appendChild(login);
+    }
+    box.appendChild(row);
+  }
+  if (storageIntent?.action !== "reconnect" && status.connectingAccount && storageIntent) {
+    $("storageConnect").after(login);
+  }
+  login.classList.toggle("hidden", login.parentElement.id === "accountLoginHome");
+  $("addAcc").disabled = !!storageIntent || status.layoutPending || storageJobBusy || localAccounts.length >= 10;
 }
 
-$("addAcc").onclick = () => {
-  if (localAccounts.length >= 10) return;
-  rowsDirty = true;
-  localAccounts.push(blankRow(localAccounts.some((a) => a.role === "split") ? "backup" : "split"));
-  renderRows();
-};
+async function refreshStorageHealth(force = false) {
+  if (healthCheckRunning || !status.teldriveUp || (!force && Date.now() - healthCheckedAt < 60000)) return;
+  healthCheckRunning = true;
+  try {
+    await Promise.all(localAccounts.filter(a => a.rclone_remote).map(async account => {
+      try {
+        accountChecks.set(account.id, await api("/api/check-connection", {accountId: account.id},
+                                               AbortSignal.timeout(35000)));
+      } catch {
+        accountChecks.set(account.id, {ok: false});
+      }
+    }));
+    healthCheckedAt = Date.now();
+    renderRows();
+  } finally {
+    healthCheckRunning = false;
+  }
+}
 
-function openAccountSignIn(accountId, sessionOnly, rowIndex) {
-  loginRowIndex = rowIndex;
+function openStorageConnection(account = null) {
+  storageIntent = {action: account ? "replace" : "add", account};
+  $("storageConnectTitle").textContent = account ? "Connect replacement" : "Connect account";
+  $("storageUsername").value = "";
+  $("storageRole").value = account?.role || "split";
+  $("storageRole").disabled = !!account;
+  $("storageRole").querySelector('[value="backup"]').disabled = !localAccounts.some(a => a.role === "split");
+  $("storageConnect").classList.remove("hidden");
+  renderRows();
+  $("storageUsername").focus();
+}
+
+$("addAcc").onclick = () => openStorageConnection();
+
+function openAccountSignIn(accountId, sessionOnly) {
   renderRows();
   render();
   $("accountSel").value = accountId;
@@ -782,68 +788,77 @@ function openAccountSignIn(accountId, sessionOnly, rowIndex) {
   $("loginSessionOnly").checked = sessionOnly;
   render();
   $("phone").focus();
-  showMsg($("loginMsg"), sessionOnly ? "Sign in again to renew this account's session." : "Sign in to connect this storage account.");
+  showMsg($("loginMsg"), sessionOnly ? "Sign in again to restore this connection." : "Sign in to connect this account.");
 }
 
-async function replaceAccountKey(accountId) {
-  showMsg($("loginMsg"), "Creating and testing the connection for this account…");
-  const result = await api("/api/create-remote", {accountId});
-  const verified = result.ok && result.verified;
-  showMsg($("loginMsg"), verified ? "Connection repaired." : result.error || "Could not verify the connection.",
-    verified ? "ok" : "bad");
-}
-
-async function connectStorageAccount(index) {
-  const {telegram_username, role, replaceId} = localAccounts[index];
-  if (!telegram_username) return showMsg($("layoutMsg"), "Enter the Telegram username first.", "bad");
-  showMsg($("layoutMsg"), "Preparing Telegram sign-in. A new allowed user may require Teldrive to restart.");
-  const result = await api("/api/connect-account", {telegram_username, role, replaceId});
-  if (!result.ok) return showMsg($("layoutMsg"), result.error || "Could not start the connection.", "bad");
-  status.connectingAccount = result.account;
-  openAccountSignIn(result.account.id, false, index);
-}
-
-$("saveLayout").onclick = async () => {
-  if (localAccounts.some(a => !a.id)) {
-    return showMsg($("layoutMsg"), "Connect each new account before saving storage changes.", "bad");
+$("storageConnect").onsubmit = async event => {
+  event.preventDefault();
+  const intent = storageIntent;
+  if (!intent || storageJobBusy) return;
+  const username = $("storageUsername").value.trim().replace(/^@+/, "");
+  if (!/^[A-Za-z0-9_]{2,32}$/.test(username)) return showMsg($("layoutMsg"), "Enter a valid Telegram username.", "bad");
+  storageJobBusy = true;
+  showMsg($("layoutMsg"), "Preparing Telegram sign-in…");
+  try {
+    const result = await api("/api/connect-account", {telegram_username: username,
+      role: $("storageRole").value, replaceId: intent.account?.id});
+    if (!result.ok) return showMsg($("layoutMsg"), result.error || "Could not start sign-in.", "bad");
+    status.connectingAccount = result.account;
+    $("storageConnect").classList.add("hidden");
+    openAccountSignIn(result.account.id, false);
+    showMsg($("layoutMsg"), "");
+  } catch (error) {
+    showMsg($("layoutMsg"), error.message || "Could not start sign-in.", "bad");
+  } finally {
+    storageJobBusy = false;
   }
-  for (const a of localAccounts) {
-    if (a.telegram_username && !/^[A-Za-z0-9_]{2,32}$/.test(a.telegram_username)) {
-      return showMsg($("layoutMsg"), "Bad username: " + a.telegram_username + ". Use letters, numbers and _ only.", "bad");
-    }
-  }
-  $("saveLayout").disabled = true;
-  showMsg($("layoutMsg"), "Saving layout...");
-  const body = {
-    layout: "custom",
-    accounts: localAccounts.map((a) => ({ id: a.id || undefined, role: a.role, telegram_username: a.telegram_username || "" })),
-  };
-  if (body.accounts.some((a) => a.telegram_username)) {
-    showMsg($("layoutMsg"), "Saving layout and checking allowed users. Teldrive may restart (about 1 minute)...");
-  }
-  const r = await api("/api/layout", body);
-  $("saveLayout").disabled = false;
-  if (!r.ok) return showMsg($("layoutMsg"), r.error || "Save failed.", "bad");
-  rowsDirty = false;
-  await refresh(true);
-  let text = r.staged ? "Storage draft saved. Your active layout stays in use." : "Initial storage layout saved.";
-  if (r.added && r.added.length) text += " Added to Teldrive allowed users: " + r.added.join(", ") + ".";
-  if (r.added && r.added.length) text += r.restarted ? " Teldrive restarted." : " Warning: Teldrive did not restart.";
-  if (r.warning) text += " " + r.warning;
-  const ch = r.changes || {};
-  const retired = ch.retired || [];
-  const newBk = ch.newBackups || [];
-  const newSp = ch.newSplits || [];
-  if (retired.length || newBk.length || newSp.length) {
-    let parts = [];
-    if (retired.length) parts.push(retired.length + " old split account(s) to move");
-    if (newBk.length) parts.push(newBk.length + " new backup account(s) to fill");
-    if (newSp.length) parts.push(newSp.length + " new split account(s)");
-    text += " Storage change: " + parts.join(", ") + ". Use Preview storage change, then Apply storage change.";
-  }
-  showMsg($("layoutMsg"), text, r.warning ? "bad" : "ok");
 };
 
+$("cancelConnect").onclick = () => cancelStorageChange();
+
+async function makeStoragePrimary(account) {
+  if (!localAccounts.some(a => a.role === "split") || account.role !== "backup") return;
+  storageIntent = {action: "promote", account};
+  storageJobBusy = true;
+  renderRows();
+  try {
+    const accounts = localAccounts.map(a => ({
+      ...a,
+      role: a.id === account.id ? "split" : "backup",
+    }));
+    const result = await api("/api/layout", {accounts});
+    if (!result.ok) throw new Error(result.error || "Could not prepare the primary switch.");
+    await refresh(true);
+  } catch (error) {
+    storageIntent = null;
+    showMsg($("layoutMsg"), error.message, "bad");
+  } finally {
+    storageJobBusy = false;
+    renderRows();
+  }
+  if (status.layoutPending && storageIntent) await reviewStorageChange();
+}
+
+async function removeStorageAccount(account) {
+  if (account.role === "split" && localAccounts.filter(a => a.role === "split").length === 1) {
+    return showMsg($("layoutMsg"), "Replace this account before removing your last split.", "bad");
+  }
+  storageIntent = {action: "remove", account};
+  storageJobBusy = true;
+  renderRows();
+  try {
+    const result = await api("/api/layout", {accounts: localAccounts.filter(a => a.id !== account.id)});
+    if (!result.ok) throw new Error(result.error || "Could not prepare removal.");
+    await refresh(true);
+  } catch (error) {
+    storageIntent = null;
+    showMsg($("layoutMsg"), error.message, "bad");
+  } finally {
+    storageJobBusy = false;
+    renderRows();
+  }
+  if (status.layoutPending && storageIntent) await reviewStorageChange();
+}
 function render() {
   const firstRun = !!status.firstRun;
       $("firstRunSection").classList.toggle("hidden", !firstRun);
@@ -854,13 +869,9 @@ function render() {
   const up = !!status.teldriveUp;
   $("tdState").textContent = up ? "Teldrive is running" : "Teldrive is not reachable";
   $("tdState").className = "pill " + (up ? "ok" : "bad");
-  $("layoutState").textContent = status.layoutPending ? "Draft saved" : "Layout: " + (status.layoutLabel || "Custom");
-  $("layoutState").className = "pill";
-  const missingSessions = status.moverSignInDrives || [];
-  $("moverSignIn").classList.toggle("hidden", !missingSessions.length);
-  $("moverSignIn").textContent = missingSessions.length
-    ? "Telegram sign-in required for " + missingSessions.join(", ") + ". Sign in without creating an rclone connection."
-    : "";
+  $("layoutState").textContent = status.layoutApplying ? "Storage change in progress"
+    : status.layoutPending ? "Review pending" : "";
+  $("layoutState").className = status.layoutPending || status.layoutApplying ? "pill" : "hidden";
 
   const accts = [...(status.accounts || []), ...(status.connectingAccount ? [status.connectingAccount] : [])];
   const sel = $("accountSel");
@@ -916,14 +927,26 @@ async function refresh(refreshRows) {
     if (status.setupRequired || /login|setup/i.test(status.error)) initAuth();
     return;
   }
-  if (refreshRows || !rowsDirty) {
-    initialRowsFromStatus();
+  initialRowsFromStatus();
+  const signature = JSON.stringify([localAccounts, status.layoutPending, status.layoutApplying,
+                                   status.moverSignInDrives, status.teldriveUp]);
+  if (refreshRows || storageRowsSignature !== signature) {
+    storageRowsSignature = signature;
     renderRows();
   }
   render();
+  if (!status.firstRun) void refreshStorageHealth();
+  if (status.layoutPending && !storageIntent && !storageJobBusy) {
+    const proposed = status.accounts || [];
+    const removed = localAccounts.find(a => !proposed.some(b => b.id === a.id));
+    const added = proposed.find(a => !localAccounts.some(b => b.id === a.id));
+    const promoted = !removed && !added && proposed.find(a =>
+      a.role === "split" && localAccounts.some(b => b.id === a.id && b.role === "backup"));
+    storageIntent = promoted ? {action: "promote", account: promoted}
+      : {action: removed ? (added ? "replace" : "remove") : "add", account: removed};
+    void reviewStorageChange();
+  }
 }
-
-$("refresh").onclick = () => refresh(true);
 
 let previewMissingOriginals = [];
 $("downloadMissingOriginals").onclick = () => {
@@ -935,59 +958,130 @@ $("downloadMissingOriginals").onclick = () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 
-async function runApply(plan, confirmMissing = false) {
-  if (plan) {
-    previewMissingOriginals = [];
-    $("downloadMissingOriginals").classList.add("hidden");
-  }
-  $("planApply").disabled = true;
-  $("runApply").disabled = true;
-  showMsg($("applyMsg"), plan ? "Checking storage change..." : "Applying storage change. Keep this page open...");
-  try {
-    const r = await api("/api/apply-layout", { plan, confirmMissing });
-    if (!r.ok && !r.started) {
-      showMsg($("applyMsg"), r.error || "Failed.", "bad");
-      return;
+async function waitForStorageJob(plan, confirmMissing = false) {
+  const response = await api("/api/apply-layout", {plan, confirmMissing});
+  if (!response.ok) throw new Error(response.error || "Could not start the storage change.");
+  while (true) {
+    const job = await api("/api/apply-status");
+    if (job.error) throw new Error(job.error);
+    $("storageDetails").classList.toggle("hidden", !job.output);
+    $("applyOut").textContent = job.output || "";
+    if (!job.running) {
+      if (!job.ok) throw new Error("The storage check could not finish. See the details.");
+      return job;
     }
-    while (true) {
-      await new Promise((res) => setTimeout(res, 2000));
-      const s = await api("/api/apply-status");
-      const out = $("applyOut");
-      out.classList.toggle("hidden", !s.output);
-      out.textContent = s.output || "";
-      if (!s.running) {
-        if (s.ok) {
-          if (plan) {
-            previewMissingOriginals = s.missingOriginals || [];
-            $("downloadMissingOriginals").classList.toggle("hidden", !previewMissingOriginals.length);
-          }
-          const message = plan && previewMissingOriginals.length
-            ? previewMissingOriginals.length + " originals have no readable copy. Review the list before applying."
-            : plan ? "Preview done. No files changed." : "Storage change applied.";
-          showMsg($("applyMsg"), message, previewMissingOriginals.length && plan ? "bad" : "ok");
-          if (!plan) await refresh(true);
-        }
-        else showMsg($("applyMsg"), "Failed. See output above.", "bad");
+    await new Promise(resolve => setTimeout(resolve, 2000));
+  }
+}
+
+async function reviewStorageChange() {
+  const intent = storageIntent;
+  if (!intent || storageJobBusy) return;
+  storageJobBusy = true;
+  previewMissingOriginals = [];
+  $("downloadMissingOriginals").classList.add("hidden");
+  $("storageReview").classList.remove("hidden");
+  $("storageDetails").classList.add("hidden");
+  $("confirmStorage").disabled = true;
+  $("cancelStorage").disabled = true;
+  const label = {remove: "Remove account", replace: "Replace account", add: "Add account",
+                 promote: "Make primary"}[intent.action];
+  $("storageReviewTitle").textContent = label;
+  $("confirmStorage").textContent = label;
+  const subject = intent.account?.telegram_username;
+  $("storageReviewSummary").textContent = subject ? "@" + subject : "";
+  showMsg($("applyMsg"), "Checking files and available copies…");
+  try {
+    let job;
+    if (status.layoutApplying) {
+      job = await api("/api/apply-status");
+      while (job.running) {
+        showMsg($("applyMsg"), "Applying the storage change…");
+        $("storageDetails").classList.toggle("hidden", !job.output);
+        $("applyOut").textContent = job.output || "";
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        job = await api("/api/apply-status");
+      }
+      if (job.ok && job.plan === false) {
+        storageIntent = null;
+        $("storageReview").classList.add("hidden");
+        await refresh(true);
         return;
       }
     }
-  } catch (e) {
-    showMsg($("applyMsg"), "Error: " + e, "bad");
+    job = await waitForStorageJob(true);
+    previewMissingOriginals = job.missingOriginals || [];
+    $("downloadMissingOriginals").classList.toggle("hidden", !previewMissingOriginals.length);
+    const proposed = status.accounts || [];
+    const proposedBackups = proposed.filter(a => a.role === "backup").length;
+    if (previewMissingOriginals.length) {
+      showMsg($("applyMsg"), previewMissingOriginals.length + " originals have no readable copy. Their Immich records will remain. Review the list before continuing.", "bad");
+    } else if (intent.action === "promote") {
+      showMsg($("applyMsg"), "New uploads will go to this account. The previous upload accounts become backups. If Telegram forwarding is enabled, update the bot permissions for the channels that changed roles.", "ok");
+    } else if (intent.action === "add") {
+      const added = proposed.find(a => !localAccounts.some(b => b.id === a.id));
+      showMsg($("applyMsg"), added?.role === "backup"
+        ? "The new backup will copy files from the split drives."
+        : "The new split will receive new uploads. Existing files stay where they are.", "ok");
+    } else {
+      const effect = intent.account?.role === "backup"
+        ? (proposedBackups ? "The remaining backup connections will stay in use." : "This layout will have no backup drive.")
+        : "Files that need to move will be verified before the old connection is removed.";
+      showMsg($("applyMsg"), effect, proposedBackups ? "ok" : "");
+    }
+    $("confirmStorage").disabled = false;
+  } catch (error) {
+    showMsg($("applyMsg"), error.message, "bad");
+    $("confirmStorage").textContent = "Retry";
+    $("confirmStorage").disabled = false;
   } finally {
-    $("planApply").disabled = false;
-    $("runApply").disabled = false;
+    storageJobBusy = false;
+    $("cancelStorage").disabled = Boolean(status.layoutApplying);
+    renderRows();
   }
 }
-$("planApply").onclick = () => runApply(true);
-$("runApply").onclick = () => {
-  const missing = previewMissingOriginals.length;
-  const prompt = missing
-    ? "Retire this account with " + missing + " originals missing? Their Immich records will be kept."
-    : "Apply this storage change and remove managed connections for retired accounts?";
-  if (!confirm(prompt)) return;
-  runApply(false, missing > 0);
-};
 
+async function cancelStorageChange() {
+  if (storageJobBusy || status.layoutApplying) return;
+  if (status.layoutPending || status.connectingAccount) {
+    const result = await api("/api/discard-layout", {}).catch(() => null);
+    if (!result?.ok) return showMsg($("applyMsg"), result?.error || "Could not cancel this change.", "bad");
+  }
+  storageIntent = null;
+  $("storageConnect").classList.add("hidden");
+  $("storageReview").classList.add("hidden");
+  await refresh(true);
+}
+
+$("cancelStorage").onclick = cancelStorageChange;
+$("cancelStorageSignIn").onclick = cancelStorageChange;
+$("confirmStorage").onclick = async () => {
+  if (storageJobBusy) return;
+  if ($("confirmStorage").textContent === "Retry") return reviewStorageChange();
+  if (previewMissingOriginals.length && !confirm("Continue with " + previewMissingOriginals.length +
+      " originals missing? Their Immich records will remain.")) return;
+  storageJobBusy = true;
+  $("confirmStorage").disabled = true;
+  $("cancelStorage").disabled = true;
+  showMsg($("applyMsg"), "Applying the storage change…");
+  try {
+    await waitForStorageJob(false, previewMissingOriginals.length > 0);
+    storageIntent = null;
+    $("storageReview").classList.add("hidden");
+    showMsg($("layoutMsg"), "Storage change complete.", "ok");
+    await refresh(true);
+    void refreshStorageHealth(true);
+  } catch (error) {
+    showMsg($("applyMsg"), error.message, "bad");
+    $("confirmStorage").textContent = "Retry";
+    $("confirmStorage").disabled = false;
+    await refresh();
+  } finally {
+    storageJobBusy = false;
+    $("cancelStorage").disabled = Boolean(status.layoutApplying);
+    renderRows();
+  }
+};
 $("accountSel").onchange = render;
 $("realAccount").onchange = render;
 
@@ -1035,11 +1129,7 @@ $("verifyCode").onclick = async () => {
   $("code").value = "";
   await refresh(!!r.accountConnected);
   if (r.needPassword) return showMsg($("loginMsg"), "Password needed. Enter the two-step password.", "ok");
-  let text = "Logged in as " + (r.user && r.user.username ? r.user.username : "Telegram user") + ".";
-  if (r.autoRemote) text += " Remote " + r.autoRemote + " created and tested.";
-  else if (r.preservedRemote) text += " Existing rclone connection kept.";
-  else if (r.autoRemoteError) text += " Remote not created: " + r.autoRemoteError + ". Open Advanced and diagnostics at the bottom to repair it.";
-  showMsg($("loginMsg"), text, r.autoRemoteError ? "bad" : "ok");
+  await finishStorageSignIn(r);
 };
 
 $("verifyPw").onclick = async () => {
@@ -1050,12 +1140,24 @@ $("verifyPw").onclick = async () => {
   $("password").value = "";
   if (!r.ok) return showMsg($("loginMsg"), r.error || "Password failed.", "bad");
   await refresh(!!r.accountConnected);
-  let text = "Logged in as " + (r.user && r.user.username ? r.user.username : "Telegram user") + ".";
-  if (r.autoRemote) text += " Remote " + r.autoRemote + " created and tested.";
-  else if (r.preservedRemote) text += " Existing rclone connection kept.";
-  else if (r.autoRemoteError) text += " Remote not created: " + r.autoRemoteError + ". Open Advanced and diagnostics at the bottom to repair it.";
-  showMsg($("loginMsg"), text, r.autoRemoteError ? "bad" : "ok");
+  await finishStorageSignIn(r);
 };
+
+async function finishStorageSignIn(result) {
+  if (result.autoRemoteError) return showMsg($("loginMsg"), result.autoRemoteError, "bad");
+  if (result.accountConnected && status.layoutPending) {
+    renderRows();
+    return reviewStorageChange();
+  }
+  if (storageIntent?.action === "reconnect" || result.accountConnected) {
+    storageIntent = null;
+    renderRows();
+    showMsg($("layoutMsg"), result.preservedRemote ? "Reconnected. The existing key was kept." : "Connection verified.", "ok");
+    void refreshStorageHealth(true);
+    return;
+  }
+  showMsg($("loginMsg"), "Telegram sign-in complete.", "ok");
+}
 
 $("runReal").onclick = async () => {
   const accountId = $("realAccount").value;
@@ -1205,7 +1307,8 @@ async function checkTrashCleanup(remote) {
     $("trashClearFinished").classList.add("hidden");
     return;
   }
-  const result = await api("/api/trash/status", { ids: [...receipts.keys()], remote }).catch(() => null);
+  const result = await api("/api/trash/status", { ids: [...receipts.keys()], remote },
+                           AbortSignal.timeout(20000)).catch(() => null);
   if (!$("trashCard").open || $("trashDrive").value !== remote) return;
   const states = result?.states || {};
   const labels = {
@@ -1234,10 +1337,11 @@ async function loadDriveTrash() {
   updateTrashButtons();
   if (!remote) return showMsg($("trashMessage"), "No drives configured.");
   showMsg($("trashMessage"), "Reading Trash…");
-  const result = await api("/api/trash/list", { remote }).catch(() => null);
+  const result = await api("/api/trash/list", { remote }, AbortSignal.timeout(20000)).catch(() => null);
   if ($("trashDrive").value !== remote) return;
   if (!result?.ok) return showMsg($("trashMessage"), result?.error || "Could not read Trash.", "bad");
-  for (const entry of result.entries) {
+  const entries = [...new Map(result.entries.map(entry => [entry.id, entry])).values()];
+  for (const entry of entries) {
     const row = document.createElement("label");
     row.className = "field";
     const box = document.createElement("input");
@@ -1248,7 +1352,7 @@ async function loadDriveTrash() {
     row.append(box, " " + entry.name + (entry.kind === "folder" ? " (folder)" : ""));
     list.append(row);
   }
-  showMsg($("trashMessage"), result.entries.length ? "Select the items you want to permanently delete." : "Trash is empty.");
+  showMsg($("trashMessage"), entries.length ? "Select the items you want to permanently delete." : "Trash is empty.");
   updateTrashButtons();
   if (!trashBusy) checkTrashCleanup(remote);
 }
@@ -1282,7 +1386,8 @@ $("trashClearFinished").onclick = () => {
 };
 $("trashDelete").onclick = async () => {
   const remote = $("trashDrive").value;
-  const selected = [...$("trashRows").querySelectorAll("input:checked")];
+  const selected = [...new Map([...$("trashRows").querySelectorAll("input:checked")]
+    .map(input => [input.value, input])).values()];
   if (trashBusy || !selected.length) return;
   const receipts = trashReceipts.get(remote) || new Map();
   if (receipts.size + selected.length > 200) {
@@ -1294,9 +1399,10 @@ $("trashDelete").onclick = async () => {
   updateTrashButtons();
   for (const input of $("trashRows").querySelectorAll("input")) input.disabled = true;
   try {
-    for (const { value: id, dataset: { name } } of selected) {
-      showMsg($("trashMessage"), "Queuing " + name + " for permanent deletion…");
-      const result = await api("/api/trash/purge", { remote, id, confirmed: true }).catch(() => null);
+    for (const [index, { value: id, dataset: { name } }] of selected.entries()) {
+      showMsg($("trashMessage"), "Queuing " + (index + 1) + " of " + selected.length + " · " + name);
+      const result = await api("/api/trash/purge", { remote, id, confirmed: true },
+                               AbortSignal.timeout(55000)).catch(() => null);
       const tracked = result?.queued || result?.checkId || id;
       receipts.set(tracked, { name, error: result?.ok ? "" : result?.error || "Could not confirm deletion." });
     }
@@ -1823,7 +1929,39 @@ enterSubmits($("authSetupPw"), $("authSetupBtn"));
 enterSubmits($("authSetupPw2"), $("authSetupBtn"));
 enterSubmits($("authLoginUser"), $("authLoginBtn"));
 enterSubmits($("authLoginPw"), $("authLoginBtn"));
-const moverInputs = ["moverLimit", "moverPerDrive", "mediaCopyTransfers", "mediaCopyInterval"].map(id => $(id));
+const moverInputs = ["moverLimit", "moverPerDrive", "mediaCopyTransfers", "mediaCopyInterval", "telegramReplication"].map(id => $(id));
+async function checkReplicationPermissions(repair) {
+  const buttons = [$("replicationBotSetup"), $("replicationBotGrant")];
+  for (const button of buttons) button.disabled = true;
+  try {
+    const result = await api("/api/replication/bot-setup", {repair});
+    if (!result.ok) throw new Error(result.error || "Could not find the Homedroid bot.");
+    $("replicationSourceLink").href = result.sourceLink;
+    $("replicationReplicaLink").href = result.replicaLink;
+    const report = $("replicationChannelStatus");
+    report.replaceChildren();
+    for (const account of result.accounts || []) {
+      const lines = account.channels.map(channel =>
+        account.account + " · " + channel.name + " (" + channel.role + ") · " +
+        (channel.ready ? "Ready" : channel.error || "Connect in Telegram"));
+      if (account.error) lines.push(account.account + " · " + account.error);
+      if (!lines.length) lines.push(account.account + " · No registered storage channels");
+      for (const line of lines) {
+        const item = document.createElement("li");
+        item.textContent = line;
+        report.appendChild(item);
+      }
+    }
+    $("replicationBotLinks").classList.remove("hidden");
+  } catch (error) {
+    $("replicationBotLinks").classList.add("hidden");
+    showMsg($("moverLimitMessage"), error.message, "bad");
+  } finally {
+    for (const button of buttons) button.disabled = false;
+  }
+}
+$("replicationBotSetup").onclick = () => checkReplicationPermissions(false);
+$("replicationBotGrant").onclick = () => checkReplicationPermissions(true);
 moverInputs.forEach(input => enterSubmits(input, $("moverLimitSave")));
 
 $("moverSettings").ontoggle = async () => {
@@ -1835,6 +1973,7 @@ $("moverSettings").ontoggle = async () => {
   $("moverPerDrive").value = result.uploadsPerDrive;
   $("mediaCopyTransfers").value = result.backupTransfers;
   $("mediaCopyInterval").value = result.copyIntervalSeconds / 60;
+  $("telegramReplication").checked = result.telegramReplication === 1;
   $("moverLimitSave").disabled = false;
 };
 $("moverLimitSave").onclick = async () => {
@@ -1847,6 +1986,7 @@ $("moverLimitSave").onclick = async () => {
       uploadsPerDrive: $("moverPerDrive").valueAsNumber,
       backupTransfers: $("mediaCopyTransfers").valueAsNumber,
       copyIntervalSeconds: Math.round($("mediaCopyInterval").valueAsNumber * 60),
+      telegramReplication: $("telegramReplication").checked ? 1 : 0,
     });
     showMsg($("moverLimitMessage"), result.ok ? "Saved. The next mover run will use these settings." : result.error,
       result.ok ? "ok" : "bad");

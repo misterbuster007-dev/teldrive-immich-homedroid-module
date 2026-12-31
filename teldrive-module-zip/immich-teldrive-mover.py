@@ -9,7 +9,9 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import runpy
+import selectors
 import stat
 import subprocess
 import sys
@@ -21,6 +23,8 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from media_read_catalog import CatalogError, MediaCatalog, safe_relative, version_for_stat
 from media_read_mount import STABLE_NAME, readable_as_immich, stable_file_path
 from rclone_mount import verify_mounted_file
+from replica_backfill import forward_library
+from telegram_replication import ReplicationError
 
 TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
 def _read_state_media_root():
@@ -53,6 +57,7 @@ OLD_BKLOCK_DIR = os.path.join(TD_HOME, ".immich-teldrive-backup.lock")
 BKSTAMP = os.path.join(TD_HOME, ".immich-teldrive-backup.stamp")
 BACKUP_LOG = os.path.join(TD_HOME, "immich-teldrive-backup.log")
 TD_STATE = os.environ.get("TD_STATE", os.path.join(TD_HOME, ".state"))
+STORAGE_DRAIN = os.path.join(TD_STATE, "storage-drain")
 BACKUP_SIZES_FILE = os.path.join(TD_STATE, "mover-backup-sizes.json")
 MEDIA_COPY_FILE = os.path.join(TD_STATE, "immich-media-copies.json")
 OWNER = 10276
@@ -141,15 +146,64 @@ def _file_version(st):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-MOVE_TIMEOUT_MIN = 600
-MOVE_TIMEOUT_MAX = 4 * 3600
-MOVE_MIN_BYTES_PER_SECOND = 1024 * 1024
+UPLOAD_IDLE_SECONDS = 600
 
 
-def move_timeout(size):
-    """Give each upload a limit: at least 1 MiB/s, plus start-up time."""
-    seconds = MOVE_TIMEOUT_MIN + size // MOVE_MIN_BYTES_PER_SECOND
-    return max(MOVE_TIMEOUT_MIN, min(seconds, MOVE_TIMEOUT_MAX))
+def safe_transfer_error(message):
+    message = re.sub(r"https?://[^\s]+", "[URL]", str(message))
+    message = re.sub(r"\btdk_[A-Za-z0-9_-]+", "[key]", message)
+    return " ".join(message.split())[:600]
+
+
+def run_upload(command, idle_seconds=UPLOAD_IDLE_SECONDS):
+    """Wait for an upload as long as rclone reports new bytes."""
+    deadline = time.monotonic() + idle_seconds
+    most_bytes = 0
+    errors = deque(maxlen=3)
+    buffer = b""
+
+    def handle_line(raw):
+        nonlocal deadline, most_bytes
+        line = raw.decode("utf-8", "replace")
+        try:
+            event = json.loads(line)
+        except ValueError:
+            errors.append(safe_transfer_error(line))
+            return
+        if not isinstance(event, dict):
+            return
+        count = (event.get("stats") or {}).get("bytes")
+        if isinstance(count, int) and count > most_bytes:
+            most_bytes = count
+            deadline = time.monotonic() + idle_seconds
+        if event.get("level") in {"error", "critical", "fatal"}:
+            errors.append(safe_transfer_error(event.get("msg", "")))
+
+    with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as process:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stderr, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        detail = " | ".join(errors)
+                        raise TimeoutError(f"No upload byte progress for {idle_seconds:g}s"
+                                           + (f": {detail}" if detail else ""))
+                    chunk = os.read(process.stderr.fileno(), 8192)
+                    if not chunk:
+                        if buffer:
+                            handle_line(buffer)
+                        break
+                    *lines, buffer = (buffer + chunk).split(b"\n")
+                    for line in lines:
+                        handle_line(line)
+            code = process.wait(timeout=max(0.01, deadline - time.monotonic()))
+        except BaseException:
+            process.kill()
+            raise
+    if code:
+        detail = " | ".join(errors)
+        raise OSError(f"rclone exit {code}" + (f": {detail}" if detail else ""))
 
 
 def sha256_file(path, chunk=1024 * 1024):
@@ -167,9 +221,9 @@ def move_verified(src, relative, mount, remote, original, account_id=None, catal
     """Keep the original until the remote copy and the stable read path are verified."""
     remote_path = f"{remote}:immich/upload/{relative}"
     runner = [RCLONE, "--config", RCONF]
-    subprocess.run(runner + ["copyto", "--immutable", "--checksum", src, remote_path],
-                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                   timeout=move_timeout(original.st_size))
+    run_upload(runner + ["copyto", "--immutable", "--checksum", "--use-json-log",
+                         "--stats", "15s", "--stats-log-level", "NOTICE", "--timeout", "10m",
+                         src, remote_path])
     output = subprocess.check_output(runner + ["lsjson", "--stat", remote_path],
                                      stderr=subprocess.DEVNULL, timeout=25)
     if json.loads(output).get("Size") != original.st_size:
@@ -187,7 +241,12 @@ def move_verified(src, relative, mount, remote, original, account_id=None, catal
         catalog.put_primary(relative, checksum, original.st_size, account_id, remote,
                             relative, version)
         stable_path = stable_file_path(STORAGE, relative)
-        if not readable_as_immich(stable_path, original.st_size):
+        for delay in (0, 0.25, 1):
+            if delay:
+                time.sleep(delay)
+            if readable_as_immich(stable_path, original.st_size):
+                break
+        else:
             raise OSError("The stable read path is not readable yet")
         link_target = stable_path
     parent = os.path.dirname(src)
@@ -282,6 +341,8 @@ def move_pending(pending, active, limit, per_drive, journal, bytes_by_mount, sav
                 reserved[mount] += size
             for _ in range(limit - len(running)):
                 while True:
+                    if os.path.exists(STORAGE_DRAIN):
+                        break
                     available = [account for account in active
                                  if busy[account[2]] < per_drive and account[2] not in stalled]
                     saved = [account for account in available if retry[account[1:]]]
@@ -317,9 +378,9 @@ def move_pending(pending, active, limit, per_drive, journal, bytes_by_mount, sav
                 try:
                     future.result()
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
-                    if isinstance(error, subprocess.TimeoutExpired):
+                    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
                         stalled.add(remote)
-                    log("Local original kept; will retry %s." % rel)
+                    log("Local original kept; will retry %s: %s" % (rel, safe_transfer_error(error)))
                     continue
                 journal.pop(rel, None)
                 save_journal()
@@ -452,7 +513,9 @@ def verify_backup_replicas(backups, catalog, root_for=None):
     return verified
 
 
-def main():
+def main(backup_only=False):
+    if os.path.exists(STORAGE_DRAIN):
+        return 0
     rotate(LOG)
     if not os.path.isfile(ACCOUNTS):
         log("accounts file missing; skipping")
@@ -479,6 +542,16 @@ def main():
         log("media root invalid or missing .immich marker: %s; skipping" % STORAGE)
         return 0
 
+    engine = runpy.run_path(os.path.join(os.path.dirname(__file__), "backup-engine.py"))
+    settings = engine["mover_settings"]()
+    if backup_only and settings.get("telegramReplication"):
+        missing = engine["drives_needing_sign_in"](
+            [remote for _, _, remote in splits] + [remote for _, remote in backups])
+        sources, destinations = eligible_splits(splits, backups, missing)
+        if destinations and (sources or len(destinations) > 1):
+            return copy_backups(sources, destinations, settings)
+        return 0
+
     try:
         with open("/proc/mounts", "r", encoding="utf-8", errors="replace") as f:
             mounts = f.read()
@@ -487,6 +560,16 @@ def main():
     active = [s for s in splits if (" %s/%s fuse.rclone " % (STORAGE.rstrip("/"), s[1])) in mounts]
     if not active:
         log("no split mount active; skipping")
+        return 0
+
+    if backup_only:
+        if not backups:
+            return 0
+        missing = engine["drives_needing_sign_in"](
+            [remote for _, _, remote in splits] + [remote for _, remote in backups])
+        sources, destinations = eligible_splits(splits, backups, missing)
+        if sources and destinations:
+            return copy_backups(sources, destinations, settings)
         return 0
 
     # Remove a stale lock directory left by an old version.
@@ -509,8 +592,6 @@ def main():
         return 0
 
     try:
-        engine = runpy.run_path(os.path.join(os.path.dirname(__file__), "backup-engine.py"))
-        settings = engine["mover_settings"]()
         missing = engine["drives_needing_sign_in"](
             [remote for _, _, remote in active] + [remote for _, remote in backups]
         )
@@ -577,8 +658,10 @@ def main():
                 lock_fh.close()
         except Exception:
             pass
+    return 0
 
-    # Copy new files from each split to each backup account.
+
+def copy_backups(splits, backups, settings):
     if backups:
         # Cache backup account sizes independently of the copy loop so the bot
         # can show them even if no copy has run yet.
@@ -635,6 +718,9 @@ def main():
                     except Exception:
                         pass
                 return 0
+            if os.path.exists(STORAGE_DRAIN):
+                bk_fh.close()
+                return 0
             try:
                 with open(BKSTAMP, "w") as f:
                     f.write(str(now))
@@ -644,8 +730,45 @@ def main():
 
             def copy_all():
                 try:
+                    engine = None
+                    if settings.get("telegramReplication"):
+                        engine = runpy.run_path(os.path.join(os.path.dirname(__file__), "backup-engine.py"))
+                        catalog = MediaCatalog(CATALOG_FILE)
                     for _bid, bremote in backups:
-                        for _sid, _m, sremote in splits:
+                        sources = [(remote, None) for _, _, remote in splits]
+                        if engine is not None:
+                            sources += [
+                                (remote, account_id) for account_id, remote in backups if remote != bremote
+                            ]
+                        for sremote, source_backup_id in sources:
+                            if settings.get("telegramReplication"):
+                                def verified_source(relative):
+                                    location = catalog.get_location(relative, source_backup_id)
+                                    if (not location or location["kind"] != "replica"
+                                            or location["remote"] != sremote or location["relpath"] != relative):
+                                        return False
+                                    try:
+                                        info = os.stat(os.path.join(BACKUP_READ_ROOT, source_backup_id,
+                                                                   "immich", "upload", relative))
+                                    except OSError:
+                                        return False
+                                    return (info.st_size == location["size"]
+                                            and version_for_stat(info) == location["version"])
+
+                                try:
+                                    count = forward_library(
+                                        engine, RCLONE, RCONF, TD_STATE, sremote, bremote, log,
+                                        verified_source=verified_source if source_backup_id is not None else None,
+                                        paused=lambda: os.path.exists(STORAGE_DRAIN),
+                                    )
+                                    log("Telegram forwarding %s -> %s indexed %d file(s)" %
+                                        (sremote, bremote, count))
+                                except (ReplicationError, CatalogError, OSError, ValueError,
+                                        subprocess.SubprocessError) as error:
+                                    reason = str(error) if isinstance(error, ReplicationError) else type(error).__name__
+                                    log("Telegram forwarding %s -> %s blocked: %s" %
+                                        (sremote, bremote, reason))
+                                continue
                             reused = reuse_local_backup(sremote, bremote)
                             if reused:
                                 log("reused %d local backup file(s) on %s" % (reused, bremote))
@@ -700,21 +823,9 @@ def main():
                     except Exception:
                         pass
 
-            if hasattr(os, "fork"):
-                pid = os.fork()
-                if pid == 0:
-                    try:
-                        os.setsid()
-                    except Exception:
-                        pass
-                    copy_all()
-                    os._exit(0)
-                else:
-                    return 0
-            else:
-                copy_all()
+            copy_all()
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(backup_only="--backup-only" in sys.argv[1:]))

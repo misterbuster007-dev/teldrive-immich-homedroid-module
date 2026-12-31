@@ -30,6 +30,7 @@ import json
 import os
 import re
 import runpy
+import signal
 import subprocess
 import sys
 import time
@@ -40,6 +41,23 @@ from media_read_catalog import CatalogError, MediaCatalog, version_for_stat
 from media_read_mount import STABLE_NAME
 
 TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
+
+
+def refresh_stable_directory_cache(path):
+    target = os.fsencode(path)
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as handle:
+                args = handle.read().rstrip(b"\0").split(b"\0")
+            if (os.path.basename(args[0]) == b"rclone" and b"mount" in args
+                    and b":http:" in args and target in args):
+                os.kill(int(pid), signal.SIGHUP)
+                time.sleep(2)
+                return
+        except OSError:
+            continue
 
 def _read_state_media_root():
     td_state = os.environ.get("TD_STATE", os.path.join(TD_HOME, ".state"))
@@ -181,6 +199,35 @@ def remote_path_exists(remote, path):
         return isinstance(json.loads(result.stdout), dict)
     except ValueError:
         return False
+
+
+def verify_primary_coverage(old_splits, target):
+    """Require matching sizes and stored hashes before consolidating splits."""
+    def inventory(remote):
+        output = rclone(["lsjson", "-R", "--files-only", "--hash", "--hash-type", "teldrive",
+                         remote + ":" + REMOTE_PATH], timeout=180)
+        if output.returncode:
+            raise ValueError(f"Could not list media on {remote}.")
+        entries = json.loads(output.stdout)
+        return {entry["Path"]: (entry["Size"], (entry.get("Hashes") or {}).get("teldrive"))
+                for entry in entries if entry["Path"] != ".immich"}
+
+    try:
+        destination = inventory(target["rclone_remote"])
+        checked = missing = 0
+        for account in old_splits:
+            for path, identity in inventory(account["rclone_remote"]).items():
+                checked += 1
+                if not identity[1] or destination.get(path) != identity:
+                    missing += 1
+    except (ValueError, KeyError, TypeError) as error:
+        log(f"BLOCKED: could not verify primary coverage: {error}")
+        return False
+    if missing:
+        log(f"BLOCKED: {missing} of {checked} existing split files lack a matching copy on the proposed primary.")
+        return False
+    log(f"Primary coverage verified by stored hash and size for {checked} existing split files.")
+    return True
 
 
 def rejigger_links():
@@ -337,6 +384,13 @@ def main():
     if unavailable:
         log("BLOCKED: sign in and check the connection for account(s) " + ", ".join(unavailable))
         return 1
+    previous_roles = {a["id"]: a.get("role") for a in prev.get("accounts", [])}
+    backup_ids = {a["id"] for a in backups}
+    promoting_backup = (len(splits) == 1
+                        and previous_roles.get(splits[0]["id"]) == "backup")
+    consolidation = promoting_backup and all(a["id"] in backup_ids for a in old_splits)
+    if promoting_backup and not verify_primary_coverage(old_splits, splits[0]):
+        return 1
     if COMMIT and not PLAN:
         expected = {os.path.join(STORAGE, a["mount"]) for a in splits}
         for _ in range(90):
@@ -444,7 +498,7 @@ def main():
         log("moved %s from %s to %s" % (rel, mount, target["id"]))
 
     # Fill every backup account from every split account.
-    for b in backups:
+    for b in ([] if consolidation else backups):
         b_remote = b["rclone_remote"]
         if not remote_ok(b_remote):
             log("backup %s not reachable; skipped" % b["id"])
@@ -545,11 +599,32 @@ if __name__ == "__main__":
                 migration = LinkMigration(
                     STORAGE, UPLOAD, STATE_DIR, os.path.join(STATE_DIR, "media-catalog.sqlite"),
                     accounts, check_mounted=lambda: is_rclone_mount(stable_dir(STORAGE)), log=log)
+                owner = None
+                if "--owner" in sys.argv[1:]:
+                    position = sys.argv.index("--owner")
+                    owner = sys.argv[position + 1] if position + 1 < len(sys.argv) else ""
+                    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", owner):
+                        log("Choose a valid Immich owner ID.")
+                        sys.exit(1)
+                max_source_bytes = None
+                if "--max-source-bytes" in sys.argv[1:]:
+                    position = sys.argv.index("--max-source-bytes")
+                    try:
+                        max_source_bytes = int(sys.argv[position + 1])
+                    except (IndexError, ValueError):
+                        log("Choose a whole number size limit.")
+                        sys.exit(1)
+                    if max_source_bytes <= 0:
+                        log("Choose a positive size limit.")
+                        sys.exit(1)
                 try:
                     if "--rollback-stable" in sys.argv[1:]:
                         summary = migration.rollback(plan=PLAN)
                     else:
-                        summary = migration.migrate(limit=limit, plan=PLAN)
+                        summary = migration.migrate(limit=limit, plan=PLAN,
+                                                    video_first="--video-first" in sys.argv[1:], owner=owner,
+                                                    max_source_bytes=max_source_bytes,
+                                                    refresh_stable=lambda: refresh_stable_directory_cache(stable_dir(STORAGE)))
                 except Exception as error:
                     log("stable link migration failed: %s" % error)
                     sys.exit(1)

@@ -1119,6 +1119,7 @@ MOVER_SETTING_LIMITS = {
     "uploadsPerDrive": (1, 2, "Uploads per split drive"),
     "backupTransfers": (1, 8, "Backup drive transfers"),
     "copyIntervalSeconds": (1, 604800, "Media copy interval in seconds"),
+    "telegramReplication": (0, 1, "Telegram forwarding"),
 }
 
 
@@ -1128,7 +1129,7 @@ def mover_settings():
     except ValueError:
         interval = 300
     settings = {"maxUploads": 1, "uploadsPerDrive": 2, "backupTransfers": 4,
-                "copyIntervalSeconds": interval}
+                "copyIntervalSeconds": interval, "telegramReplication": 0}
     try:
         with open(os.path.join(TD_STATE, "mover-settings.json"), encoding="utf-8") as handle:
             saved = json.load(handle)

@@ -103,7 +103,7 @@ def readable_as_immich(path, expected_size=None):
     try:
         result = subprocess.run([su, str(IMMICH_UID), "-c", command],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                timeout=15)
+                                timeout=25)
         return result.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
@@ -186,6 +186,17 @@ class StableManager:
             os.makedirs(path, exist_ok=True)
             if is_rclone_mount(path):
                 continue
+            # Older versions created these empty directories before mounting.
+            # Remove only that exact empty scaffold. Preserve any local data.
+            immich = os.path.join(path, "immich")
+            upload = os.path.join(immich, "upload")
+            if not any(os.path.islink(item) or os.path.ismount(item)
+                       for item in (path, immich, upload)):
+                for directory in (upload, immich):
+                    try:
+                        os.rmdir(directory)
+                    except OSError:
+                        pass
             log_file = os.path.join(self.home, "rclone-mount-backup-" + acc_id + ".log")
             result = subprocess.run(
                 [self.rclone, "--config", self.rconf, "mount", account["rclone_remote"] + ":", path,
@@ -287,7 +298,8 @@ class StableManager:
              "--uid", str(IMMICH_UID), "--gid", str(IMMICH_UID),
              "--vfs-cache-mode", "off", "--buffer-size", "0",
              "--vfs-read-chunk-size", CHUNK, "--vfs-read-chunk-size-limit", CHUNK,
-             "--timeout", "10s", "--low-level-retries", "1", "--retries", "1",
+             "--dir-cache-time", "1s", "--timeout", "25s",
+             "--low-level-retries", "1", "--retries", "1",
              "--daemon", "--log-file", log_file],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
         if result.returncode:
@@ -307,9 +319,6 @@ class StableManager:
             fcntl.flock(lock, fcntl.LOCK_EX)
             accounts = self._accounts()
             roots = build_roots(accounts, self.storage, self.home)
-            for root in roots.values():
-                if root.startswith(device_roots(self.home) + os.sep):
-                    os.makedirs(root, exist_ok=True)
             self._ensure_backup_mounts(accounts)
             self._ensure_server(roots)
             port = int(open(self.port_file, encoding="utf-8").read().strip())

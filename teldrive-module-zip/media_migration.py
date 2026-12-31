@@ -156,7 +156,8 @@ class LinkMigration:
             raise MigrationError(f"Cannot verify {rel}: {error}") from error
         return catalog.get_file(rel)
 
-    def migrate(self, limit=None, plan=False):
+    def migrate(self, limit=None, plan=False, video_first=False, owner=None, max_source_bytes=None,
+                refresh_stable=None):
         catalog_exists = os.path.exists(self.catalog_path)
         catalog = MediaCatalog(self.catalog_path) if (catalog_exists or not plan) else None
         _accounts, splits = self.graph()
@@ -167,10 +168,16 @@ class LinkMigration:
             _write_json(self.snapshot_path, snapshot)
         result = {"converted": 0, "already": 0, "skipped": 0, "failed": 0, "plan": plan}
         processed = 0
-        for link_path in self.all_links():
+        links = self.all_links()
+        if video_first:
+            links.sort(key=lambda path: os.path.splitext(path)[1].lower()
+                       not in {".mp4", ".mov", ".m4v", ".mkv", ".webm"})
+        for link_path in links:
             if limit is not None and processed >= limit:
                 break
             rel_upload = os.path.relpath(link_path, self.upload).replace(os.sep, "/")
+            if owner is not None and rel_upload.split("/", 1)[0] != owner:
+                continue
             try:
                 safe_relative(rel_upload)
             except CatalogError:
@@ -193,21 +200,33 @@ class LinkMigration:
                 result["skipped"] += 1
                 self.log(f"skip link to non-split mount {mount}: {rel_upload}")
                 continue
+            if max_source_bytes is not None:
+                try:
+                    if os.stat(link_path).st_size > max_source_bytes:
+                        result["skipped"] += 1
+                        continue
+                except OSError:
+                    result["skipped"] += 1
+                    continue
             processed += 1
             try:
                 if plan:
-                    if catalog is not None and not catalog.get_file(rel):
-                        # Plan reports that enrollment verification would be needed.
-                        pass
-                    expected_size = None
-                    stable_path = stable_file_path(self.storage, rel)
-                    if not self.verify_stable(stable_path, rel, expected_size):
-                        raise MigrationError("stable path is not readable")
+                    entry = catalog.get_file(rel) if catalog is not None else None
+                    if entry:
+                        stable_path = stable_file_path(self.storage, rel)
+                        if not self.verify_stable(stable_path, rel, entry["size"]):
+                            raise MigrationError("stable path is not readable")
+                    elif not os.path.isfile(link_path):
+                        raise MigrationError("legacy target is not readable")
                     result["converted"] += 1
                     continue
                 entry = self._publish_catalog_entry(catalog, rel, mount, account)
                 stable_path = stable_file_path(self.storage, rel)
-                if not self.verify_stable(stable_path, rel, entry["size"]):
+                readable = self.verify_stable(stable_path, rel, entry["size"])
+                if not readable and refresh_stable:
+                    refresh_stable()
+                    readable = self.verify_stable(stable_path, rel, entry["size"])
+                if not readable:
                     raise MigrationError("stable path is not readable as the Immich user")
                 old_target = os.readlink(link_path)
                 info = os.lstat(link_path)
@@ -219,6 +238,8 @@ class LinkMigration:
                     self.before_swap(rel_upload)
                 _swap_link(link_path, stable_path)
                 result["converted"] += 1
+                if result["converted"] % 20 == 0:
+                    self.log(f"Stable migration converted {result['converted']} links so far")
             except (OSError, MigrationError, CatalogError) as error:
                 result["failed"] += 1
                 self.log(f"kept legacy link for {rel_upload}: {error}")

@@ -136,6 +136,11 @@ start_teldrive() {
     echo "$(date) ERROR teldrive binary missing: $TELDRIVE" >> "$LOG"
     return 1
   fi
+  if [ ! -s "$TD_STATE/forward-provision-secret" ]; then
+    (umask 077; set -C; od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$TD_STATE/forward-provision-secret") 2>/dev/null
+  fi
+  TD_FORWARD_PROVISION_SECRET=$(cat "$TD_STATE/forward-provision-secret" 2>/dev/null)
+  export TD_FORWARD_PROVISION_SECRET
   if [ -s /etc/resolv.conf ]; then
     "$TELDRIVE" run --config "$TD_CONFIG" < /dev/null >> "$HOME/teldrive.log" 2>&1 &
   elif [ -x "$PROOT" ] && [ -s "$TD_RESOLV" ]; then
@@ -243,6 +248,33 @@ PY
       [ -d "$STORAGE" ] || break
       [ -d "$MP" ] || mkdir "$MP" 2>/dev/null
       [ -d "$MP" ] && chown 10276:10276 "$MP" 2>/dev/null
+      REFRESH="$TD_STATE/refresh-mount-$mount"
+      if [ -f "$REFRESH" ]; then
+        "$PY" - "$REFRESH" "$MP" <<'PY'
+import fcntl, os, subprocess, sys
+from contextlib import ExitStack
+from pathlib import Path
+
+marker, mount = sys.argv[1:]
+home, state = map(Path, (os.environ["TD_HOME"], os.environ["TD_STATE"]))
+locks = (home / ".immich-teldrive-mover.lockfile", home / ".immich-teldrive-backup.lockfile",
+         state / "backup-engine.lock", state / "storage-layout.lock")
+try:
+    with ExitStack() as stack:
+        for path in locks:
+            handle = stack.enter_context(path.open("a"))
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if os.path.ismount(mount):
+            entries = Path("/proc/mounts").read_text().splitlines()
+            if not any(len(fields := line.split()) > 2 and fields[1] == mount and fields[2] == "fuse.rclone"
+                       for line in entries):
+                raise SystemExit(0)
+            subprocess.run(["umount", mount], check=True, capture_output=True, timeout=8)
+        Path(marker).unlink(missing_ok=True)
+except (OSError, subprocess.SubprocessError):
+    pass
+PY
+      fi
       if [ -d "$MP" ] && ! grep -qs " $MP fuse.rclone " /proc/mounts; then
         echo "$(date) mounting rclone for $id ($remote)" >> "$LOG"
         "$RCLONE" --config "$TD_RCONF" mount "$remote:" "$MP" \
@@ -284,11 +316,21 @@ PY
     fi
   fi
 
-  if [ "$NM" -gt 0 ] && [ ! -f "$TD_STATE/layout-pending.json.applying" ]; then
+  if [ "$NM" -gt 0 ] && [ ! -f "$TD_STATE/layout-pending.json.applying" ] &&
+      [ ! -f "$TD_STATE/storage-drain" ]; then
     MOVER="$TD_MODDIR/immich-teldrive-mover.sh"
     SWEEP="$TD_MODDIR/immich-teldrive-orphan-sweep.sh"
-    [ -f "$MOVER" ] && sh "$MOVER"
     [ -f "$SWEEP" ] && sh "$SWEEP"
+    if [ -f "$MOVER" ]; then
+      if [ -z "$MEDIA_BACKUP_PID" ] || ! kill -0 "$MEDIA_BACKUP_PID" 2>/dev/null; then
+        sh "$MOVER" --backup-only &
+        MEDIA_BACKUP_PID=$!
+      fi
+      if [ -z "$MOVER_PID" ] || ! kill -0 "$MOVER_PID" 2>/dev/null; then
+        sh "$MOVER" &
+        MOVER_PID=$!
+      fi
+    fi
   fi
 
   # Run the local daily dump if its helper is installed. Retry on failure.

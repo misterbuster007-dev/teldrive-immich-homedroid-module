@@ -6,4 +6,4 @@ if [ -f /data/adb/modules/teldrive-immich/env.sh ]; then
   . /data/adb/modules/teldrive-immich/env.sh
 fi
 PY="${TD_PY:-$TD_HOME/usr/bin/python3}"
-exec "$PY" "$TD_MODDIR/immich-teldrive-mover.py"
+exec "$PY" "$TD_MODDIR/immich-teldrive-mover.py" "$@"
