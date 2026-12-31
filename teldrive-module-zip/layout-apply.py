@@ -93,6 +93,11 @@ COMMIT = os.environ.get("TD_LAYOUT_COMMIT")
 STATE_DIR = os.environ.get("TD_STATE", os.path.join(TD_HOME, ".state"))
 RETIREMENTS = os.path.join(STATE_DIR, "storage-retirement.json")
 MISSING_ORIGINALS = os.path.join(STATE_DIR, "retired-missing-originals.json")
+SWITCH_PAUSE = os.path.join(STATE_DIR, "layout-switch-pause")
+JOB_LOCKS = (os.path.join(TD_HOME, ".immich-teldrive-mover.lockfile"),
+             os.path.join(TD_HOME, ".immich-teldrive-backup.lockfile"),
+             os.path.join(STATE_DIR, "backup-engine.lock"))
+SWITCH_SECONDS_PER_FILE = 1.0
 _reachable = {}
 
 
@@ -202,40 +207,137 @@ def remote_path_exists(remote, path):
         return False
 
 
+def _remote_inventory(remote):
+    output = rclone(["lsjson", "-R", "--files-only", "--hash", "--hash-type", "teldrive",
+                     remote + ":" + REMOTE_PATH], timeout=180)
+    if output.returncode:
+        raise ValueError(f"Could not list media on {remote}.")
+    entries = json.loads(output.stdout)
+    return {entry["Path"]: (entry["Size"], (entry.get("Hashes") or {}).get("teldrive"))
+            for entry in entries if entry["Path"] != ".immich"}
+
+
+def primary_coverage_gap(old_primaries, target, inventories=None):
+    destination = _remote_inventory(target["rclone_remote"])
+    if inventories is not None:
+        inventories[target["rclone_remote"]] = destination
+    checked = 0
+    missing = []
+    for account in old_primaries:
+        remote = account["rclone_remote"]
+        original = _remote_inventory(remote)
+        if inventories is not None:
+            inventories[remote] = original
+        for path, identity in original.items():
+            checked += 1
+            if not identity[1] or destination.get(path) != identity:
+                missing.append({"path": path, "size": int(identity[0] or 0),
+                                "remote": remote, "account": account.get("id", "")})
+    return missing, checked
+
+
 def verify_primary_coverage(old_primaries, target, inventories=None):
     """Require matching sizes and stored hashes before consolidating primaries."""
-    def inventory(remote):
-        output = rclone(["lsjson", "-R", "--files-only", "--hash", "--hash-type", "teldrive",
-                         remote + ":" + REMOTE_PATH], timeout=180)
-        if output.returncode:
-            raise ValueError(f"Could not list media on {remote}.")
-        entries = json.loads(output.stdout)
-        return {entry["Path"]: (entry["Size"], (entry.get("Hashes") or {}).get("teldrive"))
-                for entry in entries if entry["Path"] != ".immich"}
-
     try:
-        target_remote = target["rclone_remote"]
-        destination = inventory(target_remote)
-        if inventories is not None:
-            inventories[target_remote] = destination
-        checked = missing = 0
-        for account in old_primaries:
-            remote = account["rclone_remote"]
-            original = inventory(remote)
-            if inventories is not None:
-                inventories[remote] = original
-            for path, identity in original.items():
-                checked += 1
-                if not identity[1] or destination.get(path) != identity:
-                    missing += 1
+        missing, checked = primary_coverage_gap(old_primaries, target, inventories)
     except (ValueError, KeyError, TypeError) as error:
         log(f"BLOCKED: could not verify primary coverage: {error}")
         return False
     if missing:
-        log(f"BLOCKED: {missing} of {checked} existing primary files lack a matching copy on the proposed primary.")
+        log(f"BLOCKED: {len(missing)} of {checked} existing primary files lack a matching copy on the proposed primary.")
         return False
     log(f"Primary coverage verified by stored hash and size for {checked} existing primary files.")
     return True
+
+
+def estimate_switch_seconds(missing):
+    return max(15, int(len(missing) * SWITCH_SECONDS_PER_FILE) + 15)
+
+
+def format_size(size):
+    size = float(size or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return ("%d %s" % (size, unit)) if unit == "B" else ("%.1f %s" % (size, unit))
+        size /= 1024
+
+
+def format_duration(seconds):
+    seconds = int(seconds or 0)
+    if seconds < 60:
+        return "%d sec" % seconds
+    if seconds < 3600:
+        return "%d min" % ((seconds + 59) // 60)
+    return "%d h %d min" % (seconds // 3600, (seconds % 3600) // 60)
+
+
+def pause_new_uploads():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(os.path.join(STATE_DIR, "layout-switch-pause"), "w", encoding="utf-8") as handle:
+        handle.write(str(int(time.time())))
+
+
+def resume_new_uploads():
+    try:
+        os.unlink(os.path.join(STATE_DIR, "layout-switch-pause"))
+    except FileNotFoundError:
+        pass
+
+
+def wait_for_job_locks(paths, timeout):
+    deadline = time.time() + timeout
+    while True:
+        stack = ExitStack()
+        try:
+            for path in paths:
+                handle = stack.enter_context(open(path, "a"))
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return stack
+        except BlockingIOError:
+            stack.close()
+            if time.time() >= deadline:
+                return None
+            time.sleep(1)
+
+
+def forward_missing_primary(old_primaries, target):
+    engine_path = os.path.join(os.path.dirname(__file__), "backup-engine.py")
+    try:
+        engine = runpy.run_path(engine_path)
+        settings = engine["mover_settings"]()
+    except Exception as error:
+        log("Switch catch-up setup failed: %s" % error)
+        return
+    target_remote = target["rclone_remote"]
+    if settings.get("telegramReplication"):
+        try:
+            from replica_backfill import forward_library
+        except Exception as error:
+            log("Telegram forwarding is unavailable: %s" % error)
+            return
+        for account in old_primaries:
+            source = account["rclone_remote"]
+            def progress(done, total):
+                log("Switch catch-up %s -> %s: %d/%d forwarded" % (source, target_remote, done, total))
+            try:
+                count = forward_library(engine, RCLONE, RCONF, STATE_DIR, source, target_remote,
+                                        log, progress=progress)
+                log("Telegram forwarding %s -> %s indexed %d file(s)" % (source, target_remote, count))
+            except Exception as error:
+                log("Telegram forwarding %s -> %s blocked: %s" % (source, target_remote, error))
+
+
+def copy_remaining_primary(old_primaries, target):
+    target_remote = target["rclone_remote"]
+    for account in old_primaries:
+        source = account["rclone_remote"]
+        log("Copying remaining files %s -> %s with rclone" % (source, target_remote))
+        result = rclone(["copy", source + ":" + REMOTE_PATH, target_remote + ":" + REMOTE_PATH,
+                         "--immutable", "--checksum", "--timeout", "10m", "--contimeout", "1m"],
+                        timeout=3600)
+        if result.returncode:
+            log("rclone catch-up %s -> %s exit %d: %s" %
+                (source, target_remote, result.returncode, (result.stderr or "").strip()[-200:]))
 
 
 def rejigger_links():
@@ -447,8 +549,64 @@ def main():
                         and previous_roles.get(primaries[0]["id"]) == "backup")
     consolidation = promoting_backup and all(a["id"] in backup_ids for a in old_primaries)
     inventories = {} if promoting_backup else None
-    if promoting_backup and not verify_primary_coverage(old_primaries, primaries[0], inventories):
-        return 1
+    if promoting_backup:
+        if PLAN:
+            pause_new_uploads()
+            try:
+                locks = wait_for_job_locks(JOB_LOCKS[:1], 180)
+                if locks is None:
+                    log("BLOCKED: an active upload did not stop. Try the preview again.")
+                    return 1
+                locks.close()
+                missing, checked = primary_coverage_gap(old_primaries, primaries[0], inventories)
+            except (ValueError, KeyError, TypeError) as error:
+                log(f"BLOCKED: could not verify primary coverage: {error}")
+                return 1
+            finally:
+                resume_new_uploads()
+            seconds = estimate_switch_seconds(missing)
+            total_bytes = sum(item["size"] for item in missing)
+            log("SWITCH_GAP " + json.dumps({"files": len(missing), "bytes": total_bytes,
+                                             "seconds": seconds}))
+            if missing:
+                log(f"{len(missing)} of {checked} files ({format_size(total_bytes)}) need a copy to "
+                    f"{primaries[0]['id']} before it can become primary. "
+                    f"Estimated time: about {format_duration(seconds)}.")
+            else:
+                log(f"Primary coverage verified by stored hash and size for {checked} existing primary files.")
+        else:
+            try:
+                missing, checked = primary_coverage_gap(old_primaries, primaries[0], inventories)
+            except (ValueError, KeyError, TypeError) as error:
+                log(f"BLOCKED: could not verify primary coverage: {error}")
+                return 1
+            if missing:
+                total_bytes = sum(item["size"] for item in missing)
+                seconds = estimate_switch_seconds(missing)
+                log(f"New uploads are paused. Copying {len(missing)} files ({format_size(total_bytes)}) "
+                    f"to {primaries[0]['id']}. Estimated time: about {format_duration(seconds)}.")
+                forward_missing_primary(old_primaries, primaries[0])
+                try:
+                    missing, checked = primary_coverage_gap(old_primaries, primaries[0], inventories)
+                except (ValueError, KeyError, TypeError) as error:
+                    log(f"BLOCKED: could not verify primary coverage: {error}")
+                    return 1
+                if missing:
+                    copy_remaining_primary(old_primaries, primaries[0])
+                    try:
+                        missing, checked = primary_coverage_gap(old_primaries, primaries[0], inventories)
+                    except (ValueError, KeyError, TypeError) as error:
+                        log(f"BLOCKED: could not verify primary coverage: {error}")
+                        return 1
+            if missing:
+                log(f"BLOCKED: {len(missing)} of {checked} existing primary files lack a matching copy on the proposed primary.")
+                if COMMIT and not PLAN:
+                    try:
+                        os.unlink(ACCOUNTS + ".applying")
+                    except FileNotFoundError:
+                        pass
+                return 1
+            log(f"Primary coverage verified by stored hash and size for {checked} existing primary files.")
     if COMMIT and not PLAN:
         expected = {os.path.join(STORAGE, a["mount"]) for a in primaries}
         for _ in range(90):
@@ -689,16 +847,34 @@ if __name__ == "__main__":
                 log("stable link migration result: " + json.dumps(summary, sort_keys=True))
                 sys.exit(0 if not summary.get("failed") else 1)
         if COMMIT and not PLAN:
-            jobs = (os.path.join(TD_HOME, ".immich-teldrive-mover.lockfile"),
-                    os.path.join(TD_HOME, ".immich-teldrive-backup.lockfile"),
-                    os.path.join(state, "backup-engine.lock"))
-            with ExitStack() as locks:
-                try:
-                    for path in jobs:
-                        handle = locks.enter_context(open(path, "a"))
-                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
+            pause_switch = False
+            try:
+                proposed = load(ACCOUNTS).get("accounts", [])
+                previous = load(PREV) or {"accounts": proposed}
+                previous_roles = {a.get("id"): a.get("role") for a in previous.get("accounts", [])}
+                new_primaries = [a for a in proposed if a.get("role") == "primary" and a.get("mount")
+                                 and a.get("rclone_remote")]
+                pause_switch = (len(new_primaries) == 1
+                                and previous_roles.get(new_primaries[0]["id"]) == "backup")
+            except Exception:
+                pause_switch = False
+            if pause_switch:
+                pause_new_uploads()
+            rc = 1
+            try:
+                locks = wait_for_job_locks(JOB_LOCKS, 900)
+                if locks is None:
                     log("A mover, backup, or restore job is active. Retry after it completes.")
-                    sys.exit(1)
-                sys.exit(main())
+                else:
+                    with locks:
+                        rc = main()
+            finally:
+                if pause_switch:
+                    resume_new_uploads()
+                    if rc != 0:
+                        try:
+                            os.unlink(ACCOUNTS + ".applying")
+                        except FileNotFoundError:
+                            pass
+            sys.exit(rc)
         sys.exit(main())

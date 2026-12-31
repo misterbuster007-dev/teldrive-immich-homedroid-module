@@ -2445,14 +2445,22 @@ def handle_apply_status():
     except Exception:
         out = ""
     missing = []
+    switch_gap = None
     if job.get("plan") and rc == 0:
         missing = [json.loads(line.split(" RETIREMENT_MISSING ", 1)[1])
                    for line in out.splitlines() if " RETIREMENT_MISSING " in line]
+        for line in out.splitlines():
+            if " SWITCH_GAP " in line:
+                try:
+                    switch_gap = json.loads(line.split(" SWITCH_GAP ", 1)[1])
+                except ValueError:
+                    pass
     if len(out) > 12000:
         out = out[:12000] + "\n..."
     ok = None if running else (rc == 0)
     return 200, {"running": running, "output": out, "ok": ok, "returncode": rc,
-                 "plan": job.get("plan"), "missingOriginals": missing}
+                 "plan": job.get("plan"), "missingOriginals": missing,
+                 "switchGap": switch_gap}
 
 
 def _write_rclone_remote(remote, secret):

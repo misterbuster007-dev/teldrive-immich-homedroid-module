@@ -41,6 +41,41 @@ class StableRetirementTest(unittest.TestCase):
         inventories["c"][-1] = file("second.jpg", "second")
         self.assertTrue(verify([first, second], target))
 
+    def test_preview_reports_promotion_gap_and_estimate_without_blocking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = {"id": "c", "role": "primary", "mount": "teldrive-c", "rclone_remote": "teldrive-c"}
+            new = {"id": "a", "role": "backup", "mount": "teldrive-a", "rclone_remote": "teldrive-a"}
+            previous, draft = root / "prev.json", root / "draft.json"
+            previous.write_text(json.dumps({"accounts": [old, new]}))
+            draft.write_text(json.dumps({"accounts": [
+                dict(old, role="backup"), dict(new, role="primary")]}))
+            inventories = {
+                "teldrive-c": [
+                    {"Path": "first.jpg", "Size": 5, "Hashes": {"teldrive": "first"}},
+                    {"Path": "second.jpg", "Size": 6, "Hashes": {"teldrive": "second"}},
+                ],
+                "teldrive-a": [
+                    {"Path": "first.jpg", "Size": 5, "Hashes": {"teldrive": "first"}},
+                ],
+            }
+            script = runpy.run_path(str(MODULE / "layout-apply.py"))
+            output = []
+            namespace = script["main"].__globals__
+            namespace.update(
+                PLAN=True, COMMIT=None, STORAGE=str(root), UPLOAD=str(root / "upload"),
+                PREV=str(previous), ACCOUNTS=str(draft), TD_HOME=str(root), STATE_DIR=str(root),
+                JOB_LOCKS=(str(root / "mover.lock"),), MISSING_ORIGINALS=str(root / "missing.json"),
+                remote_ok=lambda _: True, log=output.append,
+                rclone=lambda args, timeout=180: SimpleNamespace(
+                    returncode=0, stdout=json.dumps(inventories[args[-1].split(":")[0]]), stderr=""),
+            )
+            self.assertEqual(script["main"](), 0)
+            gap = next(json.loads(line.split("SWITCH_GAP ", 1)[1])
+                       for line in output if "SWITCH_GAP " in line)
+            self.assertEqual(gap, {"files": 1, "bytes": 6, "seconds": 16})
+            self.assertFalse((root / "layout-switch-pause").exists())
+
     def test_retirement_verifies_the_replacement_and_keeps_the_stable_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

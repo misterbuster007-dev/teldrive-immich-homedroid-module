@@ -956,6 +956,20 @@ async function refresh(refreshRows) {
 }
 
 let previewMissingOriginals = [];
+let previewSwitchGap = null;
+function formatBytes(value) {
+  let size = Number(value || 0);
+  for (const unit of ["B", "KB", "MB", "GB", "TB"]) {
+    if (size < 1024 || unit === "TB") return unit === "B" ? Math.round(size) + " B" : size.toFixed(1) + " " + unit;
+    size /= 1024;
+  }
+}
+function formatDuration(value) {
+  const seconds = Math.max(1, Math.round(Number(value || 0)));
+  if (seconds < 60) return seconds + " sec";
+  if (seconds < 3600) return Math.ceil(seconds / 60) + " min";
+  return Math.floor(seconds / 3600) + " h " + Math.floor((seconds % 3600) / 60) + " min";
+}
 $("downloadMissingOriginals").onclick = () => {
   const url = URL.createObjectURL(new Blob([previewMissingOriginals.join("\n") + "\n"], {type: "text/plain"}));
   const link = document.createElement("a");
@@ -986,6 +1000,7 @@ async function reviewStorageChange() {
   if (!intent || storageJobBusy) return;
   storageJobBusy = true;
   previewMissingOriginals = [];
+  previewSwitchGap = null;
   $("downloadMissingOriginals").classList.add("hidden");
   $("storageReview").classList.remove("hidden");
   $("storageDetails").classList.add("hidden");
@@ -1018,13 +1033,22 @@ async function reviewStorageChange() {
     }
     job = await waitForStorageJob(true);
     previewMissingOriginals = job.missingOriginals || [];
+    previewSwitchGap = job.switchGap || null;
     $("downloadMissingOriginals").classList.toggle("hidden", !previewMissingOriginals.length);
     const proposed = status.accounts || [];
     const proposedBackups = proposed.filter(a => a.role === "backup").length;
     if (previewMissingOriginals.length) {
       showMsg($("applyMsg"), previewMissingOriginals.length + " originals have no readable copy. Their Immich records will remain. Review the list before continuing.", "bad");
     } else if (intent.action === "promote") {
-      showMsg($("applyMsg"), "New uploads will go to this account. The previous upload accounts become backups. If Telegram forwarding is enabled, update the bot permissions for the channels that changed roles.", "ok");
+      if (previewSwitchGap && previewSwitchGap.files > 0) {
+        showMsg($("applyMsg"), previewSwitchGap.files + " files (" + formatBytes(previewSwitchGap.bytes) +
+          ") need to be copied to the new primary first. Estimated time: about " +
+          formatDuration(previewSwitchGap.seconds) + ". New uploads pause during the copy. " +
+          "If the copy stops or the phone reboots, the current primary stays active. Press " +
+          label + " to start.", "ok");
+      } else {
+        showMsg($("applyMsg"), "All files are already on this account. New uploads will go to this account. The previous upload accounts become backups. If Telegram forwarding is enabled, update the bot permissions for the channels that changed roles.", "ok");
+      }
     } else if (intent.action === "add") {
       const added = proposed.find(a => !localAccounts.some(b => b.id === a.id));
       showMsg($("applyMsg"), added?.role === "backup"

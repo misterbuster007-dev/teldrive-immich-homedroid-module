@@ -55,6 +55,11 @@ if [ -f "$LOCK" ]; then
   fi
 fi
 
+# An interrupted storage switch keeps the saved primary and resumes normal catch-up.
+if [ -f "${TD_STATE}/layout-switch-pause" ]; then
+  rm -f "${TD_STATE}/layout-switch-pause" "${TD_STATE}/layout-pending.json.applying"
+fi
+
 # Start wizard server in background
 nohup "${MODDIR}/python3" "${MODDIR}/wizard-server.py" >> "${MODDIR}/wizard.log" 2>&1 &
 

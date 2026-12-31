@@ -58,7 +58,7 @@ WHERE k.secret_hash = decode('{digest}', 'hex') AND k.revoked_at IS NULL
 
 
 def forward_library(engine, rclone, config_path, state, source, destination, log,
-                    *, verified_source=None, paused=lambda: False):
+                    *, verified_source=None, paused=lambda: False, progress=None):
     """Forward missing encrypted media; leave existing and unencrypted files alone."""
     with open(engine["TD_CONFIG"], encoding="utf-8") as handle:
         config_text = handle.read()
@@ -185,6 +185,8 @@ SELECT coalesce(json_agg(row_to_json(candidate)), '[]') FROM (
             if not copied:
                 break
             count += copied
+            if progress is not None:
+                progress(count, len(candidates))
             remaining = [row for row in remaining if row[1] not in entries]
 
     for candidate in sources:

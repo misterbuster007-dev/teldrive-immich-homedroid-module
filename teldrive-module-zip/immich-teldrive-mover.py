@@ -58,6 +58,7 @@ BKSTAMP = os.path.join(TD_HOME, ".immich-teldrive-backup.stamp")
 BACKUP_LOG = os.path.join(TD_HOME, "immich-teldrive-backup.log")
 TD_STATE = os.environ.get("TD_STATE", os.path.join(TD_HOME, ".state"))
 STORAGE_DRAIN = os.path.join(TD_STATE, "storage-drain")
+SWITCH_PAUSE = os.path.join(TD_STATE, "layout-switch-pause")
 BACKUP_SIZES_FILE = os.path.join(TD_STATE, "mover-backup-sizes.json")
 MEDIA_COPY_FILE = os.path.join(TD_STATE, "immich-media-copies.json")
 OWNER = 10276
@@ -341,7 +342,7 @@ def move_pending(pending, active, limit, per_drive, journal, bytes_by_mount, sav
                 reserved[mount] += size
             for _ in range(limit - len(running)):
                 while True:
-                    if os.path.exists(STORAGE_DRAIN):
+                    if os.path.exists(STORAGE_DRAIN) or os.path.exists(SWITCH_PAUSE):
                         break
                     available = [account for account in active
                                  if busy[account[2]] < per_drive and account[2] not in stalled]
@@ -514,7 +515,7 @@ def verify_backup_replicas(backups, catalog, root_for=None):
 
 
 def main(backup_only=False):
-    if os.path.exists(STORAGE_DRAIN):
+    if os.path.exists(STORAGE_DRAIN) or os.path.exists(SWITCH_PAUSE):
         return 0
     rotate(LOG)
     if not os.path.isfile(ACCOUNTS):
@@ -759,7 +760,7 @@ def copy_backups(primaries, backups, settings):
                                     count = forward_library(
                                         engine, RCLONE, RCONF, TD_STATE, sremote, bremote, log,
                                         verified_source=verified_source if source_backup_id is not None else None,
-                                        paused=lambda: os.path.exists(STORAGE_DRAIN),
+                                        paused=lambda: os.path.exists(STORAGE_DRAIN) or os.path.exists(SWITCH_PAUSE),
                                     )
                                     log("Telegram forwarding %s -> %s indexed %d file(s)" %
                                         (sremote, bremote, count))
