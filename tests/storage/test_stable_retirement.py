@@ -44,8 +44,8 @@ class StableRetirementTest(unittest.TestCase):
     def test_retirement_verifies_the_replacement_and_keeps_the_stable_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            source = {"id": "old", "role": "split", "mount": "old", "rclone_remote": "teldrive-old"}
-            target = {"id": "new", "role": "split", "mount": "new", "rclone_remote": "teldrive-new"}
+            source = {"id": "old", "role": "primary", "mount": "old", "rclone_remote": "teldrive-old"}
+            target = {"id": "new", "role": "primary", "mount": "new", "rclone_remote": "teldrive-new"}
             target_file = root / "new" / "immich" / "upload" / "video.mp4"
             target_file.parent.mkdir(parents=True)
             target_file.write_bytes(b"clip")
@@ -86,7 +86,7 @@ class StableRetirementTest(unittest.TestCase):
             self.assertEqual(reconcile(["video.mp4"], [source], [target], [], {}, set(), inventory), (1, {}))
             self.assertEqual(catalog.locations("video.mp4")[0]["account"], "old")
 
-    def test_preview_counts_a_stable_original_on_the_unavailable_retired_split(self):
+    def test_preview_counts_a_stable_original_on_the_unavailable_retired_primary(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "upload").mkdir()
@@ -94,8 +94,8 @@ class StableRetirementTest(unittest.TestCase):
             catalog = MediaCatalog(root / "media-catalog.sqlite")
             catalog.put_primary("video.mp4", hashlib.sha256(b"clip").hexdigest(), 4,
                                 "old", "teldrive-old", "video.mp4", "4:1")
-            retired = {"id": "old", "role": "split", "mount": "old", "rclone_remote": "teldrive-old"}
-            active = {"id": "new", "role": "split", "mount": "new", "rclone_remote": "teldrive-new"}
+            retired = {"id": "old", "role": "primary", "mount": "old", "rclone_remote": "teldrive-old"}
+            active = {"id": "new", "role": "primary", "mount": "new", "rclone_remote": "teldrive-new"}
             previous, draft = root / "prev.json", root / "draft.json"
             previous.write_text(json.dumps({"accounts": [retired, active]}))
             draft.write_text(json.dumps({"accounts": [active]}))

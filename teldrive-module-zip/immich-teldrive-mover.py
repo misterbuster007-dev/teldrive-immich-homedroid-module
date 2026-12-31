@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Multi-account mover for Immich + Teldrive.
 
-Every new file in Immich upload/ goes to the split account with the fewest
+Every new file in Immich upload/ goes to the primary account with the fewest
 bytes and is copied to every backup account. Uses only the Python standard
 library and the rclone binary, so no bash is needed.
 """
@@ -389,7 +389,7 @@ def move_pending(pending, active, limit, per_drive, journal, bytes_by_mount, sav
                 save_sizes()
 
 
-def eligible_splits(active, backups, missing):
+def eligible_primaries(active, backups, missing):
     """Drop drives without a Telegram session; healthy drives keep working."""
     if not missing:
         return list(active), list(backups)
@@ -402,7 +402,7 @@ def reuse_local_backup(source, backup):
     """Promote matching early backups with a same-remote copy before bulk transfer."""
     runner = [RCLONE, "--config", RCONF, "--retries", "1",
               "--timeout", "10m", "--contimeout", "1m"]
-    split = source + ":immich/upload"
+    primary = source + ":immich/upload"
     early = backup + ":immich-local/upload"
     target = backup + ":immich/upload"
 
@@ -417,7 +417,7 @@ def reuse_local_backup(source, backup):
         early_files = listing(early, "--hash", "--hash-type", "teldrive")
         if not early_files:
             return 0
-        split_files = listing(split, "--hash", "--hash-type", "teldrive")
+        primary_files = listing(primary, "--hash", "--hash-type", "teldrive")
         try:
             target_files = listing(target)
         except subprocess.CalledProcessError:
@@ -427,7 +427,7 @@ def reuse_local_backup(source, backup):
 
     reused = 0
     for path, item in early_files.items():
-        original = split_files.get(path, {})
+        original = primary_files.get(path, {})
         size = item["Size"]
         digest = (item.get("Hashes") or {}).get("teldrive")
         if (size <= 1 or original.get("Size") != size or path in target_files
@@ -526,17 +526,17 @@ def main(backup_only=False):
     except Exception:
         return 0
 
-    splits = []
+    primaries = []
     backups = []
     for a in data.get("accounts", []):
         rem = a.get("rclone_remote")
         if not rem:
             continue
-        if a.get("role") == "split" and a.get("mount"):
-            splits.append((a.get("id", ""), a["mount"], rem))
+        if a.get("role") == "primary" and a.get("mount"):
+            primaries.append((a.get("id", ""), a["mount"], rem))
         elif a.get("role") == "backup":
             backups.append((a.get("id", ""), rem))
-    if not splits:
+    if not primaries:
         return 0
     if not os.path.isdir(UPLOAD) or not os.path.isfile(os.path.join(UPLOAD, ".immich")):
         log("media root invalid or missing .immich marker: %s; skipping" % STORAGE)
@@ -546,8 +546,8 @@ def main(backup_only=False):
     settings = engine["mover_settings"]()
     if backup_only and settings.get("telegramReplication"):
         missing = engine["drives_needing_sign_in"](
-            [remote for _, _, remote in splits] + [remote for _, remote in backups])
-        sources, destinations = eligible_splits(splits, backups, missing)
+            [remote for _, _, remote in primaries] + [remote for _, remote in backups])
+        sources, destinations = eligible_primaries(primaries, backups, missing)
         if destinations and (sources or len(destinations) > 1):
             return copy_backups(sources, destinations, settings)
         return 0
@@ -557,17 +557,17 @@ def main(backup_only=False):
             mounts = f.read()
     except Exception:
         mounts = ""
-    active = [s for s in splits if (" %s/%s fuse.rclone " % (STORAGE.rstrip("/"), s[1])) in mounts]
+    active = [s for s in primaries if (" %s/%s fuse.rclone " % (STORAGE.rstrip("/"), s[1])) in mounts]
     if not active:
-        log("no split mount active; skipping")
+        log("no primary mount active; skipping")
         return 0
 
     if backup_only:
         if not backups:
             return 0
         missing = engine["drives_needing_sign_in"](
-            [remote for _, _, remote in splits] + [remote for _, remote in backups])
-        sources, destinations = eligible_splits(splits, backups, missing)
+            [remote for _, _, remote in primaries] + [remote for _, remote in backups])
+        sources, destinations = eligible_primaries(primaries, backups, missing)
         if sources and destinations:
             return copy_backups(sources, destinations, settings)
         return 0
@@ -599,9 +599,9 @@ def main(backup_only=False):
                                       json.dumps({"checked": time.time(), "drives": missing}))
         if missing:
             log("Telegram sign-in required for " + ", ".join(missing) + "; skipping those drives")
-            active, backups = eligible_splits(active, backups, missing)
+            active, backups = eligible_primaries(active, backups, missing)
             if not active:
-                log("No eligible split drive; keeping local originals")
+                log("No eligible primary drive; keeping local originals")
                 return 0
         pending = scan_pending()
 
@@ -661,7 +661,7 @@ def main(backup_only=False):
     return 0
 
 
-def copy_backups(splits, backups, settings):
+def copy_backups(primaries, backups, settings):
     if backups:
         # Cache backup account sizes independently of the copy loop so the bot
         # can show them even if no copy has run yet.
@@ -735,7 +735,7 @@ def copy_backups(splits, backups, settings):
                         engine = runpy.run_path(os.path.join(os.path.dirname(__file__), "backup-engine.py"))
                         catalog = MediaCatalog(CATALOG_FILE)
                     for _bid, bremote in backups:
-                        sources = [(remote, None) for _, _, remote in splits]
+                        sources = [(remote, None) for _, _, remote in primaries]
                         if engine is not None:
                             sources += [
                                 (remote, account_id) for account_id, remote in backups if remote != bremote

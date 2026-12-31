@@ -1,6 +1,6 @@
 # teldrive-immich-homedroid-module
 
-Magisk/KernelSU module for Homedroid. It runs one Teldrive process for many Telegram accounts, splits or backs up files for Immich, and includes a local web wizard. It does not need Termux.
+Magisk/KernelSU module for Homedroid. It runs one Teldrive process for many Telegram accounts, stores or backs up files for Immich, and includes a local web wizard. It does not need Termux.
 
 ## What is in the zip
 
@@ -63,25 +63,25 @@ For a clean setup, use a new Supabase project. If you want the old files, restor
 
 The module keeps rclone remotes in `/data/adb/teldrive-immich/etc/rclone.conf`. After you log in to an account in the wizard, the wizard writes that account's remote there. The module has no Termux fallback and does not read old Termux files. On a fresh setup, log in to each account in the wizard to create its remote.
 
-## Split and backup accounts
+## Primary and backup accounts
 
 Each Telegram account has a role.
 
-- **split**: stores files. Each new file goes to the split account with the least bytes. Every split account is mounted with rclone so Immich can read it.
-- **backup**: gets a full copy of every split account. It is not mounted. Use it to keep a second copy.
+- **primary**: stores files. Each new file goes to the primary account. It is mounted with rclone so Immich can read it.
+- **backup**: gets a full copy of the primary account. It is not mounted. Use it to keep a second copy.
 
-You need at least one split account. You can have 1 to 10 accounts. Add accounts in the wizard, type the Telegram username (without `@`), and save the layout. The wizard adds the username to Teldrive allowed users and restarts Teldrive. After you add, remove, or change an account, use **Preview storage change**, then **Apply storage change**.
+You need one primary account. You can have 1 to 10 accounts. Add accounts in the wizard, type the Telegram username (without `@`), and save the layout. The wizard adds the username to Teldrive allowed users and restarts Teldrive. After you add, remove, or change an account, use **Preview storage change**, then **Apply storage change**.
 
 The module uses one Teldrive process for all accounts. Teldrive keeps the accounts separate by user.
 
 ## First setup in the wizard
 
 1. **First run**: enter your Telegram API ID, API hash, and Supabase database URL. Click **Create config and start Teldrive**.
-2. **Choose your setup**: choose split and backup accounts. Save the layout.
+2. **Choose your setup**: choose primary and backup accounts. Save the layout.
 3. **Log in with Telegram**: pick an account, enter its phone number with country code, then enter the Telegram code and two-step password if asked. Login creates the real rclone remote for that account.
 4. **Back up keys**: optional. Create the `teldrive_keys` table in Supabase first. Then enter the Supabase URL, API key, and a password of at least 6 characters. Click **Back up keys**. The wizard saves an encrypted copy of `config.toml`.
 5. **Restore keys**: use this on a clean install. It reads the newest saved config and overwrites the config file on the phone. Restart the phone or module after restore. Restore is manual. It does not run on startup.
-6. **Advanced and diagnostics**: closed at the bottom of the page. Use it only to repair or test an rclone remote, or to show diagnostics. Split accounts must have a working remote because they are mounted for Immich.
+6. **Advanced and diagnostics**: closed at the bottom of the page. Use it only to repair or test an rclone remote, or to show diagnostics. The primary account must have a working remote because it is mounted for Immich.
 
 Secrets are not shown in the wizard. The backup password is not stored. The wizard has its own username and password, made on first use. The session uses an HttpOnly cookie for 7 days.
 
@@ -89,7 +89,7 @@ Secrets are not shown in the wizard. The backup password is not stored. The wiza
 
 The module does not create the main Immich storage folder. It waits for Immich to create its own folder and files, owned by `10276`.
 
-If the storage folder is missing, empty, or has the wrong owner, the module logs a warning in `supervisor.log` and pauses mounts, the mover, and the sweeper. Teldrive and the wizard can stay up. The supervisor checks again every 60 seconds. When valid Immich storage is back, it mounts the split accounts and resumes the mover and sweeper by itself. No reboot or reinstall is needed.
+If the storage folder is missing, empty, or has the wrong owner, the module logs a warning in `supervisor.log` and pauses mounts, the mover, and the sweeper. Teldrive and the wizard can stay up. The supervisor checks again every 60 seconds. When valid Immich storage is back, it mounts the primary account and resumes the mover and sweeper by itself. No reboot or reinstall is needed.
 
 Do not delete Immich storage while the module is running. Remove or disable the module first.
 
@@ -115,4 +115,4 @@ Do not delete your Immich storage unless you have a backup.
 - Mover log: `/data/adb/teldrive-immich/immich-teldrive-mover.log`
 - Supervisor log: `/data/adb/modules/teldrive-immich/supervisor.log`
 
-The orphan sweeper deletes remote files under `immich/upload` when no Immich symlink points to them and they are older than 7 days. It runs at most once per day and only when a split mount is active.
+The orphan sweeper deletes remote files under `immich/upload` when no Immich symlink points to them and they are older than 7 days. It runs at most once per day and only when the primary mount is active.

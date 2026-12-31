@@ -32,7 +32,7 @@ class MigrationTest(unittest.TestCase):
         self.state.mkdir()
         self.catalog_path = self.state / "media-catalog.sqlite"
         self.accounts = {"accounts": [
-            {"id": "acc-a", "role": "split", "mount": "teldrive-a",
+            {"id": "acc-a", "role": "primary", "mount": "teldrive-a",
              "rclone_remote": "teldrive-a"}]}
         self.data = {}
         for index in range(3):

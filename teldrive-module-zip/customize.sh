@@ -98,6 +98,12 @@ main() {
     chmod 600 "${TD_HOME}/accounts.json"
   fi
 
+  # Move a saved role from the retired split value to primary.
+  for acct_file in "${TD_HOME}/accounts.json" "${TD_STATE}/layout-pending.json" "${TD_STATE}/layout-pending.json.applying"; do
+    [ -f "$acct_file" ] || continue
+    sed -i 's/"role"[[:space:]]*:[[:space:]]*"split"/"role": "primary"/g' "$acct_file"
+  done
+
   # Proot comes from Homedroid. Copy it into the module bin if it is there.
   if [ -f "/data/user/0/dev.homedroid/files/bin/proot" ]; then
     cp -f "/data/user/0/dev.homedroid/files/bin/proot" "${TD_PROOT}"

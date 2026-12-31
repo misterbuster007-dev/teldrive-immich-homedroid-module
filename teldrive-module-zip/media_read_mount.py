@@ -40,7 +40,7 @@ def build_roots(accounts, storage, home):
         acc_id = account.get("id")
         if not acc_id or not account.get("rclone_remote"):
             continue
-        if account.get("role") == "split" and account.get("mount"):
+        if account.get("role") == "primary" and account.get("mount"):
             roots[acc_id] = os.path.join(storage, account["mount"], "immich", "upload")
         elif account.get("role") == "backup":
             roots[acc_id] = os.path.join(device_roots(home), acc_id, "immich", "upload")

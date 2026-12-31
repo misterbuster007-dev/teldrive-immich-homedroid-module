@@ -35,11 +35,11 @@ class OrphanSweepTest(unittest.TestCase):
         catalog = MediaCatalog(state / "media-catalog.sqlite")
         catalog.put_primary(rel, hashlib.sha256(data).hexdigest(), len(data),
                             "acc-a", "teldrive-a", rel, "13:1")
-        # Simulate the primary split drive being unavailable: no split refs,
+        # Simulate the primary drive being unavailable: no primary refs,
         # only the stable link and the catalog entry protect the file.
 
         (home / "accounts.json").write_text(json.dumps({"accounts": [
-            {"id": "acc-a", "role": "split", "mount": "teldrive-a",
+            {"id": "acc-a", "role": "primary", "mount": "teldrive-a",
              "rclone_remote": "teldrive-a"}]}))
         mounts = base / "mounts"
         mounts.write_text(f"rclone {storage / 'teldrive-a'} fuse.rclone rw 0 0\n")

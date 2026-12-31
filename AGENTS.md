@@ -13,9 +13,9 @@ and for releases are in `ENVIRONMENT.md`.
   phone in Homedroid Postgres (127.0.0.1:5432, database teldrive); Supabase
   is kept only as a backup copy. File chunks stay in Telegram. The index is
   needed to see files: without it the Telegram channel is only chunks.
-- Roles: split accounts (`teldrive-a`, `teldrive-b`) store files and are
-  mounted into Immich storage. The backup account (`teldrive-c`) gets a copy
-  of all split files; it is not mounted on the phone.
+- Roles: the primary account (`teldrive-c`) stores files and is mounted into
+  Immich storage. Backup accounts (`teldrive-a`, `teldrive-b`) get a copy of
+  all primary files; they are not mounted on the phone.
 - Phone services: Teldrive API `:8090` (all remotes point here), rclone
   mounts in Immich storage, mover, orphan sweeper, Telegram bot, wizard
   `:8091`.

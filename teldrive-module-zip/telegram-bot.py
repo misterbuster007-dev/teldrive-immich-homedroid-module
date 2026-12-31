@@ -533,7 +533,7 @@ def help_text():
 
 
 def role_label(role):
-    if role == "split":
+    if role == "primary":
         return "Primary"
     if role == "backup":
         return "Backup"
@@ -924,7 +924,7 @@ def mover_text():
         lines.append("Sizes cached %d min ago" % int((time.time() - d.get("ts", 0)) / 60))
     except Exception:
         pass
-    # Backup accounts: show size and last copy result per split.
+    # Backup accounts: show size and last copy result per primary.
     _backup_sizes = {}
     try:
         _bs = json.load(open(BACKUP_SIZES_FILE))
@@ -935,30 +935,30 @@ def mover_text():
     try:
         p = os.path.join(TD_HOME, "accounts.json")
         dacc = json.load(open(p))
-        splits = [(a.get("rclone_remote") or "") for a in dacc.get("accounts", []) if a.get("role") == "split" and a.get("rclone_remote")]
+        primaries = [(a.get("rclone_remote") or "") for a in dacc.get("accounts", []) if a.get("role") == "primary" and a.get("rclone_remote")]
         for a in dacc.get("accounts", []):
             if a.get("role") != "backup":
                 continue
             label = a.get("label") or a.get("id") or "?"
             remote = a.get("rclone_remote") or "?"
-            # Size line like the split accounts.
+            # Size line like the primary accounts.
             _sz = _backup_sizes.get(remote)
             if isinstance(_sz, int):
                 lines.append("%s (%s): %.1f GB" % (label, remote, float(_sz) / 1073741824.0))
             else:
                 lines.append("%s (%s): size not cached yet" % (label, remote))
-            # Last copy result per split account.
+            # Last copy result per primary account.
             _log_path = os.path.join(TD_HOME, "immich-teldrive-backup.log")
             _results = {}
             try:
                 for line in open(_log_path, errors="replace"):
-                    for s in splits:
+                    for s in primaries:
                         if ("backup copy %s -> %s" % (s, remote)) in line:
                             _results[s] = line.strip()
             except Exception:
                 pass
             if _results:
-                for s in splits:
+                for s in primaries:
                     if s in _results:
                         lines.append("  %s" % _results[s][:120])
             else:
@@ -992,30 +992,30 @@ def _refresh_sizes():
         return "Could not read accounts.json"
     rclone_bin = os.environ.get("TD_RCLONE") or os.path.join(TD_HOME, "bin", "rclone")
     conf = os.environ.get("TD_RCONF") or os.path.join(TD_HOME, "etc", "rclone.conf")
-    split_bytes = {}
-    split_remotes = []
+    primary_bytes = {}
+    primary_remotes = []
     backup_remotes = []
     for a in dacc.get("accounts", []):
         rem = a.get("rclone_remote")
         if not rem:
             continue
-        if a.get("role") == "split":
+        if a.get("role") == "primary":
             mount = a.get("mount") or rem
-            split_remotes.append((mount, rem))
+            primary_remotes.append((mount, rem))
         elif a.get("role") == "backup":
             backup_remotes.append(rem)
-    for mount, remote in split_remotes:
+    for mount, remote in primary_remotes:
         try:
             out = subprocess.check_output(
                 [rclone_bin, "--config", conf, "size", "--json", remote + ":"],
                 stderr=subprocess.DEVNULL, timeout=120)
-            split_bytes[mount] = int(json.loads(out).get("bytes") or 0)
+            primary_bytes[mount] = int(json.loads(out).get("bytes") or 0)
         except Exception:
-            split_bytes[mount] = 0
+            primary_bytes[mount] = 0
     try:
         os.makedirs(TD_STATE, exist_ok=True)
         with open(MOVER_SIZES_FILE, "w") as f:
-            json.dump({"ts": time.time(), "bytes": split_bytes}, f)
+            json.dump({"ts": time.time(), "bytes": primary_bytes}, f)
     except Exception:
         pass
     backup_bytes = {}
@@ -1477,14 +1477,14 @@ def bk_status():
     return st
 
 
-def bk_destinations(include_splits=False):
+def bk_destinations(include_primary=False):
     dests = [("bot", "Telegram bot chat (bootstrap)")]
     try:
         d = json.load(open(os.path.join(TD_HOME, "accounts.json")))
         accounts = d.get("accounts", [])
         for a in accounts:
             role = a.get("role")
-            if a.get("rclone_remote") and (role == "backup" or (include_splits and role == "split")):
+            if a.get("rclone_remote") and (role == "backup" or (include_primary and role == "primary")):
                 label = role_label(role).lower() if role == "backup" else role_label(role)
                 dests.append((a["rclone_remote"],
                               "%s (%s account)" % (a.get("label") or a.get("id") or a["rclone_remote"], label)))
@@ -1671,7 +1671,7 @@ def wizard_access_reply(restore=False, trash=False):
 def drive_trash_reply():
     binary = os.environ.get("TD_RCLONE") or os.path.join(TD_HOME, "bin", "rclone")
     config = os.environ.get("TD_RCONF") or os.path.join(TD_HOME, "etc", "rclone.conf")
-    drives = [(remote, label) for remote, label in bk_destinations(include_splits=True) if remote != "bot"]
+    drives = [(remote, label) for remote, label in bk_destinations(include_primary=True) if remote != "bot"]
 
     def summary(drive):
         remote, label = drive

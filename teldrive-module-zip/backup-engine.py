@@ -1115,8 +1115,8 @@ def rotate_local(keep, logfn):
 # ---------- commands ----------
 
 MOVER_SETTING_LIMITS = {
-    "maxUploads": (1, 8, "Total split uploads"),
-    "uploadsPerDrive": (1, 2, "Uploads per split drive"),
+    "maxUploads": (1, 8, "Total primary uploads"),
+    "uploadsPerDrive": (1, 2, "Uploads per primary drive"),
     "backupTransfers": (1, 8, "Backup drive transfers"),
     "copyIntervalSeconds": (1, 604800, "Media copy interval in seconds"),
     "telegramReplication": (0, 1, "Telegram forwarding"),

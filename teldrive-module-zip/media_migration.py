@@ -87,9 +87,9 @@ class LinkMigration:
 
     def graph(self):
         accounts = self.accounts.get("accounts", []) or []
-        splits = {a["mount"]: a for a in accounts
-                  if a.get("role") == "split" and a.get("mount") and a.get("rclone_remote")}
-        return accounts, splits
+        primaries = {a["mount"]: a for a in accounts
+                  if a.get("role") == "primary" and a.get("mount") and a.get("rclone_remote")}
+        return accounts, primaries
 
     def classify(self, link_path):
         target = os.readlink(link_path)
@@ -160,7 +160,7 @@ class LinkMigration:
                 refresh_stable=None):
         catalog_exists = os.path.exists(self.catalog_path)
         catalog = MediaCatalog(self.catalog_path) if (catalog_exists or not plan) else None
-        _accounts, splits = self.graph()
+        _accounts, primaries = self.graph()
         if self.check_mounted is not None and not self.check_mounted():
             raise MigrationError("The stable read mount is not active.")
         snapshot = self._load_snapshot(catalog, write=not plan)
@@ -195,10 +195,10 @@ class LinkMigration:
                 result["skipped"] += 1
                 self.log(f"skip link with mismatched path {rel_upload}")
                 continue
-            account = splits.get(mount)
+            account = primaries.get(mount)
             if not account:
                 result["skipped"] += 1
-                self.log(f"skip link to non-split mount {mount}: {rel_upload}")
+                self.log(f"skip link to non-primary mount {mount}: {rel_upload}")
                 continue
             if max_source_bytes is not None:
                 try:

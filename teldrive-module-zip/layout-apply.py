@@ -5,14 +5,14 @@ Run after the wizard saves a new layout, or after you remove a lost account.
 It is safe to run again: a run that has nothing to do makes no changes.
 
 Rules:
-- A symlink in upload/ that points to a current "split" mount is left alone.
-- A symlink that points to a mount of an account that is no longer a split
-  is re-pointed to a current split account selected consistently for the file.
+- A symlink in upload/ that points to a current "primary" mount is left alone.
+- A symlink that points to a mount of an account that is no longer a primary
+  is re-pointed to a current primary account selected consistently for the file.
   Its file is copied to that account first:
     * old account is now a backup -> copy (it keeps the file as a backup)
     * old account is gone and reachable -> copy, keeping the source
     * old account is gone and not reachable -> copy from a backup account
-- Every current backup account gets a full copy of every split account.
+- Every current backup account gets a full copy of every primary account.
 
 Usage:
   layout-apply.py --plan   show what would happen (no changes)
@@ -116,7 +116,7 @@ def load(path):
         return {}
 
 
-def unmount_retired_split(mount):
+def unmount_retired_primary(mount):
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", mount):
         raise OSError("Invalid retired mount name")
     path = os.path.join(STORAGE, mount)
@@ -141,7 +141,7 @@ def finish_retirements(active, engine):
     if not queued:
         return
     try:
-        pending = cleanup_retired_accounts(queued, active, RCONF, unmount_retired_split,
+        pending = cleanup_retired_accounts(queued, active, RCONF, unmount_retired_primary,
                                            engine["revoke_retired_storage_key"])
         retired_remotes = {a["rclone_remote"] for a in queued} - {a.get("rclone_remote") for a in active}
         journal_path = os.path.join(STATE_DIR, "pending-moves.json")
@@ -202,8 +202,8 @@ def remote_path_exists(remote, path):
         return False
 
 
-def verify_primary_coverage(old_splits, target, inventories=None):
-    """Require matching sizes and stored hashes before consolidating splits."""
+def verify_primary_coverage(old_primaries, target, inventories=None):
+    """Require matching sizes and stored hashes before consolidating primaries."""
     def inventory(remote):
         output = rclone(["lsjson", "-R", "--files-only", "--hash", "--hash-type", "teldrive",
                          remote + ":" + REMOTE_PATH], timeout=180)
@@ -219,7 +219,7 @@ def verify_primary_coverage(old_splits, target, inventories=None):
         if inventories is not None:
             inventories[target_remote] = destination
         checked = missing = 0
-        for account in old_splits:
+        for account in old_primaries:
             remote = account["rclone_remote"]
             original = inventory(remote)
             if inventories is not None:
@@ -232,9 +232,9 @@ def verify_primary_coverage(old_splits, target, inventories=None):
         log(f"BLOCKED: could not verify primary coverage: {error}")
         return False
     if missing:
-        log(f"BLOCKED: {missing} of {checked} existing split files lack a matching copy on the proposed primary.")
+        log(f"BLOCKED: {missing} of {checked} existing primary files lack a matching copy on the proposed primary.")
         return False
-    log(f"Primary coverage verified by stored hash and size for {checked} existing split files.")
+    log(f"Primary coverage verified by stored hash and size for {checked} existing primary files.")
     return True
 
 
@@ -279,19 +279,19 @@ def rejigger_links():
             yield p, mount, rel
 
 
-def reconcile_stable_links(paths, old_splits, splits, backups, known_missing, approved_missing,
+def reconcile_stable_links(paths, old_primaries, primaries, backups, known_missing, approved_missing,
                            inventories=None):
-    remaining = {a["id"]: a for a in splits + backups}
-    retired = {a["id"] for a in old_splits if a["id"] not in remaining or remaining[a["id"]]["role"] != "split"}
+    remaining = {a["id"]: a for a in primaries + backups}
+    retired = {a["id"] for a in old_primaries if a["id"] not in remaining or remaining[a["id"]]["role"] != "primary"}
     if not paths or not retired:
         return 0, {}
     catalog_path = os.path.join(STATE_DIR, "media-catalog.sqlite")
     if not os.path.isfile(catalog_path):
-        log("BLOCKED: the stable media catalog is missing. Restore it before retiring a split.")
+        log("BLOCKED: the stable media catalog is missing. Restore it before retiring a primary.")
         return 1, {}
     catalog = MediaCatalog(catalog_path)
-    split_by_id = {a["id"]: a for a in splits}
-    readable_remotes = {a["rclone_remote"] for a in old_splits + splits + backups}
+    primary_by_id = {a["id"]: a for a in primaries}
+    readable_remotes = {a["rclone_remote"] for a in old_primaries + primaries + backups}
     failed, missing = 0, {}
     verify_jobs = []
 
@@ -350,11 +350,11 @@ def reconcile_stable_links(paths, old_splits, splits, backups, known_missing, ap
                 log("BLOCKED: stable original has no readable copy: " + rel)
                 failed += 1
             continue
-        existing = next((loc for loc in sources if loc["account"] in split_by_id
-                         and loc["remote"] == split_by_id[loc["account"]]["rclone_remote"]), None)
-        targets = sorted(splits, key=lambda a: a["id"])
+        existing = next((loc for loc in sources if loc["account"] in primary_by_id
+                         and loc["remote"] == primary_by_id[loc["account"]]["rclone_remote"]), None)
+        targets = sorted(primaries, key=lambda a: a["id"])
         index = int.from_bytes(hashlib.sha256(os.fsencode(rel)).digest()[:8], "big")
-        target = split_by_id[existing["account"]] if existing else targets[index % len(targets)]
+        target = primary_by_id[existing["account"]] if existing else targets[index % len(targets)]
         target_rel = existing["relpath"] if existing else rel
         if PLAN:
             log(f"Stable original {rel}: verify on {target['id']}, keeping its Immich path")
@@ -426,31 +426,31 @@ def main():
     prev = load(PREV) or data
 
     accounts = data.get("accounts", [])
-    splits = [a for a in accounts if a.get("role") == "split" and a.get("mount") and a.get("rclone_remote")]
+    primaries = [a for a in accounts if a.get("role") == "primary" and a.get("mount") and a.get("rclone_remote")]
     backups = [a for a in accounts if a.get("role") == "backup" and a.get("rclone_remote")]
-    split_mounts = {a["mount"]: a for a in splits}
+    primary_mounts = {a["mount"]: a for a in primaries}
 
-    old_splits = [a for a in prev.get("accounts", [])
-                  if a.get("role") == "split" and a.get("mount") and a.get("rclone_remote")]
-    old_by_mount = {a["mount"]: a for a in old_splits}
+    old_primaries = [a for a in prev.get("accounts", [])
+                  if a.get("role") == "primary" and a.get("mount") and a.get("rclone_remote")]
+    old_by_mount = {a["mount"]: a for a in old_primaries}
 
-    if not splits:
+    if not primaries:
         log("no primary account; nothing to do")
         return 1
-    unavailable = [a["id"] for a in splits + backups if not remote_ok(a["rclone_remote"])]
+    unavailable = [a["id"] for a in primaries + backups if not remote_ok(a["rclone_remote"])]
     if unavailable:
         log("BLOCKED: sign in and check the connection for account(s) " + ", ".join(unavailable))
         return 1
     previous_roles = {a["id"]: a.get("role") for a in prev.get("accounts", [])}
     backup_ids = {a["id"] for a in backups}
-    promoting_backup = (len(splits) == 1
-                        and previous_roles.get(splits[0]["id"]) == "backup")
-    consolidation = promoting_backup and all(a["id"] in backup_ids for a in old_splits)
+    promoting_backup = (len(primaries) == 1
+                        and previous_roles.get(primaries[0]["id"]) == "backup")
+    consolidation = promoting_backup and all(a["id"] in backup_ids for a in old_primaries)
     inventories = {} if promoting_backup else None
-    if promoting_backup and not verify_primary_coverage(old_splits, splits[0], inventories):
+    if promoting_backup and not verify_primary_coverage(old_primaries, primaries[0], inventories):
         return 1
     if COMMIT and not PLAN:
-        expected = {os.path.join(STORAGE, a["mount"]) for a in splits}
+        expected = {os.path.join(STORAGE, a["mount"]) for a in primaries}
         for _ in range(90):
             with open("/proc/mounts", encoding="utf-8") as mounts:
                 ready = {fields[1].replace("\\040", " ") for fields in map(str.split, mounts)
@@ -464,18 +464,18 @@ def main():
 
     # Snapshot of symlinks before changes.
     links = list(rejigger_links())
-    todo = [(p, m, rel) for (p, m, rel) in links if m not in split_mounts and m != STABLE_NAME]
-    log("links=%d, need re-point=%d, splits=%s, backups=%s"
-        % (len(links), len(todo), [a["id"] for a in splits], [a["id"] for a in backups]))
+    todo = [(p, m, rel) for (p, m, rel) in links if m not in primary_mounts and m != STABLE_NAME]
+    log("links=%d, need re-point=%d, primaries=%s, backups=%s"
+        % (len(links), len(todo), [a["id"] for a in primaries], [a["id"] for a in backups]))
 
     failed = 0
     moved = 0
-    retired_ids = {a["id"] for a in old_splits} - {a["id"] for a in accounts}
+    retired_ids = {a["id"] for a in old_primaries} - {a["id"] for a in accounts}
     known_missing = load(MISSING_ORIGINALS)
     approved_path = os.environ.get("TD_LAYOUT_CONFIRM_MISSING")
     approved_missing = set(load(approved_path).get("files", [])) if approved_path else set()
     stable_paths = [rel for _, mount, rel in links if mount == STABLE_NAME]
-    failed, newly_missing = reconcile_stable_links(stable_paths, old_splits, splits, backups,
+    failed, newly_missing = reconcile_stable_links(stable_paths, old_primaries, primaries, backups,
                                                    known_missing, approved_missing, inventories)
     for link_path, mount, rel in todo:
         old = old_by_mount.get(mount)
@@ -487,7 +487,7 @@ def main():
             continue
         old_remote = old["rclone_remote"]
         # Handle mount rename: same account, new mount name.
-        new_same = [a for a in splits if a.get("id") == old.get("id")]
+        new_same = [a for a in primaries if a.get("id") == old.get("id")]
         if new_same and new_same[0].get("mount") != mount:
             new_acct = new_same[0]
             target_abs = os.path.join(STORAGE, new_acct["mount"], REMOTE_PATH, rel)
@@ -500,7 +500,7 @@ def main():
             else:
                 failed += 1
             continue
-        candidates = sorted(splits, key=lambda a: a["id"])
+        candidates = sorted(primaries, key=lambda a: a["id"])
         targets = [a for a in candidates if a["rclone_remote"] != old_remote] or candidates
         # A file keeps the same destination across preview, apply and retries.
         index = int.from_bytes(hashlib.sha256(os.fsencode(rel)).digest()[:8], "big")
@@ -555,14 +555,14 @@ def main():
         moved += 1
         log("moved %s from %s to %s" % (rel, mount, target["id"]))
 
-    # Fill every backup account from every split account.
+    # Fill every backup account from every primary account.
     for b in ([] if consolidation else backups):
         b_remote = b["rclone_remote"]
         if not remote_ok(b_remote):
             log("backup %s not reachable; skipped" % b["id"])
             failed += 1
             continue
-        for s in splits:
+        for s in primaries:
             s_remote = s["rclone_remote"]
             if not remote_ok(s_remote):
                 log("BLOCKED backup copy %s -> %s: source is unavailable" % (s["id"], b["id"]))

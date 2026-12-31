@@ -275,9 +275,9 @@ class StableMountTest(unittest.TestCase):
             self.assertIn("http://127.0.0.1:5678/", run.call_args.args[0])
             self.assertEqual((root / "media-read-mounted-port").read_text(), "5678")
 
-    def test_build_roots_maps_splits_and_backups(self):
+    def test_build_roots_maps_primaries_and_backups(self):
         accounts = {"accounts": [
-            {"id": "a", "role": "split", "mount": "teldrive-a", "rclone_remote": "teldrive-a"},
+            {"id": "a", "role": "primary", "mount": "teldrive-a", "rclone_remote": "teldrive-a"},
             {"id": "c", "role": "backup", "rclone_remote": "teldrive-c"},
         ]}
         roots = media_read_mount.build_roots(accounts, "/storage", "/home")

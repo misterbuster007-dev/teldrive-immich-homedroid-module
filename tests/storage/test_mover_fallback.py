@@ -48,7 +48,7 @@ class MoverStableLinkTest(unittest.TestCase):
         self.mover = load_mover(self.home, self.state, self.storage)
         self.data = hashlib.shake_256(b"mover fixture").digest(200_000)
 
-    def test_reuses_only_verified_local_backups_missing_from_split_backup(self):
+    def test_reuses_only_verified_local_backups_missing_from_primary_backup(self):
         names = ["match.mp4", "different.mp4", "already.mp4", "smaller.mp4", "missing-hash.mp4"]
         rows = [{"Path": name, "Size": 100, "Hashes": {"teldrive": "a" * 64}} for name in names]
         early = [rows[0], dict(rows[1], Hashes={"teldrive": "b" * 64}), rows[2],
@@ -145,7 +145,7 @@ class MoverStableLinkTest(unittest.TestCase):
         self.assertEqual(catalog.get_file(rel)["sha256"],
                          hashlib.sha256(self.data).hexdigest())
 
-    def test_without_catalog_keeps_legacy_split_link(self):
+    def test_without_catalog_keeps_legacy_primary_link(self):
         rel = "u/f.bin"
         src = self.storage / "upload" / rel
         src.parent.mkdir(parents=True)
@@ -187,7 +187,7 @@ class MoverStableLinkTest(unittest.TestCase):
     def test_backup_runs_while_mover_holds_its_lock(self):
         self.mover.ACCOUNTS = str(self.home / "accounts.json")
         Path(self.mover.ACCOUNTS).write_text(json.dumps({"accounts": [
-            {"id": "a", "role": "split", "mount": "teldrive-a", "rclone_remote": "a"},
+            {"id": "a", "role": "primary", "mount": "teldrive-a", "rclone_remote": "a"},
             {"id": "c", "role": "backup", "rclone_remote": "c"},
         ]}))
         (self.storage / "upload" / ".immich").touch()
@@ -225,7 +225,7 @@ class MoverStableLinkTest(unittest.TestCase):
     def test_replication_resumes_after_pause_without_primary_session(self):
         self.mover.ACCOUNTS = str(self.home / "accounts.json")
         Path(self.mover.ACCOUNTS).write_text(json.dumps({"accounts": [
-            {"id": "a", "role": "split", "mount": "teldrive-a", "rclone_remote": "a"},
+            {"id": "a", "role": "primary", "mount": "teldrive-a", "rclone_remote": "a"},
             {"id": "c", "role": "backup", "rclone_remote": "c"},
             {"id": "d", "role": "backup", "rclone_remote": "d"},
         ]}))
@@ -243,18 +243,18 @@ class MoverStableLinkTest(unittest.TestCase):
             self.assertEqual(self.mover.main(backup_only=True), 0)
         backup.assert_called_once_with([], [("c", "c"), ("d", "d")], settings)
 
-    def test_eligible_splits_skip_missing_session_drives(self):
+    def test_eligible_primaries_skip_missing_session_drives(self):
         active = [("a", "teldrive-a", "teldrive-a"), ("b", "teldrive-b", "teldrive-b")]
         backups = [("c", "teldrive-c"), ("d", "teldrive-d")]
-        kept_active, kept_backups = self.mover.eligible_splits(
+        kept_active, kept_backups = self.mover.eligible_primaries(
             active, backups, ["teldrive-b", "teldrive-d"])
         self.assertEqual(kept_active, [("a", "teldrive-a", "teldrive-a")])
         self.assertEqual(kept_backups, [("c", "teldrive-c")])
-        kept_active, kept_backups = self.mover.eligible_splits(
+        kept_active, kept_backups = self.mover.eligible_primaries(
             active, backups, ["teldrive-a", "teldrive-b", "teldrive-c", "teldrive-d"])
         self.assertEqual((kept_active, kept_backups), ([], []))
 
-    def test_journal_retry_tied_to_unavailable_split_stays_put(self):
+    def test_journal_retry_tied_to_unavailable_primary_stays_put(self):
         rel = "u/f.bin"
         src = self.storage / "upload" / rel
         src.parent.mkdir(parents=True)
@@ -268,7 +268,7 @@ class MoverStableLinkTest(unittest.TestCase):
         self.assertEqual(journal, {rel: ["teldrive-a", "teldrive-a"]})
         self.assertTrue(src.is_file() and not src.is_symlink())
 
-    def test_retired_split_journal_entry_is_reassigned_without_removing_original(self):
+    def test_retired_primary_journal_entry_is_reassigned_without_removing_original(self):
         rel = "u/f.bin"
         src = self.storage / "upload" / rel
         src.parent.mkdir(parents=True)
@@ -289,7 +289,7 @@ class MoverStableLinkTest(unittest.TestCase):
         self.assertEqual(calls, [(rel, "teldrive-b", "teldrive-b", "b")])
         self.assertTrue(src.exists())
 
-    def test_healthy_split_continues_when_other_is_unavailable(self):
+    def test_healthy_primary_continues_when_other_is_unavailable(self):
         rel = "u/f.bin"
         src = self.storage / "upload" / rel
         src.parent.mkdir(parents=True)

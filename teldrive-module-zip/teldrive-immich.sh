@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # Multi-account supervisor for Teldrive + Immich (root).
-# It starts one Teldrive process, mounts each split account with rclone, and
+# It starts one Teldrive process, mounts each primary account with rclone, and
 # runs the mover/sweep. It always uses module paths from env.sh.
 
 TD_HOME=${TD_HOME:-/data/adb/teldrive-immich}
@@ -225,7 +225,7 @@ while true; do
 
   NM=0
   if [ "$STORAGE_READY" = "1" ]; then
-    SPLITS=$("$PY" - "$ACCOUNTS" "$TD_STATE/layout-pending.json.applying" <<'PY'
+    PRIMARIES=$("$PY" - "$ACCOUNTS" "$TD_STATE/layout-pending.json.applying" <<'PY'
 import json, sys
 mounts = {}
 for path in sys.argv[1:]:
@@ -235,14 +235,14 @@ for path in sys.argv[1:]:
     except (OSError, ValueError):
         continue
     for account in data.get("accounts", []):
-        if account.get("role") == "split" and account.get("mount") and account.get("rclone_remote"):
+        if account.get("role") == "primary" and account.get("mount") and account.get("rclone_remote"):
             mounts.setdefault(account["mount"], (account.get("id", ""), account["mount"], account["rclone_remote"]))
 for mount in mounts.values():
     print(*mount)
 PY
 )
 
-    printf '%s\n' "$SPLITS" | while read -r id mount remote; do
+    printf '%s\n' "$PRIMARIES" | while read -r id mount remote; do
       [ -n "$remote" ] || continue
       MP="$STORAGE/$mount"
       [ -d "$STORAGE" ] || break
@@ -287,7 +287,7 @@ PY
 
     CHK="$TD_STATE/mounts.check"
     : > "$CHK"
-    printf '%s\n' "$SPLITS" | while read -r id mount remote; do
+    printf '%s\n' "$PRIMARIES" | while read -r id mount remote; do
       [ -n "$remote" ] || continue
       MP="$STORAGE/$mount"
       if grep -qs " $MP fuse.rclone " /proc/mounts; then echo ok >> "$CHK"; else echo bad >> "$CHK"; fi

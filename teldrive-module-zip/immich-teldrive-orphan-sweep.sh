@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # Multi-account orphan sweep for Immich + Teldrive.
 # A file is an orphan when no Immich symlink in upload/ points to it on that
-# account. Orphans older than 7 days are deleted from split and backup accounts.
+# account. Orphans older than 7 days are deleted from primary and backup accounts.
 TD_HOME="${TD_HOME:-/data/adb/teldrive-immich}"
 if [ -f /data/adb/modules/teldrive-immich/env.sh ]; then
   . /data/adb/modules/teldrive-immich/env.sh
@@ -44,16 +44,16 @@ accounts = Path(os.environ["SW_ACCOUNTS"])
 log = Path(os.environ["SW_LOG"])
 candidate_file = state / "orphan-candidates.json"
 layout = json.loads(accounts.read_text()).get("accounts") or []
-splits = {row["rclone_remote"]: row["mount"] for row in layout
-          if row.get("role") == "split" and row.get("mount") and row.get("rclone_remote")}
+primaries = {row["rclone_remote"]: row["mount"] for row in layout
+          if row.get("role") == "primary" and row.get("mount") and row.get("rclone_remote")}
 backups = {row["rclone_remote"] for row in layout if row.get("role") == "backup" and row.get("rclone_remote")}
-snapshot = {"splits": splits, "backups": sorted(backups), "storage": str(storage)}
+snapshot = {"primaries": primaries, "backups": sorted(backups), "storage": str(storage)}
 mounts = {row[1] for line in Path(os.environ.get("SW_MOUNTS", "/proc/mounts")).read_text().splitlines()
           if len(row := line.split()) > 2 and row[2] == "fuse.rclone"}
 mounts = {mount.replace("\\040", " ") for mount in mounts}
 
-if not splits or any(str(storage / mount) not in mounts for mount in splits.values()):
-    print("sweep: waiting for every split mount")
+if not primaries or any(str(storage / mount) not in mounts for mount in primaries.values()):
+    print("sweep: waiting for every primary mount")
     raise SystemExit(0)
 
 def paused():
@@ -73,13 +73,13 @@ with contextlib.ExitStack() as locks:
     if paused():
         raise SystemExit(0)
 
-    refs = {remote: set() for remote in splits}
+    refs = {remote: set() for remote in primaries}
     pending = set()
     stable_prefix = str(storage / ".teldrive-stable") + "/"
     prefixes = {remote: str(storage / mount / "immich" / "upload") + "/"
-                for remote, mount in splits.items()}
+                for remote, mount in primaries.items()}
     # Stable links and cataloged paths protect files on every account, even
-    # when the primary split is unavailable.
+    # when the primary account is unavailable.
     protected = set()
     todo = [upload]
     try:
@@ -132,7 +132,7 @@ with contextlib.ExitStack() as locks:
     runner = [os.environ["SW_RCLONE"], "--config", os.environ["SW_CONF"]]
     state_candidates = {}
     cutoff = time.time() - int(os.environ["SW_MAX_AGE"])
-    for remote in sorted(set(splits) | backups):
+    for remote in sorted(set(primaries) | backups):
         keep = (all_refs if remote in backups else refs[remote]) | pending | protected
         try:
             output = subprocess.check_output(runner + ["lsjson", "-R", "--files-only", remote + ":immich/upload"],

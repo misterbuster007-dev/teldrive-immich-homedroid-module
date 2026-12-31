@@ -244,7 +244,7 @@
       <h3 id="storageConnectTitle">Connect account</h3>
       <div class="row">
         <label>Telegram username <input id="storageUsername" type="text" placeholder="@username" required></label>
-        <label>Role <select id="storageRole"><option value="split">Primary</option><option value="backup">Backup</option></select></label>
+        <label>Role <select id="storageRole"><option value="primary">Primary</option><option value="backup">Backup</option></select></label>
       </div>
       <div class="row"><button id="cancelConnect" type="button">Back</button><button type="submit" class="primary">Connect account</button></div>
     </form>
@@ -702,7 +702,7 @@ function renderRows() {
     const needsReconnect = Boolean(health?.reconnect || (!health?.ok && needsSession));
     const state = !status.teldriveUp ? "Teldrive unavailable"
       : needsReconnect ? "Needs sign-in" : health?.ok ? "Connected" : health ? "Unavailable" : "Checking";
-    const role = account.role === "split" ? "Primary" : "Backup";
+    const role = account.role === "primary" ? "Primary" : "Backup";
     const alias = account.telegram_username ? "@" + account.telegram_username : "Telegram account";
     const title = document.createElement("summary");
     title.className = "storageAccountSummary";
@@ -728,7 +728,7 @@ function renderRows() {
       openAccountSignIn(account.id, true);
     });
     addAction("Replace account", () => openStorageConnection(account));
-    if (account.role === "backup" && localAccounts.some(a => a.role === "split")) {
+    if (account.role === "backup" && localAccounts.some(a => a.role === "primary")) {
       addAction("Make primary", () => makeStoragePrimary(account));
     }
     addAction("Remove account", () => removeStorageAccount(account));
@@ -769,16 +769,16 @@ function openStorageConnection(account = null) {
   storageIntent = {action: account ? "replace" : "add", account};
   $("storageConnectTitle").textContent = account ? "Connect replacement" : "Connect account";
   $("storageUsername").value = "";
-  const primaryCount = localAccounts.filter(a => a.role === "split").length;
+  const primaryCount = localAccounts.filter(a => a.role === "primary").length;
   const role = $("storageRole");
-  const primaryOption = role.querySelector('[value="split"]');
+  const primaryOption = role.querySelector('[value="primary"]');
   primaryOption.textContent = "Primary";
   primaryOption.hidden = !account && primaryCount === 1;
   primaryOption.disabled = primaryOption.hidden;
   const backupOption = role.querySelector('[value="backup"]');
   backupOption.hidden = primaryCount === 0;
   backupOption.disabled = backupOption.hidden;
-  role.value = account?.role || (primaryCount === 1 ? "backup" : "split");
+  role.value = account?.role || (primaryCount === 1 ? "backup" : "primary");
   role.disabled = true;
   $("storageConnect").classList.remove("hidden");
   renderRows();
@@ -824,14 +824,14 @@ $("storageConnect").onsubmit = async event => {
 $("cancelConnect").onclick = () => cancelStorageChange();
 
 async function makeStoragePrimary(account) {
-  if (!localAccounts.some(a => a.role === "split") || account.role !== "backup") return;
+  if (!localAccounts.some(a => a.role === "primary") || account.role !== "backup") return;
   storageIntent = {action: "promote", account};
   storageJobBusy = true;
   renderRows();
   try {
     const accounts = localAccounts.map(a => ({
       ...a,
-      role: a.id === account.id ? "split" : "backup",
+      role: a.id === account.id ? "primary" : "backup",
     }));
     const result = await api("/api/layout", {accounts});
     if (!result.ok) throw new Error(result.error || "Could not prepare the primary switch.");
@@ -847,7 +847,7 @@ async function makeStoragePrimary(account) {
 }
 
 async function removeStorageAccount(account) {
-  if (account.role === "split" && localAccounts.filter(a => a.role === "split").length === 1) {
+  if (account.role === "primary" && localAccounts.filter(a => a.role === "primary").length === 1) {
     return showMsg($("layoutMsg"), "Replace this account or make a backup primary before removing it.", "bad");
   }
   storageIntent = {action: "remove", account};
@@ -948,7 +948,7 @@ async function refresh(refreshRows) {
     const removed = localAccounts.find(a => !proposed.some(b => b.id === a.id));
     const added = proposed.find(a => !localAccounts.some(b => b.id === a.id));
     const promoted = !removed && !added && proposed.find(a =>
-      a.role === "split" && localAccounts.some(b => b.id === a.id && b.role === "backup"));
+      a.role === "primary" && localAccounts.some(b => b.id === a.id && b.role === "backup"));
     storageIntent = promoted ? {action: "promote", account: promoted}
       : {action: removed ? (added ? "replace" : "remove") : "add", account: removed};
     void reviewStorageChange();
@@ -1250,7 +1250,7 @@ function renderBackupDestinations(table, destinations, config) {
 
   for (const [label, role, minimum] of [
     ["All destinations", null, 2],
-    ["All split drives", "split", 2],
+    ["All primary drives", "primary", 2],
     ["All backup drives", "backup", 2],
   ]) {
     if (destinations.filter(destination => !role || destination.role === role).length < minimum) continue;

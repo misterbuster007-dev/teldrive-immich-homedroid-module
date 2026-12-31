@@ -90,11 +90,11 @@ LAYOUT_APPLY_CANDIDATES = [
 ]
 
 # Setup layouts. Each account has a role:
-#   split  - files are spread over these accounts; Immich reads from them
+#   primary - Immich reads from this account
 #   backup - every file gets a full copy in each backup account
 LAYOUTS = {
-    "single": {"label": "Single account", "roles": ["split"]},
-    "backup2": {"label": "Two full copies (primary + backup)", "roles": ["split", "backup"]},
+    "single": {"label": "Single account", "roles": ["primary"]},
+    "backup2": {"label": "Two full copies (primary + backup)", "roles": ["primary", "backup"]},
     "custom": {"label": "Custom", "roles": None},
 }
 MAX_ACCOUNTS = 10
@@ -442,9 +442,9 @@ def save_accounts(data, path=None):
 
 def derive_layout(accounts):
     roles = [a.get("role") for a in accounts]
-    if roles == ["split"]:
+    if roles == ["primary"]:
         return "single"
-    if roles == ["split", "backup"]:
+    if roles == ["primary", "backup"]:
         return "backup2"
     return "custom"
 
@@ -660,7 +660,7 @@ def begin_storage_connection(body):
             return 409, {"ok": False, "error": "Finish the current storage change first."}
         username = (body.get("telegram_username") or "").strip().lstrip("@")
         role = body.get("role")
-        if not USERNAME_RE.fullmatch(username) or role not in ("split", "backup"):
+        if not USERNAME_RE.fullmatch(username) or role not in ("primary", "backup"):
             return 400, {"ok": False, "error": "Choose a Telegram username and storage role."}
         active = load_accounts().get("accounts", [])
         accounts = load_accounts(layout_proposal()).get("accounts", []) or active
@@ -670,9 +670,9 @@ def begin_storage_connection(body):
             return 409, {"ok": False, "error": "Refresh the storage accounts and select the account to replace."}
         if old and role != old["role"]:
             return 400, {"ok": False, "error": "A replacement keeps the role of the account it replaces."}
-        active_primaries = sum(a["role"] == "split" for a in active)
-        if (not old and role == "split" and active_primaries <= 1
-                and any(a["role"] == "split" for a in accounts)):
+        active_primaries = sum(a["role"] == "primary" for a in active)
+        if (not old and role == "primary" and active_primaries <= 1
+                and any(a["role"] == "primary" for a in accounts)):
             return 400, {"ok": False, "error": "Add the new account as a backup. Use Make primary to switch."}
         if len(accounts) >= MAX_ACCOUNTS and not old:
             return 409, {"ok": False, "error": "Replace or retire an account before connecting another."}
@@ -681,7 +681,7 @@ def begin_storage_connection(body):
             return 409, {"ok": False, "error": "This Telegram account is already in the storage layout."}
         if old and username.casefold() == (old.get("telegram_username") or "").casefold():
             return 409, {"ok": False, "error": "Use Reconnect Telegram for the same account."}
-        if not any(a["role"] == "split" for a in accounts if a["id"] != replace_id) and role != "split":
+        if not any(a["role"] == "primary" for a in accounts if a["id"] != replace_id) and role != "primary":
             return 400, {"ok": False, "error": "Connect a primary account first."}
         account_id = "account-" + uuid.uuid4().hex
         account = {"id": account_id, "label": "Connect @" + username, "role": role,
@@ -784,8 +784,8 @@ def save_layout_draft(body):
         if not isinstance(item, dict):
             return 400, {"ok": False, "error": "Bad account entry."}
         role = item.get("role")
-        if role not in ("split", "backup"):
-            return 400, {"ok": False, "error": "Each account must be split or backup."}
+        if role not in ("primary", "backup"):
+            return 400, {"ok": False, "error": "Each account must be primary or backup."}
         username = (item.get("telegram_username") or "").strip().lstrip("@")
         if username and not USERNAME_RE.match(username):
             return 400, {"ok": False, "error": "Bad Telegram username: " + username}
@@ -809,34 +809,34 @@ def save_layout_draft(body):
             "telegram_username": username,
             "rclone_remote": previous.get("rclone_remote") or ("teldrive-" + acc_id),
         })
-    primary_count = sum(a["role"] == "split" for a in accounts)
+    primary_count = sum(a["role"] == "primary" for a in accounts)
     if not primary_count:
         return 400, {"ok": False, "error": "At least one primary account is required."}
-    if primary_count > 1 and sum(a["role"] == "split" for a in old_accs) <= 1:
+    if primary_count > 1 and sum(a["role"] == "primary" for a in old_accs) <= 1:
         return 400, {"ok": False, "error": "Use one primary account. Set additional accounts as backups."}
     used_mounts = set()
     for a in accounts:
         prev = old_by_id.get(a["id"])
-        if a["role"] == "split" and prev and prev.get("role") == "split" and prev.get("mount"):
+        if a["role"] == "primary" and prev and prev.get("role") == "primary" and prev.get("mount"):
             a["mount"] = prev["mount"]
             used_mounts.add(a["mount"])
     for a in accounts:
-        if a["role"] == "split" and not a["mount"]:
+        if a["role"] == "primary" and not a["mount"]:
             a["mount"] = "teldrive-" + a["id"]
             used_mounts.add(a["mount"])
 
-    new_splits = {a["id"]: a for a in accounts if a["role"] == "split"}
-    old_splits = {a.get("id"): a for a in old_accs if a.get("role") == "split"}
+    new_primaries = {a["id"]: a for a in accounts if a["role"] == "primary"}
+    old_primaries = {a.get("id"): a for a in old_accs if a.get("role") == "primary"}
     retired = []
-    for acc_id, a in old_splits.items():
-        if acc_id not in new_splits or new_splits[acc_id].get("mount") != a.get("mount"):
+    for acc_id, a in old_primaries.items():
+        if acc_id not in new_primaries or new_primaries[acc_id].get("mount") != a.get("mount"):
             now = "backup" if acc_id in [x["id"] for x in accounts if x["role"] == "backup"] else "removed"
             retired.append({"id": acc_id, "mount": a.get("mount", ""),
                             "remote": a.get("rclone_remote", ""), "now": now})
     new_backups = [a["id"] for a in accounts
                    if a["role"] == "backup" and not (old_by_id.get(a["id"], {}).get("role") == "backup")]
-    new_splits_added = [a["id"] for a in accounts
-                        if a["role"] == "split" and old_by_id.get(a["id"], {}).get("role") != "split"]
+    new_primaries_added = [a["id"] for a in accounts
+                        if a["role"] == "primary" and old_by_id.get(a["id"], {}).get("role") != "primary"]
 
     data = {
         "layout": layout,
@@ -862,7 +862,7 @@ def save_layout_draft(body):
         "changes": {
             "retired": retired,
             "newBackups": new_backups,
-            "newSplits": new_splits_added,
+            "newPrimaries": new_primaries_added,
         },
     }
 
@@ -2252,8 +2252,8 @@ def handle_precheck():
     accs = data.get("accounts", [])
     if not accs:
         issues.append("no accounts defined")
-    if not any(a.get("role") == "split" for a in accs):
-        issues.append("at least one account must have the split role")
+    if not any(a.get("role") == "primary" for a in accs):
+        issues.append("at least one account must have the primary role")
     if not os.path.isfile(RCLONE_CONF):
         issues.append("rclone config is missing")
     rb = rclone_bin()
@@ -2777,7 +2777,7 @@ def handle_create_remote(body):
             http_json("DELETE", "/v1/api-keys/" + key_id, token=STATE["access_token"])
         return 400, {"ok": False, "verified": False, "error": error}
     mount = acc.get("mount") or ""
-    if acc.get("role") == "split" and re.fullmatch(r"[a-z0-9][a-z0-9_-]*", mount):
+    if acc.get("role") == "primary" and re.fullmatch(r"[a-z0-9][a-z0-9_-]*", mount):
         save_accounts({"mount": mount}, os.path.join(TD_STATE, "refresh-mount-" + mount))
     return 200, {"ok": True, "remote": remote, "verified": True, "lines": [],
                  "keyId": key_id}

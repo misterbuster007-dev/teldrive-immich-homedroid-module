@@ -216,7 +216,7 @@ def main():
             print("Fresh wizard login, loopback reset, and local PostgreSQL setup passed.")
 
             settings = wizard["handle_first_run_setup"].__globals__
-            initial = request("/api/layout", {"accounts": [{"id": "a", "role": "split"}]})[1]
+            initial = request("/api/layout", {"accounts": [{"id": "a", "role": "primary"}]})[1]
             assert initial["ok"] and not initial["staged"], initial
             active_layout = json.loads((root / "accounts.json").read_text())
             active_id = active_layout["accounts"][0]["id"]
@@ -227,7 +227,7 @@ def main():
             fake_rclone.chmod(0o700)
             settings["handle_precheck"] = lambda: (200, {"ok": True})
             settings["rclone_bin"] = lambda: str(fake_rclone)
-            draft = {"accounts": [{"id": active_id, "role": "split"}, {"id": "test-backup", "role": "backup"}]}
+            draft = {"accounts": [{"id": active_id, "role": "primary"}, {"id": "test-backup", "role": "backup"}]}
             assert request("/api/layout", draft)[1]["staged"]
             assert json.loads((root / "accounts.json").read_text()) == active_layout
             assert request("/api/check-connection", {"accountId": "test-backup"})[1]["ok"]
