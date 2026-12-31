@@ -798,7 +798,8 @@ def copy_backups(splits, backups, settings):
                         verify_backup_replicas(backups, MediaCatalog(CATALOG_FILE))
                     except Exception as _ve:
                         log("backup replica verification error: %s" % _ve)
-                    copy_immich_media(backups, settings["backupTransfers"])
+                    if settings.get("copyLocalMedia", 1):
+                        copy_immich_media(backups, settings["backupTransfers"])
                     # Measure backup remote sizes for the bot display.
                     try:
                         bs = {}

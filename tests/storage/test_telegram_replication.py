@@ -1,7 +1,9 @@
 import json
+import io
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,6 +15,28 @@ import telegram_replication as replication
 class TelegramReplicationTest(unittest.TestCase):
     source = -10012345
     destination = -10067890
+
+    def test_retry_after_applies_across_destinations_without_replaying(self):
+        def limited(method, token, params, timeout):
+            if method == "forwardMessages":
+                body = io.BytesIO(b'{"parameters":{"retry_after":37}}')
+                raise urllib.error.HTTPError("https://example.invalid", 429, "", {}, body)
+            return self.request(method, token, params, timeout)
+
+        with tempfile.TemporaryDirectory() as work:
+            journal = str(Path(work) / "receipts.sqlite")
+            with patch.object(replication.time, "time", return_value=1000):
+                with self.assertRaisesRegex(replication.ForwardCooldown, "retry_after: wait 37"):
+                    replication.forward_with_receipt(journal, self.source, self.destination,
+                                                     [10, 12], request=limited)
+            with patch.object(replication.time, "time", return_value=1010):
+                with self.assertRaisesRegex(replication.ForwardCooldown, "cooldown: wait"):
+                    replication.forward_with_receipt(journal, self.source, -10067891, [10, 12],
+                                                     request=lambda *a, **k: self.fail("sent during cooldown"))
+            with patch.object(replication.time, "time", return_value=1037):
+                self.assertEqual(replication.forward_with_receipt(
+                    journal, self.source, self.destination, [10, 12], request=self.request),
+                    {10: 121, 12: 123})
 
     def setUp(self):
         self.calls = []

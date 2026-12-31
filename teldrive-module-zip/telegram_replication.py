@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 import urllib.error
 import urllib.request
 
@@ -18,6 +19,13 @@ class ForwardOutcomeUnknown(ReplicationError):
     """Some messages may have been posted. Reconcile before retrying."""
 
 
+class ForwardCooldown(ReplicationError):
+    def __init__(self, seconds, *, reported):
+        self.seconds = seconds
+        detail = "Telegram retry_after" if reported else "forwarding cooldown"
+        super().__init__(f"{detail}: wait {seconds} seconds.")
+
+
 def forward_with_receipt(database, source, destination, message_ids, *, request=None,
                          source_is_backup=False, provision=None):
     """Persist the mapping before indexing and prevent blind retries after a crash."""
@@ -29,6 +37,10 @@ def forward_with_receipt(database, source, destination, message_ids, *, request=
                 batch TEXT PRIMARY KEY, destination_ids TEXT
             )
         """)
+        receipts.execute("CREATE TABLE IF NOT EXISTS forward_cooldown (id INTEGER PRIMARY KEY, until REAL)")
+        cooldown = receipts.execute("SELECT until FROM forward_cooldown WHERE id=1").fetchone()
+        if cooldown and cooldown[0] > time.time():
+            raise ForwardCooldown(int(cooldown[0] - time.time()) + 1, reported=False)
         # Claim before making the outbound request. A NULL receipt is deliberately
         # retained if Telegram's outcome is unknown or the process is interrupted.
         inserted = receipts.execute(
@@ -47,9 +59,14 @@ def forward_with_receipt(database, source, destination, message_ids, *, request=
                                 source_is_backup=source_is_backup, provision=provision)
     except ForwardOutcomeUnknown:
         raise
-    except ReplicationError:
+    except ReplicationError as error:
         with sqlite3.connect(database, timeout=10) as receipts:
             receipts.execute("DELETE FROM forwards WHERE batch = ?", (batch,))
+            if isinstance(error, ForwardCooldown):
+                receipts.execute("""
+                    INSERT INTO forward_cooldown VALUES (1, ?)
+                    ON CONFLICT(id) DO UPDATE SET until=max(until, excluded.until)
+                """, (time.time() + error.seconds,))
         raise
 
     try:
@@ -67,6 +84,15 @@ def _call(request, method, token, params, *, posts_messages=False):
     try:
         response = request(method, token, params, timeout=30)
     except urllib.error.HTTPError as error:
+        if error.code == 429:
+            try:
+                delay = json.load(error).get("parameters", {}).get("retry_after")
+            except (OSError, ValueError, AttributeError):
+                delay = None
+            finally:
+                error.close()
+            reported = type(delay) is int and delay > 0
+            raise ForwardCooldown(delay if reported else 300, reported=reported) from None
         if error.code >= 500 and posts_messages:
             raise ForwardOutcomeUnknown("Telegram did not confirm the forward.") from None
         raise ReplicationError(f"Telegram rejected {method} (HTTP {error.code}).") from None
