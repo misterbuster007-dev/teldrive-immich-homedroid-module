@@ -1021,9 +1021,15 @@ $("downloadMissingOriginals").onclick = () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 
+function storageJobMessage(prefix, job) {
+  const line = (job.lastLine || "").replace(/^\[plan\] /, "").replace(/^\w{3} \w{3} \d+ \d\d:\d\d:\d\d \d{4} /, "");
+  return prefix + " Please wait…" + (line ? " " + line : "");
+}
+
 async function waitForStorageJob(plan, confirmMissing = false) {
   const response = await api("/api/apply-layout", {plan, confirmMissing});
   if (!response.ok) throw new Error(response.error || "Could not start the storage change.");
+  const prefix = plan ? "Testing the storage change." : "Applying the storage change.";
   while (true) {
     const job = await api("/api/apply-status");
     if (job.error) throw new Error(job.error);
@@ -1033,6 +1039,7 @@ async function waitForStorageJob(plan, confirmMissing = false) {
       if (!job.ok) throw new Error("The storage check could not finish. See the details.");
       return job;
     }
+    showMsg($("applyMsg"), storageJobMessage(prefix, job));
     await new Promise(resolve => setTimeout(resolve, 2000));
   }
 }
@@ -1060,7 +1067,7 @@ async function reviewStorageChange() {
     if (status.layoutApplying) {
       job = await api("/api/apply-status");
       while (job.running) {
-        showMsg($("applyMsg"), "Applying the storage change…");
+        showMsg($("applyMsg"), storageJobMessage("Applying the storage change.", job));
         $("storageDetails").classList.toggle("hidden", !job.output);
         $("applyOut").textContent = job.output || "";
         await new Promise(resolve => setTimeout(resolve, 2000));

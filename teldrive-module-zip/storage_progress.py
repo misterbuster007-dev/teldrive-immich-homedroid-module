@@ -5,9 +5,12 @@ import hashlib
 import json
 import os
 import runpy
+import threading
 import time
 
 _ENGINES = {}
+_REFRESHING = set()
+_REFRESH_LOCK = threading.Lock()
 
 
 def _engine(path):
@@ -175,6 +178,40 @@ def _cache_path(state_dir):
     return os.path.join(state_dir, "storage-progress.json")
 
 
+def _save(state_dir, result):
+    cache_path = _cache_path(state_dir)
+    try:
+        os.makedirs(state_dir, exist_ok=True)
+        tmp = cache_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(result, handle)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass
+
+
+def _refresh_in_background(accounts, config_file, rclone_conf, state_dir, storage_dir, engine_path):
+    key = os.path.abspath(_cache_path(state_dir))
+    with _REFRESH_LOCK:
+        if key in _REFRESHING:
+            return False
+        _REFRESHING.add(key)
+
+    def worker():
+        try:
+            result = compute(accounts, config_file, rclone_conf, state_dir, storage_dir, engine_path)
+            _save(state_dir, result)
+        except Exception:
+            pass
+        finally:
+            with _REFRESH_LOCK:
+                _REFRESHING.discard(key)
+
+    threading.Thread(target=worker, daemon=True, name="storage-progress").start()
+    return True
+
+
 def load(accounts, config_file, rclone_conf, state_dir, storage_dir, engine_path, max_age=30):
     cache_path = _cache_path(state_dir)
     cached = None
@@ -185,21 +222,15 @@ def load(accounts, config_file, rclone_conf, state_dir, storage_dir, engine_path
         cached = None
     if cached and time.time() - cached.get("ts", 0) < max_age:
         return cached
+    if cached:
+        # Return the old numbers at once and refresh in the background.
+        _refresh_in_background(accounts, config_file, rclone_conf, state_dir,
+                               storage_dir, engine_path)
+        return cached
     try:
         result = compute(accounts, config_file, rclone_conf, state_dir, storage_dir, engine_path)
     except Exception:
-        if cached:
-            cached["stale"] = True
-            return cached
         return {"ts": 0, "error": True, "primary": {"files": 0, "bytes": 0},
                 "accounts": {}, "local": None}
-    try:
-        os.makedirs(state_dir, exist_ok=True)
-        tmp = cache_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(result, handle)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, cache_path)
-    except OSError:
-        pass
+    _save(state_dir, result)
     return result

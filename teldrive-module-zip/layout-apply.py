@@ -425,7 +425,13 @@ def reconcile_stable_links(paths, old_primaries, primaries, backups, known_missi
             return 1
         return 0
 
-    for rel in sorted(set(paths)):
+    ordered = sorted(set(paths))
+    total = len(ordered)
+    checked = 0
+    for rel in ordered:
+        checked += 1
+        if not PLAN and (checked % 100 == 0 or checked == total):
+            log(f"Checking stable originals {checked}/{total}...")
         file = catalog.get_file(rel)
         locations = catalog.locations(rel)
         if not file or not locations:
@@ -459,7 +465,8 @@ def reconcile_stable_links(paths, old_primaries, primaries, backups, known_missi
         target = primary_by_id[existing["account"]] if existing else targets[index % len(targets)]
         target_rel = existing["relpath"] if existing else rel
         if PLAN:
-            log(f"Stable original {rel}: verify on {target['id']}, keeping its Immich path")
+            if checked % 100 == 0 or checked == total:
+                log(f"Checking stable originals {checked}/{total}...")
             continue
         job = (rel, file, target, target_rel)
         if inventories is not None and target_rel in inventories.get(target["rclone_remote"], {}):

@@ -2460,12 +2460,13 @@ def handle_apply_status():
                     switch_gap = json.loads(line.split(" SWITCH_GAP ", 1)[1])
                 except ValueError:
                     pass
+    last_line = next((line.strip() for line in reversed(out.splitlines()) if line.strip()), "")
     if len(out) > 12000:
-        out = out[:12000] + "\n..."
+        out = "...\n" + out[-12000:]
     ok = None if running else (rc == 0)
     return 200, {"running": running, "output": out, "ok": ok, "returncode": rc,
                  "plan": job.get("plan"), "missingOriginals": missing,
-                 "switchGap": switch_gap}
+                 "switchGap": switch_gap, "lastLine": last_line}
 
 
 def _write_rclone_remote(remote, secret):
