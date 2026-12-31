@@ -94,9 +94,7 @@ LAYOUT_APPLY_CANDIDATES = [
 #   backup - every file gets a full copy in each backup account
 LAYOUTS = {
     "single": {"label": "Single account", "roles": ["split"]},
-    "split2": {"label": "Split over 2 accounts", "roles": ["split", "split"]},
     "backup2": {"label": "Two full copies (primary + backup)", "roles": ["split", "backup"]},
-    "split-backup3": {"label": "Split over 2 accounts + full backup", "roles": ["split", "split", "backup"]},
     "custom": {"label": "Custom", "roles": None},
 }
 MAX_ACCOUNTS = 10
@@ -446,12 +444,8 @@ def derive_layout(accounts):
     roles = [a.get("role") for a in accounts]
     if roles == ["split"]:
         return "single"
-    if roles == ["split", "split"]:
-        return "split2"
     if roles == ["split", "backup"]:
         return "backup2"
-    if roles == ["split", "split", "backup"]:
-        return "split-backup3"
     return "custom"
 
 

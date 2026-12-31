@@ -408,7 +408,7 @@
     <details id="diagDetails">
       <summary>Check mounts and repair rclone connections</summary>
       <h3>Repair or test rclone remote (for mount)</h3>
-      <p class="warn">Login normally creates the real remote. Use this only if a split account is not mounted or you need to test a remote. Split accounts are mounted for Immich. Backup accounts are not mounted.</p>
+      <p class="warn">Login normally creates the real remote. Use this only if a primary account is not mounted or you need to test a remote. The primary account is mounted for Immich. Backup accounts are not mounted.</p>
       <div class="row">
         <label>Account <select id="realAccount"></select></label>
         <button id="runReal" class="primary" disabled>Create or repair remote and test</button>
@@ -702,8 +702,7 @@ function renderRows() {
     const needsReconnect = Boolean(health?.reconnect || (!health?.ok && needsSession));
     const state = !status.teldriveUp ? "Teldrive unavailable"
       : needsReconnect ? "Needs sign-in" : health?.ok ? "Connected" : health ? "Unavailable" : "Checking";
-    const singlePrimary = localAccounts.filter(a => a.role === "split").length === 1;
-    const role = account.role === "split" ? (singlePrimary ? "Primary" : "Split") : "Backup";
+    const role = account.role === "split" ? "Primary" : "Backup";
     const alias = account.telegram_username ? "@" + account.telegram_username : "Telegram account";
     const title = document.createElement("summary");
     title.className = "storageAccountSummary";
@@ -771,17 +770,16 @@ function openStorageConnection(account = null) {
   $("storageConnectTitle").textContent = account ? "Connect replacement" : "Connect account";
   $("storageUsername").value = "";
   const primaryCount = localAccounts.filter(a => a.role === "split").length;
-  const legacySplit = primaryCount > 1;
   const role = $("storageRole");
   const primaryOption = role.querySelector('[value="split"]');
-  primaryOption.textContent = legacySplit ? "Split" : "Primary";
+  primaryOption.textContent = "Primary";
   primaryOption.hidden = !account && primaryCount === 1;
   primaryOption.disabled = primaryOption.hidden;
   const backupOption = role.querySelector('[value="backup"]');
   backupOption.hidden = primaryCount === 0;
   backupOption.disabled = backupOption.hidden;
   role.value = account?.role || (primaryCount === 1 ? "backup" : "split");
-  role.disabled = !!account || !legacySplit;
+  role.disabled = true;
   $("storageConnect").classList.remove("hidden");
   renderRows();
   $("storageUsername").focus();
@@ -1177,7 +1175,7 @@ $("runReal").onclick = async () => {
   if (!r.ok) {
     showMsg($("realMsg"), r.error || "Remote failed.", "bad");
   } else {
-    showMsg($("realMsg"), "Remote " + r.remote + " works. Split accounts can now be mounted.", "ok");
+    showMsg($("realMsg"), "Remote " + r.remote + " works. The primary account can now be mounted.", "ok");
     $("realBox").classList.remove("hidden");
     $("rName").textContent = r.remote || "";
     $("rStatus").textContent = r.verified ? "rclone test OK" : "created, test not confirmed";

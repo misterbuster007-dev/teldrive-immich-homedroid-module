@@ -435,7 +435,7 @@ def main():
     old_by_mount = {a["mount"]: a for a in old_splits}
 
     if not splits:
-        log("no split accounts; nothing to do")
+        log("no primary account; nothing to do")
         return 1
     unavailable = [a["id"] for a in splits + backups if not remote_ok(a["rclone_remote"])]
     if unavailable:

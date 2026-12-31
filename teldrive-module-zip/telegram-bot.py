@@ -532,9 +532,9 @@ def help_text():
     ])
 
 
-def role_label(role, split_count):
+def role_label(role):
     if role == "split":
-        return "Primary" if split_count <= 1 else "Split"
+        return "Primary"
     if role == "backup":
         return "Backup"
     return str(role)
@@ -548,11 +548,10 @@ def accounts_text():
             p = "/data/adb/modules/teldrive-immich/accounts.json"
         d = _j.load(open(p))
         accounts = d.get("accounts", [])
-        split_count = sum(1 for a in accounts if a.get("role") == "split")
         lines = []
         for a in accounts:
             name = a.get("label") or a.get("id") or "?"
-            lines.append("%s (%s)" % (name, role_label(a.get("role", "?"), split_count)))
+            lines.append("%s (%s)" % (name, role_label(a.get("role", "?"))))
         return "\n".join(lines) if lines else "(no accounts)"
     except Exception as e:
         return "accounts.json unreadable: %s" % e
@@ -1483,11 +1482,10 @@ def bk_destinations(include_splits=False):
     try:
         d = json.load(open(os.path.join(TD_HOME, "accounts.json")))
         accounts = d.get("accounts", [])
-        split_count = sum(1 for a in accounts if a.get("role") == "split")
         for a in accounts:
             role = a.get("role")
             if a.get("rclone_remote") and (role == "backup" or (include_splits and role == "split")):
-                label = role_label(role, split_count).lower() if role == "backup" else role_label(role, split_count)
+                label = role_label(role).lower() if role == "backup" else role_label(role)
                 dests.append((a["rclone_remote"],
                               "%s (%s account)" % (a.get("label") or a.get("id") or a["rclone_remote"], label)))
     except Exception:
