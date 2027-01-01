@@ -319,16 +319,21 @@ def scan_pending():
 
 
 def move_pending(pending, active, limit, per_drive, journal, bytes_by_mount, save_journal,
-                 save_sizes, catalog=None):
+                 save_sizes, catalog=None, *, configured_primaries=None):
     """Keep assignment and journal writes on the scheduler thread."""
     unassigned = deque()
     retry = defaultdict(deque)
+    configured_targets = (None if configured_primaries is None
+                          else {account[1:] for account in configured_primaries})
     for order, (src, size) in enumerate(pending):
         rel = os.path.relpath(src, UPLOAD)
         item = (order, src, size, rel)
         recorded = journal.get(rel)
         if isinstance(recorded, list) and len(recorded) == 2:
-            retry[tuple(recorded)].append(item)
+            if configured_targets is not None and tuple(recorded) not in configured_targets:
+                unassigned.append(item)
+            else:
+                retry[tuple(recorded)].append(item)
         elif not recorded:
             unassigned.append(item)
 
@@ -362,7 +367,7 @@ def move_pending(pending, active, limit, per_drive, journal, bytes_by_mount, sav
                         continue
                     if not stat.S_ISREG(original.st_mode) or original.st_size != size:
                         continue
-                    if rel not in journal:
+                    if journal.get(rel) != [mount, remote]:
                         journal[rel] = [mount, remote]
                         save_journal()
                     future = workers.submit(move_verified, src, rel, mount, remote, original,
@@ -651,7 +656,8 @@ def main(backup_only=False):
         if pending:
             catalog = MediaCatalog(CATALOG_FILE)
             move_pending(pending, active, settings["maxUploads"], settings["uploadsPerDrive"],
-                         journal, bytes_by_mount, save_journal, save_sizes, catalog=catalog)
+                         journal, bytes_by_mount, save_journal, save_sizes, catalog=catalog,
+                         configured_primaries=primaries)
     finally:
         try:
             if lock_fh is not None:

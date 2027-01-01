@@ -95,13 +95,14 @@ class MoverStableLinkTest(unittest.TestCase):
 
         return fake_run, fake_check_output
 
-    def test_move_verified_registers_primary_and_links_to_stable_mount(self):
+    def test_demoted_primary_retries_through_verified_move_to_current_primary(self):
         rel = "u/f.bin"
         src = self.storage / "upload" / rel
         src.parent.mkdir(parents=True)
         src.write_bytes(self.data)
-        original = os.stat(src, follow_symlinks=False)
         catalog = MediaCatalog(self.mover.CATALOG_FILE)
+        journal = {rel: ["teldrive-b", "teldrive-b"]}
+        saved = []
         seen = []
         fake_run, fake_output = self._fake_rclone()
         with mock.patch.object(self.mover, "run_upload", fake_run), \
@@ -111,8 +112,11 @@ class MoverStableLinkTest(unittest.TestCase):
              mock.patch.object(self.mover.os, "chown", lambda *a, **k: None), \
              mock.patch.object(self.mover, "readable_as_immich",
                                lambda path, size: seen.append((path, size)) or True):
-            self.mover.move_verified(src, rel, "teldrive-a", "teldrive-a", original,
-                                     account_id="acc-a", catalog=catalog)
+            primary = ("acc-a", "teldrive-a", "teldrive-a")
+            self.mover.move_pending([(str(src), len(self.data))], [primary], 1, 1, journal, {},
+                                    lambda: saved.append(dict(journal)), lambda: None, catalog=catalog,
+                                    configured_primaries=[primary])
+        self.assertEqual(saved, [{rel: ["teldrive-a", "teldrive-a"]}, {}])
         self.assertTrue(src.is_symlink())
         stable = self.storage / ".teldrive-stable" / rel
         self.assertEqual(os.readlink(src), os.path.relpath(stable, src.parent))
@@ -264,7 +268,8 @@ class MoverStableLinkTest(unittest.TestCase):
         self.mover.move_pending(
             [(src, len(self.data))],
             [("b", "teldrive-b", "teldrive-b")], 1, 2, journal, {},
-            lambda: saved.append(dict(journal)), lambda: None, catalog=None)
+            lambda: saved.append(dict(journal)), lambda: None, catalog=None,
+            configured_primaries=[("a", "teldrive-a", "teldrive-a"), ("b", "teldrive-b", "teldrive-b")])
         self.assertEqual(journal, {rel: ["teldrive-a", "teldrive-a"]})
         self.assertTrue(src.is_file() and not src.is_symlink())
 
@@ -273,19 +278,20 @@ class MoverStableLinkTest(unittest.TestCase):
         src = self.storage / "upload" / rel
         src.parent.mkdir(parents=True)
         src.write_bytes(self.data)
-        # Retirement cleanup removes the journal entry tied to the retired remote.
-        journal = {}
+        journal = {rel: ["teldrive-a", "teldrive-a"]}
         calls = []
 
         def fake_move(src_path, rel_path, mount, remote, original, account_id=None, catalog=None):
             calls.append((rel_path, mount, remote, account_id))
             self.assertTrue(src_path.is_file() and not src_path.is_symlink())
+            self.assertEqual(journal[rel_path], ["teldrive-b", "teldrive-b"])
 
         with mock.patch.object(self.mover, "move_verified", fake_move):
             self.mover.move_pending(
                 [(src, len(self.data))],
                 [("b", "teldrive-b", "teldrive-b")], 1, 2, journal, {},
-                lambda: None, lambda: None, catalog=None)
+                lambda: None, lambda: None, catalog=None,
+                configured_primaries=[("b", "teldrive-b", "teldrive-b")])
         self.assertEqual(calls, [(rel, "teldrive-b", "teldrive-b", "b")])
         self.assertTrue(src.exists())
 
