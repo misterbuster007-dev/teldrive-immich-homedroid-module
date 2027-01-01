@@ -39,6 +39,7 @@ import secrets
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
@@ -145,11 +146,7 @@ def _save_private_state(path, data):
             os.unlink(temporary)
 
 
-def _restore_pg_password(psql):
-    cached = _immich_password()
-    if cached and _psql(psql, "postgres", "postgres", cached,
-                        sql="SELECT 1", timeout=10)[0] == 0:
-        return cached
+def _running_immich_passwords():
     for pid in os.listdir("/proc"):
         if not pid.isdecimal():
             continue
@@ -168,8 +165,22 @@ def _restore_pg_password(psql):
                               for entry in entries if entry.startswith(b"DB_PASSWORD=")), "")
         except (OSError, UnicodeError):
             continue
-        if candidate and _psql(psql, "postgres", "postgres", candidate,
-                               sql="SELECT 1", timeout=10)[0] == 0:
+        if candidate:
+            yield candidate
+
+
+def _restore_pg_password(psql):
+    cached = _read_id(IMMICH_PASS_FILE)
+    if cached and _psql(psql, "postgres", "postgres", cached,
+                        sql="SELECT 1", timeout=10)[0] == 0:
+        return cached
+    checked = {cached}
+    for candidate in _running_immich_passwords():
+        if candidate in checked:
+            continue
+        checked.add(candidate)
+        if _psql(psql, "postgres", "postgres", candidate, sql="SELECT 1", timeout=10)[0] == 0:
+            os.makedirs(TD_STATE, mode=0o700, exist_ok=True)
             _save_private_state(IMMICH_PASS_FILE, candidate + "\n")
             return candidate
     raise RuntimeError("Could not authenticate to Homedroid PostgreSQL. Start Immich and retry the restore.")
@@ -541,12 +552,19 @@ def dump_db(dbname, user, pw, out_path):
 
 
 def _psql(psql, dbname, user, pw, sql=None, stdin_data=None, timeout=3600):
-    cmd = psql + ["-h", "127.0.0.1", "-p", PG_PORT, "-U", user, "-d", dbname,
+    cmd = psql + ["-X", "-w", "-h", "127.0.0.1", "-p", PG_PORT, "-U", user, "-d", dbname,
            "-v", "ON_ERROR_STOP=1"]
     if sql is not None:
         cmd += ["-Atc", sql]
     else:
         cmd += ["--single-transaction"]
+    if stdin_data is None and sql is not None:
+        try:
+            result = subprocess.run(cmd, capture_output=True, timeout=timeout, env=_pg_env(pw),
+                                    encoding="utf-8", errors="replace")
+        except subprocess.TimeoutExpired:
+            return 1, "", "PostgreSQL command timed out."
+        return result.returncode, result.stdout, result.stderr
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin_data is not None else None,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_pg_env(pw))
     if stdin_data is not None:
@@ -582,12 +600,14 @@ def _wait_pg(attempts=30):
     return False
 
 
-def homedroid_pg_startup_error(image=None):
+def _homedroid_pg_paths(image=None):
     image = image or HOMEDROID_PG_IMAGE
     data = os.path.join(os.path.dirname(os.path.dirname(image)), "appdata", "immich", "postgres")
-    if not os.path.isdir(image) or not os.path.isdir(data):
-        return "Install and start Immich in Homedroid. Its PostgreSQL image or data directory is unavailable."
     unix_socket = os.path.join(image, "run", "postgresql", ".s.PGSQL." + PG_PORT)
+    return image, data, unix_socket
+
+
+def _homedroid_pg_listener_error(unix_socket):
     with socket.socket(socket.AF_UNIX) as probe:
         probe.settimeout(1)
         try:
@@ -597,7 +617,7 @@ def homedroid_pg_startup_error(image=None):
         except OSError:
             return "Could not check Homedroid's PostgreSQL socket. Check the Immich startup log before moving any lock files."
         else:
-            return "Homedroid's PostgreSQL socket responds, but the local TCP port is not ready. Check the Immich startup log."
+            return "Homedroid's PostgreSQL socket responds. Leave its locks in place and check the Immich startup log."
 
     try:
         with socket.create_connection(("127.0.0.1", int(PG_PORT)), timeout=1):
@@ -609,6 +629,14 @@ def homedroid_pg_startup_error(image=None):
         return (f"Could not determine whether TCP port {PG_PORT} is occupied. "
                 "Check the Immich startup log before moving any PostgreSQL lock files.")
 
+
+def homedroid_pg_startup_error(image=None):
+    image, data, unix_socket = _homedroid_pg_paths(image)
+    if not os.path.isdir(image) or not os.path.isdir(data):
+        return "Install and start Immich in Homedroid. Its PostgreSQL image or data directory is unavailable."
+    listener = _homedroid_pg_listener_error(unix_socket)
+    if listener:
+        return listener
     stale = []
     for path in (os.path.join(data, "postmaster.pid"), unix_socket + ".lock"):
         try:
@@ -630,8 +658,78 @@ def homedroid_pg_startup_error(image=None):
         stale.append(os.path.basename(path))
     if stale:
         return ("Homedroid PostgreSQL is not ready. Possible stale startup files: "
-                + ", ".join(stale) + ". Stop Immich in Homedroid and check its startup log before repair.")
+                + ", ".join(stale) + ". Stop Immich and force-stop Homedroid before running "
+                "the offline PostgreSQL lock repair.")
     return "Start Immich in Homedroid and wait for PostgreSQL, then try again."
+
+
+def _homedroid_force_stopped():
+    result = subprocess.run(["dumpsys", "package", "dev.homedroid"], capture_output=True,
+                            text=True, timeout=10)
+    return result.returncode == 0 and bool(re.search(
+        r"(?m)^\s*User 0:.*\binstalled=true\b.*\bstopped=true\b", result.stdout))
+
+
+def _postgres_process_present():
+    for pid in os.listdir("/proc"):
+        if not pid.isdecimal():
+            continue
+        try:
+            with open(f"/proc/{pid}/comm", "rb") as handle:
+                if handle.read().strip() in {b"postgres", b"postmaster"}:
+                    return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def repair_homedroid_pg_locks(image=None):
+    """Preserve startup locks only with Homedroid stopped and PostgreSQL offline."""
+    image, data, unix_socket = _homedroid_pg_paths(image)
+    if not os.path.isfile(os.path.join(data, "PG_VERSION")) or not os.path.isdir(image):
+        raise RuntimeError("The Homedroid PostgreSQL cluster could not be identified.")
+
+    def require_offline():
+        if not _homedroid_force_stopped():
+            raise RuntimeError("Force-stop Homedroid in Android Settings before offline lock repair.")
+        listener = _homedroid_pg_listener_error(unix_socket)
+        if listener:
+            raise RuntimeError(listener)
+        if _postgres_process_present():
+            raise RuntimeError("A PostgreSQL process is still running. All startup locks were left in place.")
+
+    require_offline()
+    candidates = []
+    for path in (os.path.join(data, "postmaster.pid"), unix_socket + ".lock"):
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError("A PostgreSQL startup lock is not a regular file. Check it manually.")
+        with open(path, encoding="utf-8") as handle:
+            claimed_pid = handle.readline(64).strip()
+            claimed_data = handle.readline(4096).strip()
+        # Homedroid records the bound data directory as seen inside its PostgreSQL image.
+        if (not re.fullmatch(r"-?[1-9][0-9]*", claimed_pid)
+                or not claimed_data or (claimed_data != "/var/lib/postgresql/data"
+                                        and os.path.realpath(claimed_data) != os.path.realpath(data))):
+            raise RuntimeError("A startup lock could not be matched to the Homedroid PostgreSQL cluster.")
+        candidates.append((path, info))
+
+    preserved = []
+    for path, info in candidates:
+        require_offline()
+        current = os.lstat(path)
+        if (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_size) != (
+                info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size):
+            raise RuntimeError("A startup lock changed during inspection. Keep Homedroid stopped and inspect it again.")
+        backup = tempfile.mkdtemp(prefix=".teldrive-preserved-pg-lock-", dir=os.path.dirname(path))
+        target = os.path.join(backup, os.path.basename(path))
+        os.rename(path, target)
+        preserved.append(target)
+        print("Preserved PostgreSQL startup lock at " + target, flush=True)
+    return preserved
 
 def _ident(name, what):
     if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name or ""):
@@ -2460,9 +2558,7 @@ def prepare_local_database():
         raise RuntimeError("The Homedroid PostgreSQL client is missing. Install and start Immich in Homedroid.")
     if not _wait_pg(attempts=3):
         raise RuntimeError(homedroid_pg_startup_error())
-    super_pw = _immich_password()
-    if not super_pw:
-        raise RuntimeError("Start Immich in Homedroid and wait for PostgreSQL, then try again.")
+    super_pw = _restore_pg_password(psql)
 
     def query(database, sql, user="postgres", password=super_pw):
         result = subprocess.run(
@@ -2512,6 +2608,7 @@ def main():
     p_restore.add_argument("--with-immich", action="store_true")
     p_restore.add_argument("--with-generated", action="store_true")
     sub.add_parser("prepare-local")
+    sub.add_parser("repair-local-postgres-locks", help="preserve stale startup locks after force-stopping Homedroid")
     sub.add_parser("list")
     sub.add_parser("status")
     args = ap.parse_args()
@@ -2524,6 +2621,16 @@ def main():
             return prepare_local_database()
         except (RuntimeError, OSError, subprocess.SubprocessError) as error:
             print(str(error) if isinstance(error, RuntimeError) else "Local database setup could not finish.", file=sys.stderr)
+            return 1
+    if args.cmd == "repair-local-postgres-locks":
+        try:
+            if not repair_homedroid_pg_locks():
+                print("No PostgreSQL startup locks need repair.")
+            else:
+                print("Start Homedroid again and wait for Immich and PostgreSQL.")
+            return 0
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            print(str(error) if isinstance(error, RuntimeError) else "Offline PostgreSQL lock repair could not finish.", file=sys.stderr)
             return 1
     if args.cmd == "list":
         return cmd_list(args)

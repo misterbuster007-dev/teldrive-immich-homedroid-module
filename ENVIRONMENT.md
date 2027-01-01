@@ -1,5 +1,16 @@
 # Environment notes (for this project)
 
+## Homedroid PostgreSQL startup locks
+
+The wizard reports a reachable PostgreSQL socket, an occupied TCP port, or possible stale startup files separately. The offline repair is available in the module's `backup-engine.py`. Stop Immich in Homedroid, then use Android Settings to force-stop Homedroid before running the repair as root.
+
+```sh
+. /data/adb/modules/teldrive-immich/env.sh
+"$PYTHONHOME/bin/python3" "$TD_MODDIR/backup-engine.py" repair-local-postgres-locks
+```
+
+The command refuses to proceed unless Android reports Homedroid force-stopped, the socket and port are quiet, and no PostgreSQL process is running. It preserves recognizable lock files beside their original locations and prints those paths. Reopen Homedroid to let PostgreSQL create new locks.
+
 ## Python and build
 - Python is installed in WSL, not Windows. Windows `python` is only a Store stub.
 - Always run Python in WSL:

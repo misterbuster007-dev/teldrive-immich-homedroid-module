@@ -16,6 +16,69 @@ from media_read_catalog import MediaCatalog
 
 
 class StableRetirementTest(unittest.TestCase):
+    def test_restore_refreshes_stale_postgres_password_only_after_authentication(self):
+        with tempfile.TemporaryDirectory() as work:
+            cache = Path(work) / "immich_db_pass.txt"
+            cache.write_text("stale\n")
+            restore = runpy.run_path(str(MODULE / "backup-engine.py"))["_restore_pg_password"]
+            env = restore.__globals__
+            attempted = []
+
+            def authenticate(client, database, user, password, **kwargs):
+                self.assertEqual((database, user), ("postgres", "postgres"))
+                attempted.append(password)
+                return (0 if password == "current" else 2, "", "")
+
+            with patch.dict(env, {"TD_STATE": work, "IMMICH_PASS_FILE": str(cache),
+                                  "_psql": authenticate, "_running_immich_passwords": lambda: iter(["stale", "wrong"])}):
+                with self.assertRaisesRegex(RuntimeError, "Could not authenticate"):
+                    restore(["psql"])
+                self.assertEqual(cache.read_text(), "stale\n")
+                env["_running_immich_passwords"] = lambda: iter(["current"])
+                self.assertEqual(restore(["psql"]), "current")
+                self.assertEqual(cache.read_text(), "current\n")
+                self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(restore(["psql"]), "current")
+            self.assertEqual(attempted, ["stale", "wrong", "stale", "current", "current"])
+
+    def test_offline_lock_repair_preserves_both_homedroid_startup_files(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            image = root / "images" / "immich-postgres"
+            socket_dir = image / "run" / "postgresql"
+            socket_dir.mkdir(parents=True)
+            data = root / "appdata" / "immich" / "postgres"
+            data.mkdir(parents=True)
+            (data / "PG_VERSION").write_text("14\n")
+            original = "2147483647\n/var/lib/postgresql/data\n"
+            locks = [data / "postmaster.pid", socket_dir / ".s.PGSQL.5432.lock"]
+            for path in locks:
+                path.write_text(original)
+            repair = runpy.run_path(str(MODULE / "backup-engine.py"))["repair_homedroid_pg_locks"]
+            env = repair.__globals__
+            with patch.dict(env, {"_homedroid_force_stopped": lambda: False,
+                                  "_postgres_process_present": lambda: False,
+                                  "_homedroid_pg_listener_error": lambda _: None}):
+                with self.assertRaisesRegex(RuntimeError, "Force-stop Homedroid"):
+                    repair(str(image))
+                env["_homedroid_force_stopped"] = lambda: True
+                env["_postgres_process_present"] = lambda: True
+                with self.assertRaisesRegex(RuntimeError, "still running"):
+                    repair(str(image))
+                env["_postgres_process_present"] = lambda: False
+                env["_homedroid_pg_listener_error"] = lambda _: "TCP port is occupied"
+                with self.assertRaisesRegex(RuntimeError, "port is occupied"):
+                    repair(str(image))
+                env["_homedroid_pg_listener_error"] = lambda _: None
+                self.assertEqual([p.read_text() for p in locks], [original, original])
+                with patch("builtins.print"):
+                    preserved = repair(str(image))
+                self.assertEqual([Path(p).read_text() for p in preserved], [original, original])
+                self.assertEqual([p.name for p in map(Path, preserved)], [p.name for p in locks])
+                self.assertTrue(all(not p.exists() for p in locks))
+                self.assertEqual(repair(str(image)), [])
+                self.assertEqual((data / "PG_VERSION").read_text(), "14\n")
+
     def test_large_final_delta_stays_in_background_even_for_one_file(self):
         worker = runpy.run_path(str(MODULE / "layout-apply.py"))
         self.assertTrue(worker["exceeds_final_gap"]([{"size": 2 * 1024**3}]))

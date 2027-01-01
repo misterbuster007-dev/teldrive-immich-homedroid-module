@@ -61,7 +61,7 @@ def check_media_round_trip(engine, root):
             patch("urllib.request.urlopen", side_effect=lambda *args, **kwargs: io.BytesIO(b"ready")), \
             patch.dict(restore_media.__globals__, {"_media_root": lambda: str(restored)}):
         config.write_text(json.dumps({"copy_generated": True}))
-        mover["copy_immich_media"]([("archive", "archive")])
+        mover["copy_immich_media"]([("archive", "archive")], transfers=1)
         copies = json.loads(manifest.read_text())
         assert set(copies["archive"]) == folders.keys()
         restore_media(copies, "archive", False)
@@ -171,6 +171,7 @@ def main():
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
         cookie = None
+        immich_process = None
 
         def request(path, body=None, host=None):
             connection = http.client.HTTPConnection(*server.server_address, timeout=30)
@@ -222,15 +223,18 @@ def main():
             active_id = active_layout["accounts"][0]["id"]
             original_check = settings["handle_precheck"]
             original_rclone = settings["rclone_bin"]
+            original_key_health = settings["storage_key_health"]
             fake_rclone = root / "rclone"
             fake_rclone.write_text("#!/bin/sh\nexit 0\n")
             fake_rclone.chmod(0o700)
             settings["handle_precheck"] = lambda: (200, {"ok": True})
             settings["rclone_bin"] = lambda: str(fake_rclone)
-            draft = {"accounts": [{"id": active_id, "role": "primary"}, {"id": "test-backup", "role": "backup"}]}
-            assert request("/api/layout", draft)[1]["staged"]
+            settings["storage_key_health"] = lambda _: ("ready", None)
+            draft = {"accounts": [{"id": active_id, "role": "primary"}, {"role": "backup"}]}
+            code, staged, _ = request("/api/layout", draft)
+            assert code == 200 and staged["staged"], staged
             assert json.loads((root / "accounts.json").read_text()) == active_layout
-            assert request("/api/check-connection", {"accountId": "test-backup"})[1]["ok"]
+            assert request("/api/check-connection", {"accountId": staged["accounts"][1]["id"]})[1]["ok"]
             assert request("/api/apply-layout", {"plan": False})[0] == 409
             assert request("/api/apply-layout", {"plan": True})[1]["started"]
             for _ in range(100):
@@ -240,27 +244,33 @@ def main():
                 time.sleep(0.05)
             assert result["ok"], result
             assert json.loads((root / "accounts.json").read_text()) == active_layout
-            draft["accounts"][1]["id"] = "other-backup"
+            draft["accounts"][1]["telegram_username"] = "another_fixture"
             assert request("/api/layout", draft)[1]["staged"]
             assert request("/api/apply-layout", {"plan": False})[0] == 409
             (state / "layout-pending.json").unlink()
             settings["handle_precheck"] = original_check
             settings["rclone_bin"] = original_rclone
+            settings["storage_key_health"] = original_key_health
             print("Storage draft, account connection check, and stale preview rejection passed.")
 
             engine = runpy.run_path(str(MODULE / "backup-engine.py"))
             pg_image = root / "images" / "immich-postgres"
-            pg_socket = pg_image / "run" / "postgresql" / ".s.PGSQL.5432"
             pg_data = root / "appdata" / "immich" / "postgres"
-            pg_data.mkdir(parents=True)
-            pg_socket.parent.mkdir(parents=True)
-            (pg_data / "postmaster.pid").write_text(str(os.getpid()))
-            pg_socket.with_suffix(".5432.lock").write_text(str(os.getpid()))
-            assert "postmaster.pid, .s.PGSQL.5432.lock" in engine["homedroid_pg_startup_error"](str(pg_image))
-            with socket.socket(socket.AF_UNIX) as fixture_socket:
-                fixture_socket.bind(str(pg_socket))
-                fixture_socket.listen(1)
-                assert "socket responds" in engine["homedroid_pg_startup_error"](str(pg_image))
+            with socket.socket() as spare_port:
+                spare_port.bind(("127.0.0.1", 0))
+                diagnostic_port = str(spare_port.getsockname()[1])
+            pg_socket = pg_image / "run" / "postgresql" / (".s.PGSQL." + diagnostic_port)
+            postgres_error = engine["homedroid_pg_startup_error"]
+            with patch.dict(postgres_error.__globals__, {"PG_PORT": diagnostic_port}):
+                pg_data.mkdir(parents=True)
+                pg_socket.parent.mkdir(parents=True)
+                (pg_data / "postmaster.pid").write_text(str(os.getpid()))
+                Path(str(pg_socket) + ".lock").write_text(str(os.getpid()))
+                assert "postmaster.pid, " + pg_socket.name + ".lock" in postgres_error(str(pg_image))
+                with socket.socket(socket.AF_UNIX) as fixture_socket:
+                    fixture_socket.bind(str(pg_socket))
+                    fixture_socket.listen(1)
+                    assert "socket responds" in postgres_error(str(pg_image))
             print("PostgreSQL diagnosis distinguishes a reused PID from a listening socket.")
             check_media_round_trip(engine, root)
             assert request("/api/backup")[1]["lastMediaCopy"] > 0
@@ -307,8 +317,8 @@ def main():
             CREATE TABLE teldrive.api_keys (user_id bigint, secret_hash bytea, revoked_at timestamptz, expires_at timestamptz);
             CREATE TABLE teldrive.bots (user_id bigint, enabled boolean);
             CREATE TABLE teldrive.channels (user_id bigint, channel_id bigint);
-            CREATE TABLE teldrive.files (id integer, user_id bigint, parent_id integer, name text, kind text, status text, size bigint);
-            CREATE TABLE teldrive.file_parts (file_id integer, channel_id bigint);
+            CREATE TABLE teldrive.files (id integer PRIMARY KEY, user_id bigint, parent_id integer, name text, kind text, status text, size bigint, generation bigint DEFAULT 1);
+            CREATE TABLE teldrive.file_parts (file_id integer, channel_id bigint, part_no integer, PRIMARY KEY (file_id, part_no));
             """
             sql("teldrive", storage_schema)
             archive = io.BytesIO()
@@ -324,6 +334,8 @@ def main():
             for name in ("teldrive", "immich"):
                 dump = b"SET transaction_timeout = 0;\nCREATE TABLE restored_fixture (id integer);\nINSERT INTO restored_fixture VALUES (42);\n"
                 assert engine["_FilteredDump"](io.BytesIO(dump)).read() == dump.split(b"\n", 1)[1]
+                if name == "teldrive":
+                    dump += b"DROP SCHEMA IF EXISTS teldrive CASCADE;\n" + storage_schema.encode()
                 encrypt(name + ".sql.gz.enc", gzip.compress(dump))
             api_key = "td_fixture_api_key"
             key_hash = hashlib.sha256(api_key.encode()).hexdigest()
@@ -341,7 +353,7 @@ def main():
             for idx, (name, size) in enumerate(files.items(), 5):
                 sql("teldrive", f"""
                     INSERT INTO teldrive.files VALUES ({idx}, 1, 2, '{name}', 'file', 'active', {size});
-                    INSERT INTO teldrive.file_parts VALUES ({idx}, 21);
+                    INSERT INTO teldrive.file_parts VALUES ({idx}, 21, 1);
                 """)
             Path(engine["TD_RCONF"]).parent.mkdir(parents=True, exist_ok=True)
             Path(engine["TD_RCONF"]).write_text(f"[archive]\ntype = teldrive\napi_key = {api_key}\n")
@@ -372,7 +384,8 @@ def main():
             assert engine["read_bootstrap_file"](retrieved) == boot
             restore_env["bot_get_file"] = lambda token, name: (bundle / name).read_bytes()
             rclone = root / "rclone"
-            rclone.write_text('#!/bin/sh\ncp -- "$TD_TEST_DRIVE/${4#*:}" "$5"\n')
+            rclone.write_text('#!/bin/sh\nwhile [ "$#" -gt 0 ] && [ "$1" != copyto ]; do shift; done\n'
+                              '[ "$#" -eq 3 ] || exit 1\ncp -- "$TD_TEST_DRIVE/${2#*:}" "$3"\n')
             rclone.chmod(0o700)
             os.environ["TD_TEST_DRIVE"] = str(drive_root)
             restore_env["TD_RCLONE"] = str(rclone)
@@ -391,8 +404,19 @@ def main():
             sql("postgres", "DROP DATABASE teldrive;")
             sql("postgres", "DROP ROLE teldrive;")
             sql("postgres", "CREATE DATABASE immich;")
+            # Recreate the database and rotate the role password as Immich Clear Data can do.
+            # Keep the module's saved password stale until real authentication discovers the new one.
+            sql("postgres", "ALTER ROLE postgres PASSWORD 'disposable-after-clear';")
+            os.environ["PGPASSWORD"] = "disposable-after-clear"
+            immich_process = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(180)", "immich-server"],
+                env=dict(os.environ, DB_PASSWORD="disposable-after-clear"),
+            )
+            assert (state / "immich_db_pass.txt").read_text().strip() == "disposable"
             with patch.dict(restore_env, {"dump_db": Mock(side_effect=OSError("fixture disk full"))}):
                 assert restore(args) != 0
+            assert (state / "immich_db_pass.txt").read_text().strip() == "disposable-after-clear"
+            assert (state / "immich_db_pass.txt").stat().st_mode & 0o777 == 0o600
             assert not sql("postgres", "SELECT 1 FROM pg_database WHERE datname='teldrive';")
             assert restore(args) == 0
             assert sql("teldrive", "SELECT id FROM restored_fixture;") == "42"
@@ -448,10 +472,14 @@ def main():
             assert restore(args) == 0
             assert sql("teldrive", "SELECT id FROM restored_fixture;") == "42"
             assert engine["load_bot_creds"]() == ("123456:fixture_only", "987654321")
+            assert sql("teldrive", "SELECT count(*) FROM teldrive.file_parts;") == str(len(files))
             assert not sql("postgres", "SELECT 1 FROM pg_database WHERE datname LIKE 'td_recover_%';")
             assert not sql("postgres", "SELECT 1 FROM pg_roles WHERE rolname LIKE 'td_recover_%';")
             print("Bot and indexed-drive fixtures restored with no existing Teldrive index.")
         finally:
+            if immich_process is not None:
+                immich_process.terminate()
+                immich_process.wait(timeout=5)
             server.shutdown()
             server.server_close()
             worker.join()
