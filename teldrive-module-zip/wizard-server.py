@@ -24,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,6 +35,7 @@ from telegram_common import last_media_copy
 from storage_retirement import cleanup_retired_accounts, retirement_records
 import storage_progress
 import storage_switch_job
+from telegram_recovery import RecoveryError, TelegramRecovery
 
 # Bind all interfaces by default so Tailscale and the local network can reach it.
 # The wizard login protects every API route.
@@ -127,6 +129,7 @@ AUTH_ITERATIONS = 200000
 SESSION_TTL = 7 * 24 * 3600
 SESSIONS = {}  # token -> {"username": str, "expires": float}
 SETUP_LOCK = threading.Lock()
+TELEGRAM_RECOVERY_LOCK = threading.Lock()
 
 
 def access_status():
@@ -1689,7 +1692,10 @@ def handle_drive_trash(body, action):
             return 503, {"ok": False, "error": "Could not verify the indexed cleanup yet."}
         return 200, {"ok": True, "states": states}
     try:
-        entries = tg.drive_trash(remote, rclone_bin(), RCLONE_CONF)
+        engine_path = backup_engine_path()
+        entries = runpy.run_path(engine_path)["drive_trash_entries"](remote) if engine_path else None
+        if entries is None:
+            entries = tg.drive_trash(remote, rclone_bin(), RCLONE_CONF)
     except RuntimeError as exc:
         return 502, {"ok": False, "error": str(exc)}
     if action == "list":
@@ -1780,10 +1786,45 @@ def handle_bootstrap_source(body):
             return 400, {"ok": False, "error": "The source did not return a supported encrypted recovery file."}
         return 200, {"ok": True, "bootstrapEnc": base64.b64encode(content).decode("ascii")}
     except (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
-        labels = {"bot": "Could not load a recovery file from the bot. Check the backup chat, or upload the encrypted recovery file from that chat.",
+        labels = {"bot": "Could not load the saved or pinned recovery file. Choose Sign in to Telegram to search the backup chat.",
                   "online": "Could not reach the online PostgreSQL backup.",
                   "saved": "Could not read the recovery file saved on the phone."}
         return 400, {"ok": False, "error": labels.get(source, "Could not load a recovery file.")}
+
+
+def handle_recovery_telegram(body, session):
+    action, value = body.get("action"), body.get("value", "")
+    if action not in ("start", "code", "password", "list", "select", "cancel") or not isinstance(value, str) or len(value) > 1024:
+        return 400, {"ok": False, "error": "Invalid Telegram recovery request."}
+    created = False
+    try:
+        with TELEGRAM_RECOVERY_LOCK:
+            flow = session.get("telegram_recovery")
+            if action == "start":
+                if flow and flow.step != "closed":
+                    raise RecoveryError("Cancel the current Telegram sign-in before starting again.")
+                app_id, app_hash = str(body.get("appId") or "").strip(), str(body.get("appHash") or "").strip()
+                if not app_id and not app_hash:
+                    try:
+                        with open(TD_CONFIG, "rb") as handle:
+                            config = tomllib.load(handle).get("telegram") or {}
+                        app_id, app_hash = str(config.get("app-id") or ""), str(config.get("app-hash") or "")
+                    except (OSError, ValueError):
+                        pass
+                flow = TelegramRecovery(app_id, app_hash, value.strip())
+                session["telegram_recovery"] = flow
+                created = True
+        if not flow:
+            if action == "cancel":
+                return 200, {"ok": True, "step": "closed"}
+            raise RecoveryError("Start a Telegram sign-in first.")
+        return 200, flow.handle(action, value if action == "password" else value.strip())
+    except RecoveryError as error:
+        if created and flow.step == "start":
+            flow.close()
+        return 400, {"ok": False, "error": str(error), "step": flow.step if flow else "closed"}
+    except ImportError:
+        return 503, {"ok": False, "error": "The Telegram recovery client is missing from this installation."}
 
 
 def handle_backup_save(body):
@@ -2695,6 +2736,9 @@ def handle_auth_login(body):
 
 
 def handle_auth_logout(session, token):
+    flow = session.get("telegram_recovery") if session else None
+    if flow:
+        flow.close()
     if token:
         SESSIONS.pop(token, None)
     # Clear global state so the user can log in again.
@@ -3102,6 +3146,11 @@ class Handler(BaseHTTPRequestHandler):
                 code, payload = handle_backup_reauth(body)
             elif path == "/api/backup/source":
                 code, payload = handle_bootstrap_source(body)
+            elif path == "/api/backup/telegram":
+                if (not self._local_wizard() and self._transport() != "tailscale"
+                        or self.headers.get_content_type() != "application/json"):
+                    return self._send(403, {"ok": False, "error": "Use the wizard on the phone or over Tailscale for Telegram sign-in."})
+                code, payload = handle_recovery_telegram(body, sess)
             elif path == "/api/unlock-cred":
                 code, payload = handle_unlock_cred_save(body)
             elif path == "/api/unlock-cred/clear":

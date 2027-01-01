@@ -11,6 +11,12 @@ The wizard reports a reachable PostgreSQL socket, an occupied TCP port, or possi
 
 The command refuses to proceed unless Android reports Homedroid force-stopped, the socket and port are quiet, and no PostgreSQL process is running. It preserves recognizable lock files beside their original locations and prints those paths. Reopen Homedroid to let PostgreSQL create new locks.
 
+## Telegram recovery when a backup is unpinned
+
+Open the wizard locally or over Tailscale. Under **Restore from backup**, choose **Sign in to Telegram** with the account that can already read the backup chat. Enter the Telegram API ID and hash on a fresh setup. An existing setup can reuse its configured Telegram app details. Search the backup bot's @username, the backup chat ID, or `me` for Saved Messages. Select the encrypted recovery file and enter its backup password to inspect and choose the bundle source.
+
+The sign-in is temporary. The wizard keeps it in memory and closes it after selection, cancellation, or expiry. The ZIP bundles the pinned pure-Python Telegram client. A clean build obtains its dependencies with hashes from `requirements-telegram-recovery.txt`.
+
 ## Python and build
 - Python is installed in WSL, not Windows. Windows `python` is only a Store stub.
 - Always run Python in WSL:

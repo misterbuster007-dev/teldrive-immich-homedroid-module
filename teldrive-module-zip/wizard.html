@@ -182,6 +182,7 @@
       <label class="field">Get the recovery file from
         <select id="frBootstrapSource">
           <option value="bot">Telegram bot</option>
+          <option value="telegram">Sign in to Telegram</option>
           <option value="saved">Saved on this phone</option>
           <option value="upload" selected>Upload a file</option>
           <option value="online">Online PostgreSQL</option>
@@ -198,6 +199,33 @@
         <p>Use the saved bot settings, or enter the token and chat ID for your backup bot.</p>
         <label class="field">Bot token <input id="frBotRestoreToken" type="password" autocomplete="off" /></label>
         <label class="field">Backup chat ID <input id="frBotRestoreChat" inputmode="numeric" /></label>
+        <button id="frUseTelegramSignIn" type="button">Find a recovery file with Telegram sign-in</button>
+      </div>
+      <div id="frBootstrapTelegram" class="hidden">
+        <p>Sign in as the Telegram user with access to the backup chat. The wizard uses a temporary session.</p>
+        <div id="frTgStart">
+          <label class="field">Telegram API ID <input id="frTgAppId" inputmode="numeric" autocomplete="off" /></label>
+          <label class="field">Telegram API hash <input id="frTgAppHash" type="password" autocomplete="off" /></label>
+          <p>On an existing setup, leave both fields blank to use the configured Telegram app details.</p>
+          <label class="field">Phone number <input id="frTgPhone" type="tel" autocomplete="off" placeholder="+12345678901" /></label>
+          <button id="frTgSendCode" type="button">Send code</button>
+        </div>
+        <div id="frTgCodeStep" class="hidden">
+          <label class="field">Telegram code <input id="frTgCode" inputmode="numeric" autocomplete="one-time-code" /></label>
+          <button id="frTgVerifyCode" type="button">Verify code</button>
+        </div>
+        <div id="frTgPasswordStep" class="hidden">
+          <label class="field">Telegram two-step password <input id="frTgPassword" type="password" autocomplete="off" /></label>
+          <button id="frTgVerifyPassword" type="button">Sign in</button>
+        </div>
+        <div id="frTgChatStep" class="hidden">
+          <label class="field">Backup bot @username or chat ID <input id="frTgChat" autocomplete="off" placeholder="@backup_bot" /></label>
+          <p>Enter <code>me</code> to search your Telegram Saved Messages.</p>
+          <button id="frTgFind" type="button">Find recovery files</button>
+          <label class="field hidden" id="frTgFilesField">Recovery file <select id="frTgFiles"></select></label>
+          <button id="frTgLoad" type="button" class="hidden">Load recovery file</button>
+        </div>
+        <button id="frTgCancel" type="button" class="hidden">Cancel Telegram sign-in</button>
       </div>
       <div id="frBootstrapOnline" class="hidden">
         <label class="field">Online PostgreSQL URL <input id="frRestoreOnlineUrl" type="password" autocomplete="off" /></label>
@@ -1180,6 +1208,10 @@ for (const [action, fields] of Object.entries({
   accessOpen: ["accessMinutes"],
   frRun: ["frAppId", "frAppHash", "frDbUrl", "frBotToken", "frChatId"],
   frInspectBoot: ["frBootPw", "frBotRestoreToken", "frBotRestoreChat", "frRestoreOnlineUrl"],
+  frTgSendCode: ["frTgAppId", "frTgAppHash", "frTgPhone"],
+  frTgVerifyCode: ["frTgCode"],
+  frTgVerifyPassword: ["frTgPassword"],
+  frTgFind: ["frTgChat"],
   bkpSave: ["bkpHour", "bkpKeep", "bkpOnlineUrl", "bkpBootPass", "bkpBootPassConfirm"],
   tgSave: ["tgToken", "tgChatId"],
   unlockCredSave: ["unlockCode"],
@@ -1717,6 +1749,8 @@ $("bkpOpenRestore").onclick = () => {
 };
 
 let checkedBootstrap = null;
+let telegramBootstrap = null;
+let recoveryTelegramBusy = false;
 function clearCheckedBootstrap() {
   checkedBootstrap = null;
   $("frRestoreBtn").disabled = true;
@@ -1732,7 +1766,8 @@ function showBootstrapSource() {
   clearCheckedBootstrap();
   const source = $("frBootstrapSource").value;
   for (const [name, id] of Object.entries({
-    upload: "frBootstrapUpload", saved: "frBootstrapSaved", bot: "frBootstrapBot", online: "frBootstrapOnline"
+    upload: "frBootstrapUpload", saved: "frBootstrapSaved", bot: "frBootstrapBot",
+    online: "frBootstrapOnline", telegram: "frBootstrapTelegram"
   })) $(id).classList.toggle("hidden", name !== source);
 }
 async function openRestoreSources() {
@@ -1756,12 +1791,70 @@ $("frBootDate").onchange = () => {
 $("frBotRestoreToken").oninput = clearCheckedBootstrap;
 $("frBotRestoreChat").oninput = clearCheckedBootstrap;
 $("frRestoreOnlineUrl").oninput = clearCheckedBootstrap;
+$("frUseTelegramSignIn").onclick = () => {
+  $("frBootstrapSource").value = "telegram";
+  showBootstrapSource();
+};
+
+function showTelegramRecoveryStep(step) {
+  for (const [phase, id] of Object.entries({
+    start: "frTgStart", code: "frTgCodeStep", password: "frTgPasswordStep", chat: "frTgChatStep"
+  })) $(id).classList.toggle("hidden", phase !== step);
+  $("frTgCancel").classList.toggle("hidden", step === "start");
+}
+
+async function telegramRecoveryAction(action, value = "", fields = {}) {
+  if (recoveryTelegramBusy) return;
+  recoveryTelegramBusy = true;
+  try {
+    const result = await api("/api/backup/telegram", {action, value, ...fields});
+    if (!result.ok) {
+      if (result.step === "closed") showTelegramRecoveryStep("start");
+      return showMsg($("frRestoreMsg"), result.error || "Telegram recovery did not finish.", "bad");
+    }
+    if (action === "start") $("frTgAppHash").value = "";
+    if (action === "code") $("frTgCode").value = "";
+    if (result.files) {
+      const entries = result.files.map(file => new Option(file.name, file.id));
+      $("frTgFiles").replaceChildren(...entries);
+      $("frTgFilesField").classList.toggle("hidden", !entries.length);
+      $("frTgLoad").classList.toggle("hidden", !entries.length);
+      showMsg($("frRestoreMsg"), entries.length ? "Choose an encrypted recovery file."
+        : "No supported recovery files found in the recent documents in this chat.");
+    }
+    if (result.bootstrapEnc) {
+      telegramBootstrap = result.bootstrapEnc;
+      clearCheckedBootstrap();
+      showMsg($("frRestoreMsg"), "Recovery file loaded. Enter its backup password and check the backup.");
+      $("frBootPw").focus();
+    }
+    if (result.step === "closed") telegramBootstrap = null;
+    showTelegramRecoveryStep(result.step === "closed" ? "start" : result.step);
+  } catch {
+    showMsg($("frRestoreMsg"), "Could not reach the wizard.", "bad");
+  } finally {
+    $("frTgPassword").value = "";
+    recoveryTelegramBusy = false;
+  }
+}
+$("frTgSendCode").onclick = () => telegramRecoveryAction("start", $("frTgPhone").value.trim(), {
+  appId: $("frTgAppId").value.trim(), appHash: $("frTgAppHash").value.trim()
+});
+$("frTgVerifyCode").onclick = () => telegramRecoveryAction("code", $("frTgCode").value);
+$("frTgVerifyPassword").onclick = () => telegramRecoveryAction("password", $("frTgPassword").value);
+$("frTgFind").onclick = () => telegramRecoveryAction("list", $("frTgChat").value);
+$("frTgLoad").onclick = () => telegramRecoveryAction("select", $("frTgFiles").value);
+$("frTgCancel").onclick = () => { clearCheckedBootstrap(); telegramRecoveryAction("cancel"); };
 $("frInspectBoot").onclick = async () => {
   clearCheckedBootstrap();
   let body;
   const source = $("frBootstrapSource").value;
   const password = $("frBootPw").value;
-  if (source !== "upload") {
+  if (source === "telegram") {
+    if (!telegramBootstrap) return showMsg($("frRestoreMsg"), "Sign in and load a recovery file first.", "bad");
+    if (!password) return showMsg($("frRestoreMsg"), "Enter the backup password.", "bad");
+    body = { bootstrapEnc: telegramBootstrap, password };
+  } else if (source !== "upload") {
     if (!password) return showMsg($("frRestoreMsg"), "Enter the bootstrap password.", "bad");
     const request = { source, date: $("frBootDate").value, botToken: $("frBotRestoreToken").value,
                       chatId: $("frBotRestoreChat").value, onlineUrl: $("frRestoreOnlineUrl").value };

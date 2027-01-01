@@ -1276,31 +1276,62 @@ def save_mover_settings(changes):
     return settings
 
 
-def drive_trash_status(remote, ids):
-    """Report what the local Teldrive index says about a queued deletion."""
+def _read_local_trash_index(remote, select):
     try:
         with open(TD_CONFIG, encoding="utf-8") as handle:
             config = handle.read()
         db = parse_db_url(config) or {}
-        schema = _ident(tomllib.loads(config).get("database", {}).get("schema", "teldrive"), "schema")
+        settings = tomllib.loads(config)
+        schema = _ident(settings.get("database", {}).get("schema", "teldrive"), "schema")
         rclone = configparser.ConfigParser(interpolation=None)
         rclone.read(TD_RCONF, encoding="utf-8")
         key = rclone.get(remote, "api_key", fallback="")
         psql = _pg_tool("psql")
-        if not key or not psql or db.get("host") not in {"127.0.0.1", "localhost"}:
+        address = settings.get("http", {}).get("address", ":8090")
+        port = urllib.parse.urlsplit("http://" + address).port or 8090
+        host = rclone.get(remote, "api_host", fallback="").rstrip("/")
+        if (not key or not psql or db.get("host") not in {"127.0.0.1", "localhost"}
+                or db.get("port") not in {0, int(PG_PORT)}
+                or host not in {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+                or rclone.get(remote, "type", fallback="") != "teldrive"):
             return None
         digest = hashlib.sha256(key.encode()).hexdigest()
-        values = ", ".join(f"({_sql_lit(item)}::uuid)" for item in ids)
         sql = f"""
-            SELECT d.id, COALESCE(f.status::text, 'removed_from_index')
-            FROM (VALUES {values}) AS d(id)
-            JOIN {schema}.api_keys k ON k.secret_hash = decode('{digest}', 'hex')
-              AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now())
-            LEFT JOIN {schema}.files f ON f.id = d.id AND f.user_id = k.user_id
-        """
+            WITH owner AS (
+                SELECT k.user_id FROM {schema}.api_keys k JOIN {schema}.users u USING(user_id)
+                WHERE k.secret_hash = decode('{digest}', 'hex') AND k.revoked_at IS NULL
+                  AND (k.expires_at IS NULL OR k.expires_at > now()) AND u.disabled_at IS NULL
+            )
+        """ + select(schema)
         rc, output, _ = _psql(psql, db["db"], db["user"], db.get("password") or _read_id(STATE_PG_PASS),
                                sql=sql, timeout=8)
-        if rc:
+        return None if rc or not output.strip() else output.strip()
+    except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError, configparser.Error):
+        return None
+
+
+def drive_trash_entries(remote):
+    """List trashed rows for the connected owner without walking the folder tree."""
+    output = _read_local_trash_index(remote, lambda schema: f"""
+        SELECT COALESCE(json_agg(json_build_object('id', f.id, 'name', f.name, 'kind', f.kind)
+                                 ORDER BY f.name, f.id) FILTER (WHERE f.id IS NOT NULL), '[]'::json)
+        FROM owner o LEFT JOIN {schema}.files f ON f.user_id=o.user_id AND f.status='trashed'
+        GROUP BY o.user_id
+    """)
+    return json.loads(output) if output is not None else None
+
+
+def drive_trash_status(remote, ids):
+    """Report what the local Teldrive index says about a queued deletion."""
+    try:
+        values = ", ".join(f"({_sql_lit(item)}::uuid)" for item in ids)
+        output = _read_local_trash_index(remote, lambda schema: f"""
+            SELECT d.id, COALESCE(f.status::text, 'removed_from_index')
+            FROM (VALUES {values}) AS d(id)
+            CROSS JOIN owner o
+            LEFT JOIN {schema}.files f ON f.id = d.id AND f.user_id = o.user_id
+        """)
+        if output is None:
             return None
         states = dict(line.split("|", 1) for line in output.splitlines())
         return states if set(states) == set(ids) else None

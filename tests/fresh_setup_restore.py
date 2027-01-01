@@ -19,11 +19,90 @@ import tempfile
 import threading
 import time
 import tomllib
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 
 MODULE = Path(__file__).resolve().parents[1] / "teldrive-module-zip"
 sys.path.insert(0, str(MODULE))
+import telegram_recovery
+
+
+def recover_from_unpinned_telegram_chat(request, encrypted):
+    """Run the actual wizard recovery flow with a disposable Telegram transport."""
+    events = []
+    decoy = SimpleNamespace(name="unrelated.enc", size=len(encrypted))
+    recovery = SimpleNamespace(name="teldrive-bootstrap-20261227.enc", size=len(encrypted))
+    stamp = datetime(2026, 12, 27, tzinfo=timezone.utc)
+
+    class RpcError(Exception):
+        pass
+
+    class PasswordRequired(RpcError):
+        pass
+
+    class Client:
+        def __init__(self, session, app_id, app_hash, **kwargs):
+            assert app_id == 12345 and kwargs["receive_updates"] is False
+
+        async def connect(self):
+            pass
+
+        async def disconnect(self):
+            pass
+
+        async def send_code_request(self, phone):
+            assert phone == "+12345678901"
+            events.append("code")
+            return SimpleNamespace(phone_code_hash="fixture-code-reference")
+
+        async def sign_in(self, **kwargs):
+            if "code" in kwargs:
+                assert kwargs["phone_code_hash"] == "fixture-code-reference"
+                raise PasswordRequired()
+            assert kwargs["password"] == "fixture-two-step"
+            events.append("authorized")
+
+        async def get_input_entity(self, chat):
+            assert chat == "@fixture_backup_bot"
+            return "fixture-chat"
+
+        async def iter_messages(self, chat, *, filter, limit):
+            assert chat == "fixture-chat" and limit == 120
+            yield SimpleNamespace(id=1, file=decoy, date=stamp)
+            yield SimpleNamespace(id=2, file=recovery, date=stamp, media="fixture-document")
+
+        async def iter_download(self, document, *, file_size):
+            assert document == "fixture-document" and file_size == len(encrypted)
+            yield encrypted
+
+        async def log_out(self):
+            events.append("logout")
+
+    errors = SimpleNamespace(RPCError=RpcError, SessionPasswordNeededError=PasswordRequired,
+                             FloodWaitError=type("FloodWait", (RpcError,), {}),
+                             PhoneCodeExpiredError=type("ExpiredCode", (RpcError,), {}),
+                             PhoneCodeInvalidError=type("InvalidCode", (RpcError,), {}),
+                             PasswordHashInvalidError=type("InvalidPassword", (RpcError,), {}))
+    types = SimpleNamespace(InputMessagesFilterDocument=object)
+    with patch.object(telegram_recovery, "_client_library", return_value=(Client, object, errors, types)):
+        def call(action, value="", **fields):
+            status, response, _ = request("/api/backup/telegram", {"action": action, "value": value, **fields})
+            return status, response
+
+        assert call("select", "2")[0] == 400
+        assert call("start", "+12345678901", appId="12345", appHash="a" * 32)[1]["step"] == "code"
+        assert call("code", "12345")[1]["step"] == "password"
+        assert call("password", "fixture-two-step")[1]["step"] == "chat"
+        assert [item["id"] for item in call("list", "@fixture_backup_bot")[1]["files"]] == ["2"]
+        assert call("select", "1")[0] == 400
+        answer = call("select", "2")[1]
+        assert answer["step"] == "complete"
+        assert base64.b64decode(answer["bootstrapEnc"]) == encrypted
+        assert events == ["code", "authorized", "logout"]
+        assert call("select", "2")[0] == 400
+        return answer["bootstrapEnc"]
 
 
 def check_media_round_trip(engine, root):
@@ -312,7 +391,7 @@ def main():
             storage_schema = """
             CREATE SCHEMA teldrive AUTHORIZATION teldrive;
             SET ROLE teldrive;
-            CREATE TABLE teldrive.users (user_id bigint PRIMARY KEY);
+            CREATE TABLE teldrive.users (user_id bigint PRIMARY KEY, disabled_at timestamptz);
             CREATE TABLE teldrive.sessions (user_id bigint, revoked_at timestamptz, created_at timestamptz);
             CREATE TABLE teldrive.api_keys (user_id bigint, secret_hash bytea, revoked_at timestamptz, expires_at timestamptz);
             CREATE TABLE teldrive.bots (user_id bigint, enabled boolean);
@@ -348,7 +427,9 @@ def main():
                     (1, 1, NULL, 'backups', 'folder', 'active', NULL),
                     (2, 1, 1, '{date}', 'folder', 'active', NULL),
                     (3, 1, NULL, 'private.jpg', 'file', 'active', 50),
-                    (4, 2, NULL, 'backups', 'folder', 'active', NULL);
+                    (4, 2, NULL, 'backups', 'folder', 'active', NULL),
+                    (90, 1, NULL, 'own.jpg', 'file', 'trashed', 10),
+                    (91, 2, NULL, 'someone-else.jpg', 'file', 'trashed', 10);
             """)
             for idx, (name, size) in enumerate(files.items(), 5):
                 sql("teldrive", f"""
@@ -356,9 +437,10 @@ def main():
                     INSERT INTO teldrive.file_parts VALUES ({idx}, 21, 1);
                 """)
             Path(engine["TD_RCONF"]).parent.mkdir(parents=True, exist_ok=True)
-            Path(engine["TD_RCONF"]).write_text(f"[archive]\ntype = teldrive\napi_key = {api_key}\n")
+            Path(engine["TD_RCONF"]).write_text(f"[archive]\ntype = teldrive\napi_host = http://127.0.0.1:8090\napi_key = {api_key}\n")
+            assert engine["drive_trash_entries"]("archive") == [{"id": 90, "name": "own.jpg", "kind": "file"}]
             mini = engine["export_drive_index"](date, config_contents.decode(), "archive", files)
-            assert mini["rows"]["users"] == [{"user_id": 1}]
+            assert mini["rows"]["users"] == [{"user_id": 1, "disabled_at": None}]
             assert mini["rows"]["channels"] == [{"user_id": 1, "channel_id": 21}]
             assert {row["name"] for row in mini["rows"]["files"]} == {"backups", date, *files}
             config_example = engine["scratch_config"](
@@ -391,12 +473,14 @@ def main():
             restore_env["TD_RCLONE"] = str(rclone)
             config.unlink()
             encrypted = engine["_encrypt_bytes"](json.dumps(boot).encode(), "test-bootstrap-password")
-            upload = {"bootstrapEnc": base64.b64encode(encrypted).decode()}
+            upload = {"bootstrapEnc": recover_from_unpinned_telegram_chat(request, encrypted)}
             assert request("/api/backup/inspect", {**upload, "password": "wrong"})[0] == 400
             code, inspected, _ = request("/api/backup/inspect", {**upload, "password": "test-bootstrap-password"})
             assert code == 200 and inspected["hasImmich"]
             assert [source["id"] for source in inspected["sources"]] == ["bot", "archive"]
             assert not inspected["sources"][1]["available"]
+            boot_file = root / "selected-from-telegram.enc"
+            boot_file.write_bytes(base64.b64decode(upload["bootstrapEnc"]))
             args = argparse.Namespace(src=str(boot_file), from_online=False,
                                       from_drive=None, bundle_drive=None, with_immich=True)
             assert restore(args) != 0 and not config.exists()

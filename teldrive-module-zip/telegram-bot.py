@@ -1724,11 +1724,14 @@ def drive_trash_reply():
     binary = os.environ.get("TD_RCLONE") or os.path.join(TD_HOME, "bin", "rclone")
     config = os.environ.get("TD_RCONF") or os.path.join(TD_HOME, "etc", "rclone.conf")
     drives = [(remote, label) for remote, label in bk_destinations(include_primary=True) if remote != "bot"]
+    engine_path = os.path.join(os.path.dirname(__file__), "backup-engine.py")
+    local_entries = runpy.run_path(engine_path)["drive_trash_entries"] if os.path.isfile(engine_path) else None
 
     def summary(drive):
         remote, label = drive
         try:
-            count = len(tg.drive_trash(remote, binary, config))
+            entries = local_entries(remote) if local_entries else None
+            count = len(entries if entries is not None else tg.drive_trash(remote, binary, config))
             return f"{label}: {count} visible trash entries"
         except RuntimeError:
             return f"{label}: could not read Trash"
