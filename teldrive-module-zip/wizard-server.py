@@ -33,6 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from telegram_common import last_media_copy
 from storage_retirement import cleanup_retired_accounts, retirement_records
 import storage_progress
+import storage_switch_job
 
 # Bind all interfaces by default so Tailscale and the local network can reach it.
 # The wizard login protects every API route.
@@ -655,9 +656,13 @@ def layout_proposal():
     return os.path.join(TD_STATE, "layout-pending.json")
 
 
+def confirmed_switch_pending():
+    return os.path.isfile(os.path.join(TD_STATE, storage_switch_job.PENDING))
+
+
 def begin_storage_connection(body):
     with LAYOUT_REQUEST_LOCK:
-        if os.path.exists(layout_proposal() + ".applying"):
+        if confirmed_switch_pending() or os.path.exists(layout_proposal() + ".applying"):
             return 409, {"ok": False, "error": "Finish the current storage change first."}
         username = (body.get("telegram_username") or "").strip().lstrip("@")
         role = body.get("role")
@@ -720,7 +725,7 @@ def handle_discard_layout():
     with LAYOUT_REQUEST_LOCK:
         proposal = layout_proposal()
         proc = APPLY_JOB.get("proc")
-        if os.path.exists(proposal + ".applying") or (proc is not None and proc.poll() is None):
+        if confirmed_switch_pending() or os.path.exists(proposal + ".applying") or (proc is not None and proc.poll() is None):
             return 409, {"ok": False, "error": "A storage change is still running."}
         active = load_accounts().get("accounts", [])
         candidate = STATE.get("connectingAccount")
@@ -752,7 +757,7 @@ def handle_discard_layout():
 
 
 def save_layout_draft(body):
-    if os.path.exists(layout_proposal() + ".applying"):
+    if confirmed_switch_pending() or os.path.exists(layout_proposal() + ".applying"):
         return 409, {"ok": False, "error": "Retry the current storage change before editing it."}
     layout = "custom"
     raw = body.get("accounts")
@@ -880,7 +885,7 @@ def handle_status():
         "teldriveBin": teldrive_bin(),
         "layout": lay,
         "layoutPending": bool(pending.get("accounts")),
-        "layoutApplying": os.path.isfile(layout_proposal() + ".applying"),
+        "layoutApplying": confirmed_switch_pending() or os.path.isfile(layout_proposal() + ".applying"),
         "activeAccounts": [
             {key: a.get(key) for key in ("id", "label", "role", "mount", "telegram_username", "rclone_remote")}
             for a in active.get("accounts", [])
@@ -1083,7 +1088,7 @@ def refresh_me(auto_create=False, session_only=False):
 def save_username(acc_id, username):
     with LAYOUT_REQUEST_LOCK:
         proposal = layout_proposal()
-        if os.path.exists(proposal + ".applying"):
+        if confirmed_switch_pending() or os.path.exists(proposal + ".applying"):
             return
         path = proposal if os.path.isfile(proposal) else ACCOUNTS_FILE
         data = load_accounts(path)
@@ -2359,6 +2364,8 @@ def handle_start_apply(body):
 
 def start_layout_job(body):
     global APPLY_JOB
+    if confirmed_switch_pending():
+        return 200, {"ok": True, "running": True, "message": "A confirmed switch is already queued."}
     proc = APPLY_JOB.get("proc")
     if proc is not None and proc.poll() is None:
         return 200, {"ok": True, "running": True, "message": "A storage change is already running."}
@@ -2398,6 +2405,12 @@ def start_layout_job(body):
             return 409, {"ok": False, "error": "Could not read the preview. Preview the change again."}
         if missing and body.get("confirmMissing") is not True:
             return 409, {"ok": False, "error": "Confirm the missing originals listed in the preview first."}
+        active_roles = {a["id"]: a.get("role") for a in load_accounts().get("accounts", [])}
+        primaries = [a for a in load_accounts(proposal).get("accounts", []) if a.get("role") == "primary"]
+        if len(primaries) == 1 and active_roles.get(primaries[0]["id"]) == "backup":
+            storage_switch_job.queue_switch(TD_STATE, ACCOUNTS_FILE, proposal, missing)
+            APPLY_JOB = {}
+            return 200, {"ok": True, "started": True, "plan": False}
         confirmation = os.path.join(TD_STATE, "layout-confirmed-missing.json")
         save_accounts({"files": missing}, confirmation)
         env["TD_LAYOUT_CONFIRM_MISSING"] = confirmation
@@ -2440,6 +2453,20 @@ def handle_apply_status():
     job = APPLY_JOB
     proc = job.get("proc")
     if proc is None:
+        status = storage_switch_job.read_state(os.path.join(TD_STATE, storage_switch_job.STATUS))
+        if status:
+            path = os.path.join(TD_STATE, "confirmed-switch.log")
+            try:
+                with open(path, "rb") as handle:
+                    handle.seek(max(0, os.fstat(handle.fileno()).st_size - 12000))
+                    output = handle.read().decode("utf-8", errors="replace")
+            except OSError:
+                output = ""
+            phase = status["phase"]
+            detail = status.get("detail") or ("Waiting to retry the verified switch." if phase == "waiting" else "")
+            return 200, {"running": confirmed_switch_pending(), "ok": phase == "done",
+                         "output": output, "plan": False, "phase": phase,
+                         "lastLine": detail or next(iter(reversed(output.splitlines())), "")}
         return 200, {"running": False, "output": "", "ok": None}
     rc = proc.poll()
     running = rc is None

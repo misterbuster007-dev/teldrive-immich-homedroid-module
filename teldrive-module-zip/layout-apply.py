@@ -40,6 +40,7 @@ from rclone_mount import verify_mounted_file
 from storage_retirement import cleanup_retired_accounts, retirement_records
 from media_read_catalog import CatalogError, MediaCatalog, version_for_stat
 from media_read_mount import STABLE_NAME
+import storage_switch_job
 
 TD_HOME = os.environ.get("TD_HOME", "/data/adb/teldrive-immich")
 
@@ -98,6 +99,9 @@ JOB_LOCKS = (os.path.join(TD_HOME, ".immich-teldrive-mover.lockfile"),
              os.path.join(TD_HOME, ".immich-teldrive-backup.lockfile"),
              os.path.join(STATE_DIR, "backup-engine.lock"))
 SWITCH_SECONDS_PER_FILE = 1.0
+SWITCH_FINAL_GAP = 100
+SWITCH_FINAL_BYTES = 256 * 1024 * 1024
+SWITCH_CHECKPOINT = None
 _reachable = {}
 
 
@@ -254,6 +258,10 @@ def estimate_switch_seconds(missing):
     return max(15, int(len(missing) * SWITCH_SECONDS_PER_FILE) + 15)
 
 
+def exceeds_final_gap(missing):
+    return len(missing) > SWITCH_FINAL_GAP or sum(item["size"] for item in missing) > SWITCH_FINAL_BYTES
+
+
 def format_size(size):
     size = float(size or 0)
     for unit in ("B", "KB", "MB", "GB", "TB"):
@@ -316,7 +324,7 @@ def wait_for_storage_mounts(expected, attempts=90, sleep_seconds=2):
     return False
 
 
-def forward_missing_primary(old_primaries, target):
+def forward_missing_primary(old_primaries, target, *, allow_background_copy=False):
     engine_path = os.path.join(os.path.dirname(__file__), "backup-engine.py")
     try:
         engine = runpy.run_path(engine_path)
@@ -325,9 +333,13 @@ def forward_missing_primary(old_primaries, target):
         log("Switch catch-up setup failed: %s" % error)
         return
     target_remote = target["rclone_remote"]
+    if not settings.get("telegramReplication") and allow_background_copy:
+        copy_remaining_primary(old_primaries, target)
+        return 0
     if settings.get("telegramReplication"):
         try:
             from replica_backfill import forward_library
+            from telegram_replication import ForwardCooldown, ForwardOutcomeUnknown
         except Exception as error:
             log("Telegram forwarding is unavailable: %s" % error)
             return
@@ -339,6 +351,14 @@ def forward_missing_primary(old_primaries, target):
                 count = forward_library(engine, RCLONE, RCONF, STATE_DIR, source, target_remote,
                                         log, progress=progress)
                 log("Telegram forwarding %s -> %s indexed %d file(s)" % (source, target_remote, count))
+            except ForwardCooldown as error:
+                log(f"Switch forwarding is waiting: {error}")
+                if SWITCH_CHECKPOINT is not None:
+                    return storage_switch_job.CONTINUE
+            except ForwardOutcomeUnknown as error:
+                log(f"Switch forwarding needs receipt reconciliation: {error}")
+                if SWITCH_CHECKPOINT is not None:
+                    return 1
             except Exception as error:
                 log("Telegram forwarding %s -> %s blocked: %s" % (source, target_remote, error))
 
@@ -354,6 +374,81 @@ def copy_remaining_primary(old_primaries, target):
         if result.returncode:
             log("rclone catch-up %s -> %s exit %d: %s" %
                 (source, target_remote, result.returncode, (result.stderr or "").strip()[-200:]))
+
+
+def prepare_confirmed_switch(previous, proposed, checkpoint):
+    """Verify copies before the final pause, without changing Immich's catalog."""
+    old = [a for a in previous.get("accounts", []) if a.get("role") == "primary"]
+    target, = [a for a in proposed.get("accounts", []) if a.get("role") == "primary"]
+    remote = target["rclone_remote"]
+    missing, _ = primary_coverage_gap(old, target)
+    if missing:
+        locks = wait_for_job_locks(JOB_LOCKS[1:2], 30)
+        if locks is None:
+            log("A backup is active. The switch will retry catch-up with the mover active.")
+            return storage_switch_job.CONTINUE
+        else:
+            with locks:
+                total_bytes = sum(item["size"] for item in missing)
+                log(f"Background catch-up: {len(missing)} files ({format_size(total_bytes)}).")
+                result = forward_missing_primary(old, target, allow_background_copy=True)
+                if result:
+                    return result
+    inventory = _remote_inventory(remote)
+    path = os.path.join(STATE_DIR, "media-catalog.sqlite")
+    if not os.path.isfile(path):
+        remaining, _ = primary_coverage_gap(old, target)
+        if exceeds_final_gap(remaining):
+            return storage_switch_job.CONTINUE if len(remaining) < len(missing) else 1
+        return 0
+    snapshot = MediaCatalog(path).export_data()
+    files = {file["path"]: file for file in snapshot["files"]}
+    verified = checkpoint.verified_identities()
+    jobs = []
+    seen = set()
+    old_ids = {a["id"] for a in old}
+    for location in snapshot["locations"]:
+        relative = location["path"]
+        if relative in seen or location["account"] not in old_ids or location["kind"] != "primary":
+            continue
+        seen.add(relative)
+        expected = files.get(relative)
+        size, digest = inventory.get(relative, (None, None))
+        if expected and size == expected["size"] and digest:
+            job = (relative, size, digest, expected["sha256"])
+            if job not in verified:
+                jobs.append(job)
+
+    def verify(job):
+        relative, _, _, expected = job
+        result = rclone(["hashsum", "SHA-256", f"{remote}:{REMOTE_PATH}/{relative}", "--download"], timeout=120)
+        values = result.stdout.split()
+        return result.returncode == 0 and bool(values) and values[0].lower() == expected
+
+    verify_bytes = sum(job[1] for job in jobs)
+    log(f"Preparing {len(jobs)} remaining content checks ({format_size(verify_bytes)}) while the mover stays active.")
+    failed = 0
+    verified_bytes = 0
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        for count, (job, passed) in enumerate(zip(jobs, executor.map(verify, jobs)), 1):
+            if passed:
+                checkpoint.record(*job)
+                verified_bytes += job[1]
+            else:
+                failed += 1
+            if count % 100 == 0 or count == len(jobs):
+                elapsed = time.monotonic() - started
+                estimate = ""
+                if verified_bytes and not failed and elapsed >= 5 and count < len(jobs):
+                    remaining_seconds = elapsed * (verify_bytes - verified_bytes) / verified_bytes
+                    estimate = f" About {format_duration(remaining_seconds)} left at the measured rate."
+                log(f"Background content checks {count}/{len(jobs)} ({format_size(verified_bytes)} verified).{estimate}")
+    remaining, _ = primary_coverage_gap(old, target)
+    if exceeds_final_gap(remaining) or failed > SWITCH_FINAL_GAP:
+        log(f"Leaving the mover active: {len(remaining)} missing copies, {failed} content checks need retry.")
+        return storage_switch_job.CONTINUE if len(remaining) < len(missing) else 1
+    return 0
 
 
 def rejigger_links():
@@ -412,15 +507,21 @@ def reconcile_stable_links(paths, old_primaries, primaries, backups, known_missi
     readable_remotes = {a["rclone_remote"] for a in old_primaries + primaries + backups}
     failed, missing = 0, {}
     verify_jobs = []
+    checked_identities = SWITCH_CHECKPOINT.verified_identities() if SWITCH_CHECKPOINT is not None else set()
 
     def verify_original(job):
         rel, file, target, target_rel = job
         dst_path = f"{target['rclone_remote']}:{REMOTE_PATH}/{target_rel}"
         try:
-            result = rclone(["hashsum", "SHA-256", dst_path, "--download"], timeout=120)
-            hashes = result.stdout.split()
-            if result.returncode or not hashes or hashes[0].lower() != file["sha256"]:
-                raise OSError("destination content does not match")
+            identity = (inventories or {}).get(target["rclone_remote"], {}).get(target_rel)
+            if not (identity and identity[0] == file["size"]
+                    and (target_rel, *identity, file["sha256"]) in checked_identities):
+                result = rclone(["hashsum", "SHA-256", dst_path, "--download"], timeout=120)
+                hashes = result.stdout.split()
+                if result.returncode or not hashes or hashes[0].lower() != file["sha256"]:
+                    raise OSError("destination content does not match")
+                if SWITCH_CHECKPOINT is not None and identity and identity[0] == file["size"]:
+                    SWITCH_CHECKPOINT.record(target_rel, file["size"], identity[1], file["sha256"])
             mount = os.path.join(STORAGE, target["mount"])
             path = os.path.join(mount, REMOTE_PATH, target_rel)
             verify_mounted_file(RCLONE, mount, path, file["size"])
@@ -441,6 +542,11 @@ def reconcile_stable_links(paths, old_primaries, primaries, backups, known_missi
             return 1
         return 0
 
+    snapshot = catalog.export_data()
+    files = {file["path"]: file for file in snapshot["files"]}
+    locations_by_path = {}
+    for location in snapshot["locations"]:
+        locations_by_path.setdefault(location["path"], []).append(location)
     ordered = sorted(set(paths))
     total = len(ordered)
     checked = 0
@@ -448,8 +554,8 @@ def reconcile_stable_links(paths, old_primaries, primaries, backups, known_missi
         checked += 1
         if not PLAN and (checked % 100 == 0 or checked == total):
             log(f"Checking stable originals {checked}/{total}...")
-        file = catalog.get_file(rel)
-        locations = catalog.locations(rel)
+        file = files.get(rel)
+        locations = sorted(locations_by_path.get(rel, ()), key=lambda loc: loc["kind"] != "primary")
         if not file or not locations:
             if known_missing.get(rel) == STABLE_NAME:
                 continue
@@ -501,7 +607,7 @@ def reconcile_stable_links(paths, old_primaries, primaries, backups, known_missi
             continue
         failed += record_verified(job, verify_original(job))
     if verify_jobs:
-        log(f"Verifying full content for {len(verify_jobs)} originals already on the proposed primary.")
+        log(f"Checking {len(verify_jobs)} originals on the proposed primary.")
         with ThreadPoolExecutor(max_workers=8) as executor:
             for indexed, (job, result) in enumerate(zip(verify_jobs, executor.map(verify_original, verify_jobs)), 1):
                 failed += record_verified(job, result)
@@ -575,19 +681,11 @@ def main():
     inventories = {} if promoting_backup else None
     if promoting_backup:
         if PLAN:
-            pause_new_uploads()
             try:
-                locks = wait_for_job_locks(JOB_LOCKS[:1], 180)
-                if locks is None:
-                    log("BLOCKED: an active upload did not stop. Try the preview again.")
-                    return 1
-                locks.close()
                 missing, checked = primary_coverage_gap(old_primaries, primaries[0], inventories)
             except (ValueError, KeyError, TypeError) as error:
                 log(f"BLOCKED: could not verify primary coverage: {error}")
                 return 1
-            finally:
-                resume_new_uploads()
             seconds = estimate_switch_seconds(missing)
             total_bytes = sum(item["size"] for item in missing)
             log("SWITCH_GAP " + json.dumps({"files": len(missing), "bytes": total_bytes,
@@ -604,17 +702,25 @@ def main():
             except (ValueError, KeyError, TypeError) as error:
                 log(f"BLOCKED: could not verify primary coverage: {error}")
                 return 1
+            if SWITCH_CHECKPOINT is not None and exceeds_final_gap(missing):
+                log("The final gap grew while the mover was active. Returning to background preparation.")
+                return storage_switch_job.CONTINUE
             if missing:
                 total_bytes = sum(item["size"] for item in missing)
                 seconds = estimate_switch_seconds(missing)
                 log(f"New uploads are paused. Copying {len(missing)} files ({format_size(total_bytes)}) "
                     f"to {primaries[0]['id']}. Estimated time: about {format_duration(seconds)}.")
-                forward_missing_primary(old_primaries, primaries[0])
+                result = forward_missing_primary(old_primaries, primaries[0])
+                if result:
+                    return result
                 try:
                     missing, checked = primary_coverage_gap(old_primaries, primaries[0], inventories)
                 except (ValueError, KeyError, TypeError) as error:
                     log(f"BLOCKED: could not verify primary coverage: {error}")
                     return 1
+                if missing and SWITCH_CHECKPOINT is not None:
+                    log("Remaining copies need a background catch-up pass. Releasing the mover pause.")
+                    return storage_switch_job.CONTINUE
                 if missing:
                     copy_remaining_primary(old_primaries, primaries[0])
                     try:
@@ -807,6 +913,49 @@ def commit_layout():
     return rc
 
 
+def resume_confirmed_switch():
+    global ACCOUNTS, PREV, COMMIT, SWITCH_CHECKPOINT
+    active = ACCOUNTS
+    draft = os.path.join(STATE_DIR, "layout-pending.json")
+
+    def apply(request):
+        global SWITCH_CHECKPOINT
+        SWITCH_CHECKPOINT = storage_switch_job.VerifiedCopies(
+            os.path.join(STATE_DIR, "confirmed-switch-checkpoints.sqlite"), request["job"])
+        # A previous worker may have died while holding the final pause.
+        # The layout lock is ours now, so let uploads run during preparation.
+        marker = draft + ".applying"
+        if os.path.isfile(marker):
+            os.unlink(marker)
+        resume_new_uploads()
+        try:
+            prepared = prepare_confirmed_switch(load(active), load(draft), SWITCH_CHECKPOINT)
+            if prepared:
+                return prepared
+        except (OSError, ValueError, CatalogError, subprocess.SubprocessError) as error:
+            log(f"Background switch preparation could not run: {type(error).__name__}.")
+            return 1
+        if (storage_switch_job.fingerprint(active) != request["before"]
+                or storage_switch_job.fingerprint(draft) != request["target"]):
+            log("The active layout or confirmed draft changed during preparation.")
+            return 1
+        os.environ["TD_LAYOUT_FINGERPRINT"] = request["target"]
+        confirmation = os.path.join(STATE_DIR, "layout-confirmed-missing.json")
+        storage_switch_job.write_state(confirmation, {"files": request["approvedMissing"]})
+        os.environ["TD_LAYOUT_CONFIRM_MISSING"] = confirmation
+        storage_switch_job.write_state(draft + ".applying", load(draft))
+        return commit_layout()
+
+    ACCOUNTS, PREV, COMMIT = draft, active, active
+    result = storage_switch_job.run_switch(STATE_DIR, active, draft, apply)
+    marker = draft + ".applying"
+    if not os.path.isfile(os.path.join(STATE_DIR, storage_switch_job.PENDING)):
+        if os.path.isfile(marker):
+            os.unlink(marker)
+        resume_new_uploads()
+    return result
+
+
 if __name__ == "__main__":
     state = STATE_DIR
     os.makedirs(state, exist_ok=True)
@@ -816,6 +965,8 @@ if __name__ == "__main__":
         except BlockingIOError:
             log("A storage change or cleanup is already running.")
             sys.exit(1)
+        if "--resume-confirmed" in sys.argv[1:]:
+            sys.exit(resume_confirmed_switch())
         if "--finish-retirement" in sys.argv[1:]:
             if os.path.isfile(os.path.join(state, "layout-pending.json.applying")):
                 sys.exit(1)

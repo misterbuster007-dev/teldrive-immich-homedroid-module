@@ -603,8 +603,11 @@ def homedroid_pg_startup_error(image=None):
         with socket.create_connection(("127.0.0.1", int(PG_PORT)), timeout=1):
             return (f"TCP port {PG_PORT} accepts connections but Homedroid PostgreSQL is not ready. "
                     "Check which service owns the port before moving any PostgreSQL lock files.")
-    except OSError:
+    except ConnectionRefusedError:
         pass
+    except OSError:
+        return (f"Could not determine whether TCP port {PG_PORT} is occupied. "
+                "Check the Immich startup log before moving any PostgreSQL lock files.")
 
     stale = []
     for path in (os.path.join(data, "postmaster.pid"), unix_socket + ".lock"):

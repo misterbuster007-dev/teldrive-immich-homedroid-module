@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import runpy
 import socket
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 MODULE = Path(__file__).resolve().parents[2] / "teldrive-module-zip"
 sys.path.insert(0, str(MODULE))
@@ -14,6 +16,23 @@ from media_read_catalog import MediaCatalog
 
 
 class StableRetirementTest(unittest.TestCase):
+    def test_large_final_delta_stays_in_background_even_for_one_file(self):
+        worker = runpy.run_path(str(MODULE / "layout-apply.py"))
+        self.assertTrue(worker["exceeds_final_gap"]([{"size": 2 * 1024**3}]))
+        self.assertTrue(worker["exceeds_final_gap"]([{"size": 1}] * 101))
+        self.assertFalse(worker["exceeds_final_gap"]([{"size": 1024}]))
+
+    def test_regular_copy_catches_up_in_background_when_forwarding_is_disabled(self):
+        forward = runpy.run_path(str(MODULE / "layout-apply.py"))["forward_missing_primary"]
+        copies = []
+        forward.__globals__["copy_remaining_primary"] = lambda old, target: copies.append((old, target))
+        old, target = [{"rclone_remote": "a"}], {"rclone_remote": "b"}
+        with patch("runpy.run_path", return_value={"mover_settings": lambda: {"telegramReplication": False}}):
+            forward(old, target)
+            self.assertEqual(copies, [])
+            forward(old, target, allow_background_copy=True)
+        self.assertEqual(copies, [(old, target)])
+
     def test_postgres_diagnosis_leaves_locks_when_tcp_port_is_occupied(self):
         with tempfile.TemporaryDirectory() as work, socket.socket() as listener:
             root = Path(work)
@@ -30,6 +49,8 @@ class StableRetirementTest(unittest.TestCase):
             self.assertIn("Check which service owns the port", check(str(image)))
             listener.close()
             self.assertIn("Possible stale startup files", check(str(image)))
+            with patch("socket.create_connection", side_effect=TimeoutError):
+                self.assertIn("Could not determine whether TCP port", check(str(image)))
             self.assertEqual(lock.read_text(), "2147483647\n")
 
     def test_restore_normalizes_older_roles_without_changing_the_backup(self):
@@ -109,6 +130,34 @@ class StableRetirementTest(unittest.TestCase):
                        for line in output if "SWITCH_GAP " in line)
             self.assertEqual(gap, {"files": 1, "bytes": 6, "seconds": 16})
             self.assertFalse((root / "layout-switch-pause").exists())
+
+            # The mover can add files after Preview. Apply must catch them up
+            # under the pause before it changes the active account roles.
+            inventories["teldrive-c"].append(
+                {"Path": "arrived-after-preview.jpg", "Size": 7,
+                 "Hashes": {"teldrive": "third"}})
+            applying = Path(str(draft) + ".applying")
+            applying.write_text(draft.read_text())
+            copied = []
+
+            def forward_missing(old_accounts, target):
+                self.assertTrue((root / "layout-switch-pause").exists())
+                self.assertEqual(json.loads(previous.read_text())["accounts"][0]["role"], "primary")
+                source = inventories[old_accounts[0]["rclone_remote"]]
+                destination = inventories[target["rclone_remote"]]
+                copied.extend(row["Path"] for row in source if row not in destination)
+                destination[:] = source
+
+            namespace.update(PLAN=False, COMMIT=str(previous), RETIREMENTS=str(root / "retired.json"),
+                             RCONF=str(root / "rclone.conf"), forward_missing_primary=forward_missing,
+                             wait_for_storage_mounts=lambda *_: True)
+            with patch.dict(os.environ, {"TD_LAYOUT_FINGERPRINT": hashlib.sha256(draft.read_bytes()).hexdigest()}):
+                self.assertEqual(script["commit_layout"](), 0)
+            self.assertEqual(copied, ["second.jpg", "arrived-after-preview.jpg"])
+            self.assertEqual([a["role"] for a in json.loads(previous.read_text())["accounts"]],
+                             ["backup", "primary"])
+            self.assertFalse((root / "layout-switch-pause").exists())
+            self.assertFalse(applying.exists())
 
     def test_retirement_verifies_the_replacement_and_keeps_the_stable_path(self):
         with tempfile.TemporaryDirectory() as tmp:

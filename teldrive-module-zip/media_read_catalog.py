@@ -195,6 +195,7 @@ class MediaCatalog:
 
     def export_data(self):
         with self._connect() as conn:
+            conn.execute("BEGIN")
             files = [dict(row) for row in conn.execute(
                 "SELECT path, sha256, size, created FROM files ORDER BY path")]
             locations = [dict(row) for row in conn.execute(

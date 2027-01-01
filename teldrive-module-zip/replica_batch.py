@@ -1,5 +1,6 @@
 """Batch single-chunk media and keep the exact batch recoverable after a crash."""
 
+from contextlib import closing
 import json
 import sqlite3
 
@@ -15,7 +16,7 @@ def forward_files(database, source, destination, candidates, publish, *, request
     """
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("Choose a batch limit from 1 to 100 Telegram messages.")
-    with sqlite3.connect(database, timeout=10) as conn:
+    with closing(sqlite3.connect(database, timeout=10)) as conn, conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS file_batches (
                 source INTEGER, destination INTEGER, candidates TEXT NOT NULL,
@@ -56,7 +57,7 @@ def forward_files(database, source, destination, candidates, publish, *, request
         published = publish_batch(batch, receipts)
     if not published:
         raise ReplicationError("The forwarded batch is saved, but an index entry could not be verified.")
-    with sqlite3.connect(database, timeout=10) as conn:
+    with closing(sqlite3.connect(database, timeout=10)) as conn, conn:
         conn.execute("DELETE FROM file_batches WHERE source=? AND destination=?",
                      (source, destination))
     return len(batch)
@@ -64,7 +65,7 @@ def forward_files(database, source, destination, candidates, publish, *, request
 
 def existing_single_receipts(database, source, destination):
     """Keep earlier single-file receipts on their original retry path."""
-    with sqlite3.connect(database, timeout=10) as conn:
+    with closing(sqlite3.connect(database, timeout=10)) as conn:
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='forwards'").fetchone():
             return set()
         return {parts[0] for src, dst, parts in

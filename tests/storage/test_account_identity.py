@@ -1,10 +1,13 @@
+import hashlib
 import json
+import os
 from pathlib import Path
 import runpy
 import sys
 import tempfile
 import unittest
 from unittest import mock
+from types import SimpleNamespace
 
 
 MODULE = Path(__file__).resolve().parents[2] / "teldrive-module-zip"
@@ -57,6 +60,55 @@ class AccountIdentityTest(unittest.TestCase):
                                                dict(self.c, role="primary")]})
         self.assertEqual(code, 200, result)
         self.assertEqual([a["role"] for a in result["accounts"]], ["backup", "backup", "primary"])
+
+    def test_confirmed_promotion_releases_interrupted_pause_and_resumes(self):
+        wizard = self.save.__globals__
+        state = self.active.parent
+        code, result = self.save({"accounts": [dict(self.a, role="backup"), dict(self.c, role="primary")]})
+        self.assertEqual(code, 200, result)
+        draft = state / "layout-pending.json"
+        original, target = self.active.read_bytes(), draft.read_bytes()
+        preview = state / "preview.log"
+        preview.write_text("")
+        wizard.update(handle_precheck=lambda: (200, {"ok": True}),
+                      connection_identity_issue=lambda _: None,
+                      LAYOUT_APPLY_CANDIDATES=[str(MODULE / "layout-apply.py")],
+                      APPLY_JOB={"proc": SimpleNamespace(poll=lambda: 0), "plan": True,
+                                 "fingerprint": hashlib.sha256(target).hexdigest(), "log": str(preview)})
+        code, result = wizard["start_layout_job"]({})
+        self.assertEqual(code, 200, result)
+        self.assertTrue(result["started"])
+        self.assertEqual(self.active.read_bytes(), original)
+        self.assertTrue(wizard["confirmed_switch_pending"]())
+
+        marker, pause = state / "layout-pending.json.applying", state / "layout-switch-pause"
+        marker.write_bytes(target)
+        pause.touch()
+
+        def verify_background(previous, proposed, checkpoint):
+            self.assertFalse(marker.exists())
+            self.assertFalse(pause.exists())
+            self.assertEqual(self.active.read_bytes(), original)
+            checkpoint.record("photo.jpg", 5, "native", "sha")
+            return 0
+
+        def commit():
+            self.assertTrue(pause.exists())
+            self.assertTrue(marker.exists())
+            self.assertTrue(worker["SWITCH_CHECKPOINT"].contains("photo.jpg", 5, "native", "sha"))
+            os.replace(draft, self.active)
+            marker.unlink()
+            return 0
+
+        with mock.patch.dict(os.environ, {"TD_HOME": str(state), "TD_STATE": str(state),
+                                         "TD_ACCOUNTS": str(self.active)}):
+            resume = runpy.run_path(str(MODULE / "layout-apply.py"))["resume_confirmed_switch"]
+            worker = resume.__globals__
+            worker.update(prepare_confirmed_switch=verify_background, main=commit)
+            self.assertEqual(resume(), 0)
+        self.assertFalse(pause.exists())
+        self.assertFalse(wizard["confirmed_switch_pending"]())
+        self.assertEqual(self.active.read_bytes(), target)
 
     def test_connection_listing_cannot_hide_the_wrong_key_owner(self):
         wizard = self.save.__globals__

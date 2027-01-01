@@ -304,6 +304,13 @@ PY
     fi
   fi
 
+  if [ "$STORAGE_READY" = "1" ] && [ -f "$TD_STATE/confirmed-switch.json" ] && teldrive_running; then
+    if [ -z "$SWITCH_PID" ] || ! kill -0 "$SWITCH_PID" 2>/dev/null; then
+      PYTHONUNBUFFERED=1 "$PY" "$TD_MODDIR/layout-apply.py" --resume-confirmed >> "$TD_STATE/confirmed-switch.log" 2>&1 &
+      SWITCH_PID=$!
+    fi
+  fi
+
   RETIRE_QUEUE="$TD_STATE/storage-retirement.json"
   RETIRE_STAMP="$TD_STATE/storage-retirement-retry.stamp"
   if [ -s "$RETIRE_QUEUE" ] && [ ! -f "$TD_STATE/layout-pending.json.applying" ] &&

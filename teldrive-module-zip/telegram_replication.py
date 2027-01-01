@@ -1,5 +1,6 @@
 """Forward encrypted storage messages without handling their payloads."""
 
+from contextlib import closing
 import json
 import os
 import re
@@ -31,7 +32,7 @@ def forward_with_receipt(database, source, destination, message_ids, *, request=
     """Persist the mapping before indexing and prevent blind retries after a crash."""
     ids = list(message_ids)
     batch = json.dumps([source, destination, ids], separators=(",", ":"))
-    with sqlite3.connect(database, timeout=10) as receipts:
+    with closing(sqlite3.connect(database, timeout=10)) as receipts, receipts:
         receipts.execute("""
             CREATE TABLE IF NOT EXISTS forwards (
                 batch TEXT PRIMARY KEY, destination_ids TEXT
@@ -61,7 +62,7 @@ def forward_with_receipt(database, source, destination, message_ids, *, request=
     except ForwardOutcomeUnknown:
         raise
     except ReplicationError as error:
-        with sqlite3.connect(database, timeout=10) as receipts:
+        with closing(sqlite3.connect(database, timeout=10)) as receipts, receipts:
             receipts.execute("DELETE FROM forwards WHERE batch = ?", (batch,))
             if isinstance(error, ForwardCooldown):
                 receipts.execute("""
@@ -71,7 +72,7 @@ def forward_with_receipt(database, source, destination, message_ids, *, request=
         raise
 
     try:
-        with sqlite3.connect(database, timeout=10) as receipts:
+        with closing(sqlite3.connect(database, timeout=10)) as receipts, receipts:
             receipts.execute(
                 "UPDATE forwards SET destination_ids = ? WHERE batch = ?",
                 (json.dumps(list(mapping.values())), batch),
