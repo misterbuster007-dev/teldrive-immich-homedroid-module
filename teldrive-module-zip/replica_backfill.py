@@ -156,6 +156,9 @@ SELECT coalesce(json_agg(row_to_json(candidate)), '[]') FROM (
                              [(part_no, source_channel, message, forwarded[message])]))
         results = publish_replicas(query, destination_id, channel, replicas)
         if not all(results):
+            for candidate, ok in zip(batch, results):
+                if not ok:
+                    log("Replica publish failed for %s" % candidate[1])
             return False
         for _, path, _, _ in batch:
             entries[path] = {"kind": "file"}
@@ -181,6 +184,7 @@ SELECT coalesce(json_agg(row_to_json(candidate)), '[]') FROM (
                 receipts, source_chat, destination_chat, remaining, None, limit=100,
                 publish_batch=publish_batch, source_is_backup=verified_source is not None,
                 provision=lambda chat_id, bot, backup: provision(source_channel, chat_id, bot, backup),
+                skip_if=lambda path: path in entries,
             )
             if not copied:
                 break

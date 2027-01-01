@@ -103,7 +103,7 @@ _reachable = {}
 
 def log(msg):
     line = "%s %s" % (time.strftime("%a %b %d %H:%M:%S %Y"), msg)
-    print(("[plan] " if PLAN else "") + line)
+    print(("[plan] " if PLAN else "") + line, flush=True)
     if not PLAN:
         try:
             with open(LOG, "a") as f:
@@ -300,6 +300,22 @@ def wait_for_job_locks(paths, timeout):
             time.sleep(1)
 
 
+def wait_for_storage_mounts(expected, attempts=90, sleep_seconds=2):
+    """Wait until all expected fuse.rclone mounts are present."""
+    expected = set(expected or ())
+    for _ in range(attempts):
+        try:
+            with open("/proc/mounts", encoding="utf-8") as mounts:
+                ready = {fields[1].replace("\040", " ") for fields in map(str.split, mounts)
+                         if len(fields) >= 3 and fields[2] == "fuse.rclone"}
+        except OSError:
+            ready = set()
+        if expected <= ready:
+            return True
+        time.sleep(sleep_seconds)
+    return False
+
+
 def forward_missing_primary(old_primaries, target):
     engine_path = os.path.join(os.path.dirname(__file__), "backup-engine.py")
     try:
@@ -401,7 +417,7 @@ def reconcile_stable_links(paths, old_primaries, primaries, backups, known_missi
         rel, file, target, target_rel = job
         dst_path = f"{target['rclone_remote']}:{REMOTE_PATH}/{target_rel}"
         try:
-            result = rclone(["hashsum", "SHA-256", dst_path, "--download"])
+            result = rclone(["hashsum", "SHA-256", dst_path, "--download"], timeout=120)
             hashes = result.stdout.split()
             if result.returncode or not hashes or hashes[0].lower() != file["sha256"]:
                 raise OSError("destination content does not match")
@@ -469,7 +485,8 @@ def reconcile_stable_links(paths, old_primaries, primaries, backups, known_missi
                 log(f"Checking stable originals {checked}/{total}...")
             continue
         job = (rel, file, target, target_rel)
-        if inventories is not None and target_rel in inventories.get(target["rclone_remote"], {}):
+        target_inventory = inventories.get(target["rclone_remote"], {}) if inventories is not None else {}
+        if inventories is not None and target_rel in target_inventory:
             verify_jobs.append(job)
             continue
         source = sources[0]
@@ -485,7 +502,7 @@ def reconcile_stable_links(paths, old_primaries, primaries, backups, known_missi
         failed += record_verified(job, verify_original(job))
     if verify_jobs:
         log(f"Verifying full content for {len(verify_jobs)} originals already on the proposed primary.")
-        with ThreadPoolExecutor(max_workers=4) as executor:
+        with ThreadPoolExecutor(max_workers=8) as executor:
             for indexed, (job, result) in enumerate(zip(verify_jobs, executor.map(verify_original, verify_jobs)), 1):
                 failed += record_verified(job, result)
                 if indexed % 100 == 0 or indexed == len(verify_jobs):
@@ -616,14 +633,7 @@ def main():
             log(f"Primary coverage verified by stored hash and size for {checked} existing primary files.")
     if COMMIT and not PLAN:
         expected = {os.path.join(STORAGE, a["mount"]) for a in primaries}
-        for _ in range(90):
-            with open("/proc/mounts", encoding="utf-8") as mounts:
-                ready = {fields[1].replace("\\040", " ") for fields in map(str.split, mounts)
-                         if len(fields) >= 3 and fields[2] == "fuse.rclone"}
-            if expected <= ready:
-                break
-            time.sleep(2)
-        else:
+        if not wait_for_storage_mounts(expected, 90, 2):
             log("BLOCKED: the proposed storage mounts did not start.")
             return 1
 
@@ -763,6 +773,40 @@ def main():
     return 1 if failed else 0
 
 
+def commit_layout():
+    """Run the commit-mode storage switch wrapper and return its exit code."""
+    pause_switch = False
+    try:
+        proposed = load(ACCOUNTS).get("accounts", [])
+        previous = load(PREV) or {"accounts": proposed}
+        previous_roles = {a.get("id"): a.get("role") for a in previous.get("accounts", [])}
+        new_primaries = [a for a in proposed if a.get("role") == "primary" and a.get("mount")
+                         and a.get("rclone_remote")]
+        pause_switch = (len(new_primaries) == 1
+                        and previous_roles.get(new_primaries[0]["id"]) == "backup")
+    except Exception:
+        pause_switch = False
+    if pause_switch:
+        pause_new_uploads()
+    rc = 1
+    try:
+        locks = wait_for_job_locks(JOB_LOCKS, 900)
+        if locks is None:
+            log("A mover, backup, or restore job is active. Retry after it completes.")
+        else:
+            with locks:
+                rc = main()
+    finally:
+        if pause_switch:
+            resume_new_uploads()
+            if rc != 0:
+                try:
+                    os.unlink(ACCOUNTS + ".applying")
+                except FileNotFoundError:
+                    pass
+    return rc
+
+
 if __name__ == "__main__":
     state = STATE_DIR
     os.makedirs(state, exist_ok=True)
@@ -854,34 +898,5 @@ if __name__ == "__main__":
                 log("stable link migration result: " + json.dumps(summary, sort_keys=True))
                 sys.exit(0 if not summary.get("failed") else 1)
         if COMMIT and not PLAN:
-            pause_switch = False
-            try:
-                proposed = load(ACCOUNTS).get("accounts", [])
-                previous = load(PREV) or {"accounts": proposed}
-                previous_roles = {a.get("id"): a.get("role") for a in previous.get("accounts", [])}
-                new_primaries = [a for a in proposed if a.get("role") == "primary" and a.get("mount")
-                                 and a.get("rclone_remote")]
-                pause_switch = (len(new_primaries) == 1
-                                and previous_roles.get(new_primaries[0]["id"]) == "backup")
-            except Exception:
-                pause_switch = False
-            if pause_switch:
-                pause_new_uploads()
-            rc = 1
-            try:
-                locks = wait_for_job_locks(JOB_LOCKS, 900)
-                if locks is None:
-                    log("A mover, backup, or restore job is active. Retry after it completes.")
-                else:
-                    with locks:
-                        rc = main()
-            finally:
-                if pause_switch:
-                    resume_new_uploads()
-                    if rc != 0:
-                        try:
-                            os.unlink(ACCOUNTS + ".applying")
-                        except FileNotFoundError:
-                            pass
-            sys.exit(rc)
+            sys.exit(commit_layout())
         sys.exit(main())

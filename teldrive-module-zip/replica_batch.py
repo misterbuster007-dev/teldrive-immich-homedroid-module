@@ -7,7 +7,7 @@ from telegram_replication import ReplicationError, forward_with_receipt
 
 
 def forward_files(database, source, destination, candidates, publish, *, request=None, limit=20,
-                  publish_batch=None, provision=None, source_is_backup=False):
+                  publish_batch=None, provision=None, source_is_backup=False, skip_if=None):
     """Forward up to 100 files, then publish each index entry independently.
 
     Each candidate is [file_id, path, part_number, telegram_message_id].
@@ -32,6 +32,8 @@ def forward_files(database, source, destination, candidates, publish, *, request
             batch = []
             seen = set()
             for candidate in candidates:
+                if skip_if is not None and skip_if(candidate[1]):
+                    continue
                 message = candidate[3]
                 if message in seen:
                     continue
@@ -39,6 +41,8 @@ def forward_files(database, source, destination, candidates, publish, *, request
                 seen.add(message)
                 if len(batch) == limit:
                     break
+            if not batch:
+                return 0
             conn.execute("INSERT INTO file_batches VALUES (?, ?, ?)",
                          (source, destination, json.dumps(batch)))
         else:

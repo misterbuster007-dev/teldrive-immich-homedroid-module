@@ -599,6 +599,13 @@ def homedroid_pg_startup_error(image=None):
         else:
             return "Homedroid's PostgreSQL socket responds, but the local TCP port is not ready. Check the Immich startup log."
 
+    try:
+        with socket.create_connection(("127.0.0.1", int(PG_PORT)), timeout=1):
+            return (f"TCP port {PG_PORT} accepts connections but Homedroid PostgreSQL is not ready. "
+                    "Check which service owns the port before moving any PostgreSQL lock files.")
+    except OSError:
+        pass
+
     stale = []
     for path in (os.path.join(data, "postmaster.pid"), unix_socket + ".lock"):
         try:
@@ -622,7 +629,6 @@ def homedroid_pg_startup_error(image=None):
         return ("Homedroid PostgreSQL is not ready. Possible stale startup files: "
                 + ", ".join(stale) + ". Stop Immich in Homedroid and check its startup log before repair.")
     return "Start Immich in Homedroid and wait for PostgreSQL, then try again."
-
 
 def _ident(name, what):
     if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name or ""):
@@ -1496,6 +1502,19 @@ def _restore_config(src, dst):
     os.replace(tmp, dst)
 
 
+def _restored_accounts_json(src):
+    with open(src, encoding="utf-8") as handle:
+        layout = json.load(handle)
+    if not isinstance(layout, dict) or not isinstance(layout.get("accounts"), list):
+        raise ValueError("The backup has an invalid accounts layout.")
+    for account in layout["accounts"]:
+        if not isinstance(account, dict):
+            raise ValueError("The backup has an invalid storage account.")
+        if account.get("role") == "split":
+            account["role"] = "primary"
+    return json.dumps(layout, ensure_ascii=False)
+
+
 def restore_bot_settings(boot, work):
     settings = boot.get("bot")
     if not isinstance(settings, dict):
@@ -2217,6 +2236,8 @@ def cmd_restore(args):
                         cfg_files[nm] = fp
         if "config.toml" not in cfg_files:
             raise RuntimeError("config.toml missing in backup")
+        restored_accounts = (_restored_accounts_json(cfg_files["accounts.json"])
+                             if "accounts.json" in cfg_files else None)
         with open(cfg_files["config.toml"], "r", encoding="utf-8") as f:
             cfg_text = f.read()
         db = parse_db_url(cfg_text) or {}
@@ -2359,8 +2380,8 @@ def cmd_restore(args):
             log("immich dump found; skipped (pass --with-immich to restore it)")
 
         _restore_config(cfg_files["config.toml"], TD_CONFIG)
-        if "accounts.json" in cfg_files:
-            _restore_config(cfg_files["accounts.json"], TD_ACCOUNTS)
+        if restored_accounts is not None:
+            _save_private_state(TD_ACCOUNTS, restored_accounts)
         if "rclone.conf" in cfg_files:
             _restore_config(cfg_files["rclone.conf"], TD_RCONF)
         if restore_bot_settings(boot, work):

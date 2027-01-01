@@ -30,7 +30,8 @@ class ReplicaCatchupTest(unittest.TestCase):
             with self.assertRaises(telegram_replication.ReplicationError):
                 replica_batch.forward_files(journal, source, first, rows, None, publish_batch=publish)
             self.assertEqual(replica_batch.forward_files(
-                journal, source, first, rows[1:], None, publish_batch=publish), 2)
+                journal, source, first, rows[1:], None, publish_batch=publish,
+                skip_if=lambda path: path == rows[0][1]), 2)
             self.assertEqual(replica_batch.forward_files(
                 journal, source, second, rows, None, publish_batch=publish), 2)
             self.assertEqual(replica_batch.forward_files(

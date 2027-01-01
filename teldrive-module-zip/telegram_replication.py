@@ -50,9 +50,10 @@ def forward_with_receipt(database, source, destination, message_ids, *, request=
             row = receipts.execute(
                 "SELECT destination_ids FROM forwards WHERE batch = ?", (batch,),
             ).fetchone()
-            if row[0] is None:
+            destination_ids = row[0] if row else None
+            if destination_ids is None:
                 raise ForwardOutcomeUnknown("Reconcile the previous forward before retrying.")
-            return dict(zip(ids, json.loads(row[0])))
+            return dict(zip(ids, json.loads(destination_ids)))
 
     try:
         mapping = forward_parts(source, destination, ids, request=request,

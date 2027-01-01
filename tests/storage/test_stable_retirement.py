@@ -2,6 +2,7 @@ import hashlib
 import json
 from pathlib import Path
 import runpy
+import socket
 import sys
 import tempfile
 import unittest
@@ -13,6 +14,39 @@ from media_read_catalog import MediaCatalog
 
 
 class StableRetirementTest(unittest.TestCase):
+    def test_postgres_diagnosis_leaves_locks_when_tcp_port_is_occupied(self):
+        with tempfile.TemporaryDirectory() as work, socket.socket() as listener:
+            root = Path(work)
+            image = root / "images" / "immich"
+            image.mkdir(parents=True)
+            data = root / "appdata" / "immich" / "postgres"
+            data.mkdir(parents=True)
+            lock = data / "postmaster.pid"
+            lock.write_text("2147483647\n")
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            check = runpy.run_path(str(MODULE / "backup-engine.py"))["homedroid_pg_startup_error"]
+            check.__globals__["PG_PORT"] = str(listener.getsockname()[1])
+            self.assertIn("Check which service owns the port", check(str(image)))
+            listener.close()
+            self.assertIn("Possible stale startup files", check(str(image)))
+            self.assertEqual(lock.read_text(), "2147483647\n")
+
+    def test_restore_normalizes_older_roles_without_changing_the_backup(self):
+        source = {"layout": "custom", "accounts": [
+            {"id": "a", "role": "split", "mount": "teldrive-a"},
+            {"id": "b", "role": "backup"},
+        ]}
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "accounts.json"
+            original = json.dumps(source)
+            path.write_text(original)
+            engine = runpy.run_path(str(MODULE / "backup-engine.py"))
+            restored = json.loads(engine["_restored_accounts_json"](path))
+            source["accounts"][0]["role"] = "primary"
+            self.assertEqual(restored, source)
+            self.assertEqual(path.read_text(), original)
+
     def test_primary_coverage_rejects_missing_or_mismatched_split_files(self):
         script = runpy.run_path(str(MODULE / "layout-apply.py"))
         verify = script["verify_primary_coverage"]
@@ -91,7 +125,7 @@ class StableRetirementTest(unittest.TestCase):
             reconcile = script["reconcile_stable_links"]
             calls = []
 
-            def rclone(args):
+            def rclone(args, timeout=3600):
                 calls.append(args)
                 return SimpleNamespace(returncode=0, stdout=digest if args[0] == "hashsum" else "")
 
@@ -117,7 +151,7 @@ class StableRetirementTest(unittest.TestCase):
             self.assertEqual(calls[0], ["hashsum", "SHA-256", "teldrive-new:immich/upload/video.mp4", "--download"])
             self.assertEqual(len(calls), 2)
             catalog.put_primary("video.mp4", digest, 4, "old", "teldrive-old", "video.mp4", "4:1")
-            namespace["rclone"] = lambda _: SimpleNamespace(returncode=0, stdout="wrong-digest")
+            namespace["rclone"] = lambda args, timeout=3600: SimpleNamespace(returncode=0, stdout="wrong-digest")
             self.assertEqual(reconcile(["video.mp4"], [source], [target], [], {}, set(), inventory), (1, {}))
             self.assertEqual(catalog.locations("video.mp4")[0]["account"], "old")
 
@@ -145,3 +179,60 @@ class StableRetirementTest(unittest.TestCase):
             self.assertEqual(script["main"](), 0)
             self.assertIn('RETIREMENT_MISSING "video.mp4"', output)
             self.assertEqual((root / "upload" / "video.mp4").readlink().as_posix(), "../.teldrive-stable/video.mp4")
+
+
+class PausedPrimarySwitchTest(unittest.TestCase):
+    def test_paused_catch_up_keeps_old_primary_when_interrupted(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = {"id": "c", "role": "primary", "mount": "teldrive-c",
+                   "rclone_remote": "teldrive-c"}
+            new = {"id": "a", "role": "backup", "mount": "teldrive-a",
+                   "rclone_remote": "teldrive-a"}
+            active = root / "accounts.json"
+            proposal = root / "layout-pending.json"
+            active.write_text(json.dumps({"accounts": [old, new]}))
+            proposal.write_text(json.dumps({"accounts": [
+                dict(old, role="backup"), dict(new, role="primary")]}))
+            applying = root / "layout-pending.json.applying"
+            applying.write_text("1")
+
+            script = runpy.run_path(str(MODULE / "layout-apply.py"))
+            commit = script["commit_layout"]
+
+            class _Locks:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            seen = {}
+
+            def fake_main():
+                seen["paused_during_run"] = (root / "layout-switch-pause").exists()
+                return 1
+
+            namespace = commit.__globals__
+            namespace.update(
+                ACCOUNTS=str(proposal),
+                PREV=str(active),
+                COMMIT=str(active),
+                TD_HOME=str(root),
+                STATE_DIR=str(root),
+                JOB_LOCKS=(str(root / "mover.lock"),),
+                remote_ok=lambda _: True,
+                log=lambda _: None,
+                wait_for_job_locks=lambda paths, timeout: _Locks(),
+                main=fake_main,
+            )
+
+            rc = commit()
+
+            self.assertEqual(rc, 1)
+            self.assertTrue(seen["paused_during_run"])
+            self.assertFalse((root / "layout-switch-pause").exists())
+            self.assertFalse(applying.exists())
+            self.assertEqual(json.loads(active.read_text())["accounts"][0]["id"], "c")
+            self.assertEqual(json.loads(active.read_text())["accounts"][0]["role"], "primary")

@@ -98,13 +98,19 @@ WITH requested AS MATERIALIZED (
       AND f.encryption_key_version=original.encryption_key_version
       AND f.hash_value IS NOT DISTINCT FROM original.hash_value
       AND f.hash_algorithm IS NOT DISTINCT FROM original.hash_algorithm
-      AND NOT EXISTS (
-        SELECT 1 FROM matched m WHERE m.position=r.position AND NOT EXISTS (
+      AND (
+        (jsonb_array_length(r.parts)=(SELECT count(*) FROM teldrive.file_parts p WHERE p.file_id=f.id)
+         AND NOT EXISTS (
+          SELECT 1 FROM matched m WHERE m.position=r.position AND NOT EXISTS (
+            SELECT 1 FROM teldrive.file_parts p WHERE p.file_id=f.id
+              AND (p.part_no,p.channel_id,p.message_id)=(m.part_no,{destination_channel},m.new_message)
+          )
+        ))
+        OR (original.hash_value IS NOT NULL AND original.hash_value <> '' AND EXISTS (
           SELECT 1 FROM teldrive.file_parts p WHERE p.file_id=f.id
-            AND (p.part_no,p.channel_id,p.message_id)=(m.part_no,{destination_channel},m.new_message)
-        )
+          GROUP BY p.file_id HAVING sum(p.plain_size)=f.size
+        ))
       )
-      AND jsonb_array_length(r.parts)=(SELECT count(*) FROM teldrive.file_parts p WHERE p.file_id=f.id)
 )
 SELECT CASE WHEN v.position IS NULL THEN 0 ELSE 1 END
 FROM requested r LEFT JOIN verified v USING(position) ORDER BY r.position;
