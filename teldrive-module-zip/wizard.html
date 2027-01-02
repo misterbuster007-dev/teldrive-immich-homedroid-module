@@ -290,13 +290,13 @@
       <div class="row"><button id="cancelStorage">Back</button><button id="confirmStorage" class="primary" disabled>Confirm</button></div>
     </div>
     <details id="moverSettings" class="box">
-      <summary>Mover and media copy</summary>
+      <summary>Mover and replication</summary>
       <div class="row">
         <label>Total uploads <input id="moverLimit" type="number" min="1" max="8" required /></label>
         <label>Uploads per drive <input id="moverPerDrive" type="number" min="1" max="2" required /></label>
       </div>
       <div class="row">
-        <label>Backup drive transfers <input id="mediaCopyTransfers" type="number" min="1" max="8" required /></label>
+        <label id="mediaCopyTransfersField" class="hidden">Backup drive transfers <input id="mediaCopyTransfers" type="number" min="1" max="8" required disabled /></label>
         <label>Copy interval (minutes) <input id="mediaCopyInterval" type="number" min="0.016666666666666666" max="10080" step="any" required /></label>
         <label><input id="telegramReplication" type="checkbox" /> Forward encrypted media through the Homedroid bot</label>
       </div>
@@ -1419,10 +1419,14 @@ async function checkTrashCleanup(remote) {
     $("trashClearFinished").classList.add("hidden");
     return;
   }
-  const result = await api("/api/trash/status", { ids: [...receipts.keys()], remote },
-                           AbortSignal.timeout(20000)).catch(() => null);
-  if (!$("trashCard").open || $("trashDrive").value !== remote) return;
-  const states = result?.states || {};
+  const states = {};
+  const pending = [...receipts].filter(([, receipt]) => !receipt.finished).map(([id]) => id);
+  for (let offset = 0; offset < pending.length; offset += 200) {
+    const result = await api("/api/trash/status", { ids: pending.slice(offset, offset + 200), remote },
+                             AbortSignal.timeout(20000)).catch(() => null);
+    if (!$("trashCard").open || $("trashDrive").value !== remote) return;
+    Object.assign(states, result?.states);
+  }
   const labels = {
     removed_from_index: "Indexed cleanup finished",
     deletion_pending: "Telegram chunk cleanup queued",
@@ -1430,14 +1434,14 @@ async function checkTrashCleanup(remote) {
   };
   $("trashProgress").replaceChildren(...Array.from(receipts, ([id, receipt]) => {
     const item = document.createElement("li");
-    receipt.finished = states[id] === "removed_from_index";
-    const state = labels[states[id]];
+    receipt.finished ||= states[id] === "removed_from_index";
+    const state = labels[receipt.finished ? "removed_from_index" : states[id]];
     const stillFailed = receipt.error && !receipt.finished && states[id] !== "deletion_pending";
     item.textContent = receipt.name + " · " + (stillFailed ? receipt.error : state || "Cleanup status unavailable");
     return item;
   }));
   $("trashClearFinished").classList.toggle("hidden", ![...receipts.values()].some(entry => entry.finished));
-  if ([...receipts.keys()].some(id => states[id] !== "removed_from_index" && states[id] !== "trashed")) {
+  if ([...receipts].some(([id, receipt]) => !receipt.finished && states[id] !== "trashed")) {
     trashTimer = setTimeout(() => checkTrashCleanup(remote), 8000);
   }
 }
@@ -1502,11 +1506,9 @@ $("trashDelete").onclick = async () => {
     .map(input => [input.value, input])).values()];
   if (trashBusy || !selected.length) return;
   const receipts = trashReceipts.get(remote) || new Map();
-  if (receipts.size + selected.length > 200) {
-    return showMsg($("trashMessage"), "Select fewer than 200 items in this review.", "bad");
-  }
   if (!confirm("Permanently delete " + selected.length + " Trash items on "
                + $("trashDrive").selectedOptions[0].textContent + "? This cannot be undone.")) return;
+  clearTimeout(trashTimer);
   trashBusy = true;
   updateTrashButtons();
   for (const input of $("trashRows").querySelectorAll("input")) input.disabled = true;
@@ -1524,7 +1526,7 @@ $("trashDelete").onclick = async () => {
     trashBusy = false;
     for (const input of $("trashRows").querySelectorAll("input")) input.disabled = false;
     updateTrashButtons();
-    checkTrashCleanup(remote);
+    await checkTrashCleanup(remote);
   }
 };
 
@@ -2103,6 +2105,12 @@ enterSubmits($("authSetupPw2"), $("authSetupBtn"));
 enterSubmits($("authLoginUser"), $("authLoginBtn"));
 enterSubmits($("authLoginPw"), $("authLoginBtn"));
 const moverInputs = ["moverLimit", "moverPerDrive", "mediaCopyTransfers", "mediaCopyInterval", "telegramReplication"].map(id => $(id));
+function updateReplicationFields() {
+  const forwarding = $("telegramReplication").checked;
+  $("mediaCopyTransfersField").classList.toggle("hidden", forwarding);
+  $("mediaCopyTransfers").disabled = forwarding;
+}
+$("telegramReplication").onchange = updateReplicationFields;
 async function checkReplicationPermissions(repair) {
   const buttons = [$("replicationBotSetup"), $("replicationBotGrant")];
   for (const button of buttons) button.disabled = true;
@@ -2147,17 +2155,18 @@ $("moverSettings").ontoggle = async () => {
   $("mediaCopyTransfers").value = result.backupTransfers;
   $("mediaCopyInterval").value = result.copyIntervalSeconds / 60;
   $("telegramReplication").checked = result.telegramReplication === 1;
+  updateReplicationFields();
   $("moverLimitSave").disabled = false;
 };
 $("moverLimitSave").onclick = async () => {
-  const invalid = moverInputs.find(input => !input.checkValidity());
+  const invalid = moverInputs.find(input => !input.disabled && !input.checkValidity());
   if (invalid) return invalid.reportValidity();
   $("moverLimitSave").disabled = true;
   try {
     const result = await api("/api/mover/settings", {
       maxUploads: $("moverLimit").valueAsNumber,
       uploadsPerDrive: $("moverPerDrive").valueAsNumber,
-      backupTransfers: $("mediaCopyTransfers").valueAsNumber,
+      ...(!$("telegramReplication").checked && {backupTransfers: $("mediaCopyTransfers").valueAsNumber}),
       copyIntervalSeconds: Math.round($("mediaCopyInterval").valueAsNumber * 60),
       telegramReplication: $("telegramReplication").checked ? 1 : 0,
     });
