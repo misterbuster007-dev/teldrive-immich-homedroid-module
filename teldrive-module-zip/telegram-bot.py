@@ -1440,21 +1440,49 @@ def digest_text():
         parts.append("Accounts: %d" % len(d.get("accounts", [])))
     except Exception:
         pass
-    # mount health
+    # mount health: all four phone mounts
     try:
         storage = "/data/user/0/dev.homedroid/files/appdata/immich/storage"
-        dead = 0
-        total = 0
-        for row in open("/proc/mounts"):
-            parts_row = row.split()
-            if len(parts_row) >= 3 and storage in parts_row[1]:
-                total += 1
-                if not _mount_alive(parts_row[1], timeout=3):
-                    dead += 1
-        if total:
-            parts.append("Mounts: %d/%d alive" % (total - dead, total))
-            if dead:
-                parts.append("WARNING: %d mount(s) not responding" % dead)
+        mounted = {}
+        try:
+            for row in open("/proc/mounts"):
+                fields = row.split()
+                if len(fields) >= 3:
+                    mounted[os.path.normpath(fields[1].replace("\\040", " "))] = fields[2]
+        except Exception:
+            mounted = {}
+        checks = []
+        try:
+            p = os.path.join(TD_HOME, "accounts.json")
+            if not os.path.isfile(p):
+                p = "/data/adb/modules/teldrive-immich/accounts.json"
+            d = json.load(open(p))
+            for a in d.get("accounts", []):
+                label = a.get("label") or a.get("id") or "?"
+                role = a.get("role", "")
+                if role == "primary" and a.get("mount"):
+                    checks.append(("%s (primary)" % label,
+                                   os.path.join(storage, a["mount"])))
+                elif role == "backup" and a.get("id"):
+                    checks.append(("%s (fallback)" % label,
+                                   os.path.join(TD_HOME, ".stable-backups", a["id"])))
+        except Exception:
+            pass
+        checks.append(("Stable read path", os.path.join(storage, ".teldrive-stable")))
+        alive = 0
+        details = []
+        for name, path in checks:
+            norm = os.path.normpath(path)
+            is_mounted = norm in mounted
+            ok = is_mounted and _mount_alive(norm, timeout=3)
+            if ok:
+                alive += 1
+            state = "OK" if ok else ("not mounted" if not is_mounted else "not responding")
+            details.append("- %s: %s" % (name, state))
+        parts.append("Mounts: %d/%d alive" % (alive, len(checks)))
+        parts.extend(details)
+        if alive < len(checks):
+            parts.append("WARNING: %d mount(s) not responding" % (len(checks) - alive))
     except Exception:
         pass
     return "\n".join(parts)
